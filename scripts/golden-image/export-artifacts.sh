@@ -96,7 +96,15 @@ chmod 0444 "$OUT_DIR/disk.img" "$OUT_DIR/aux.img" "$OUT_DIR/AVPBooter.vmapple2.b
 echo "Computing SHA-512 checksums..."
 (
     cd "$OUT_DIR"
-    shasum -a 512 disk.img aux.img AVPBooter.vmapple2.bin config.json > checksums.sha512.tmp
+    python3 - <<'PY' > checksums.sha512.tmp
+import hashlib
+for name in ["disk.img", "aux.img", "AVPBooter.vmapple2.bin", "config.json"]:
+    h = hashlib.sha512()
+    with open(name, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    print(f"{h.hexdigest()}  {name}")
+PY
     chmod 0444 checksums.sha512.tmp
     mv -f checksums.sha512.tmp checksums.sha512
 )

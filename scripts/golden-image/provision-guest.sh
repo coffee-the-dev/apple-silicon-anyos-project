@@ -8,6 +8,7 @@ RUNNER_VERSION="${RUNNER_VERSION:-2.339.1}"
 RUNNER_TARBALL="${RUNNER_TARBALL:-}"
 BOOT_SCRIPT_SRC="${BOOT_SCRIPT_SRC:-}"
 LAUNCHDAEMON_SRC="${LAUNCHDAEMON_SRC:-}"
+XCODE_APP_SRC="${XCODE_APP_SRC:-}"
 DISABLE_SSH_AT_END="${DISABLE_SSH_AT_END:-1}"
 
 log() { printf '[provision-guest] %s\n' "$*"; }
@@ -84,6 +85,22 @@ clang --version
 git --version
 swift --version
 make --version
+
+if [[ -n "$XCODE_APP_SRC" && -d "$XCODE_APP_SRC" ]]; then
+    log "=== 3b. Installing Xcode.app from $XCODE_APP_SRC ==="
+    rm -rf /Applications/Xcode.app
+    ditto "$XCODE_APP_SRC" /Applications/Xcode.app
+    chown -R root:wheel /Applications/Xcode.app
+    xattr -dr com.apple.quarantine /Applications/Xcode.app 2>/dev/null || true
+    xcode-select -s /Applications/Xcode.app/Contents/Developer
+    xcodebuild -license accept
+    xcodebuild -runFirstLaunch
+    log "Verifying Xcode.app:"
+    xcode-select -p
+    xcodebuild -version
+    clang --version
+    swift --version
+fi
 
 log "=== 4. Installing GitHub Actions Runner v${RUNNER_VERSION} ==="
 RUNNER_HOME="/Users/${RUNNER_USER}"

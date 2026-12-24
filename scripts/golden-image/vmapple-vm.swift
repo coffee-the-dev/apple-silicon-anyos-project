@@ -159,7 +159,7 @@ func makeMacConfig(
     ramGB: Int,
     macAddress: String,
     extraDisks: [(path: String, readOnly: Bool)],
-    shares: [(path: String, tag: String)],
+    shares: [(path: String, tag: String, readOnly: Bool)],
     noNet: Bool,
     serialOutHandle: FileHandle?,
     serialInHandle: FileHandle?,
@@ -208,7 +208,7 @@ func makeMacConfig(
     if !shares.isEmpty {
         var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
         for s in shares {
-            let sharedDir = VZSharedDirectory(url: URL(fileURLWithPath: s.path), readOnly: false)
+            let sharedDir = VZSharedDirectory(url: URL(fileURLWithPath: s.path), readOnly: s.readOnly)
             let share = VZSingleDirectoryShare(directory: sharedDir)
             let fs = VZVirtioFileSystemDeviceConfiguration(tag: s.tag)
             fs.share = share
@@ -415,7 +415,7 @@ func runBoot(args: [String]) {
     var noNet = false
     var timeoutSec = 0
     var extraDisks: [(path: String, readOnly: Bool)] = []
-    var shares: [(path: String, tag: String)] = []
+    var shares: [(path: String, tag: String, readOnly: Bool)] = []
 
     var i = 0
     while i < args.count {
@@ -440,9 +440,12 @@ func runBoot(args: [String]) {
             }
         case "--share":
             i += 1
-            let parts = args[i].split(separator: ":", maxSplits: 1)
-            guard parts.count == 2 else { die("--share requires <host-dir>:<tag>") }
-            shares.append((String(parts[0]), String(parts[1])))
+            let spec = args[i]
+            let isRO = spec.hasSuffix(":ro")
+            let trimmed = isRO ? String(spec.dropLast(3)) : spec
+            let parts = trimmed.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { die("--share requires <host-dir>:<tag>[:ro]") }
+            shares.append((String(parts[0]), String(parts[1]), isRO))
         default: die("Unknown boot flag: \(args[i])")
         }
         i += 1
