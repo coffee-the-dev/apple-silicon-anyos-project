@@ -100,6 +100,10 @@ typedef struct IV {
 } IV;
 
 static Key builtin_keys[CMD_KEY_SELECT_MAX_IDX + 1] = {
+    [0] = {
+        .key_len = 32,
+        .key = { 0x0 },
+    },
     [1] = {
         .key_len = 32,
         .key = { 0x1 },
@@ -111,7 +115,23 @@ static Key builtin_keys[CMD_KEY_SELECT_MAX_IDX + 1] = {
     [3] = {
         .key_len = 32,
         .key = { 0x3 },
-    }
+    },
+    [4] = {
+        .key_len = 32,
+        .key = { 0x4 },
+    },
+    [5] = {
+        .key_len = 32,
+        .key = { 0x5 },
+    },
+    [6] = {
+        .key_len = 32,
+        .key = { 0x6 },
+    },
+    [7] = {
+        .key_len = 32,
+        .key = { 0x7 },
+    },
 };
 
 struct AESState {
@@ -480,10 +500,39 @@ static bool cmd_flag(AESState *s)
     return true;
 }
 
+static uint32_t cmd_payload_elems(AESState *s)
+{
+    uint32_t cmd = s->fifo[0] >> CMD_SHIFT;
+    uint32_t key_select = (s->fifo[0] & CMD_KEY_SELECT_MASK) >> CMD_KEY_SELECT_SHIFT;
+    uint32_t key_len;
+
+    switch (cmd) {
+    case CMD_KEY:
+        if (key_select) {
+            return 0;
+        }
+        key_len = key_lens[(s->fifo[0] & CMD_KEY_KEY_LEN_MASK) >> CMD_KEY_KEY_LEN_SHIFT];
+        return key_len / sizeof(uint32_t);
+    case CMD_IV:
+        return 4;
+    case CMD_DATA:
+        return 3;
+    case CMD_STORE_IV:
+        return 1;
+    case CMD_FLAG:
+    case CMD_DSB:
+    case CMD_SKG:
+        return 0;
+    default:
+        return 0;
+    }
+}
+
 static void fifo_process(AESState *s)
 {
     uint32_t cmd = s->fifo[0] >> CMD_SHIFT;
     bool success = false;
+    bool drain;
 
     if (!s->fifo_idx) {
         return;
@@ -505,12 +554,17 @@ static void fifo_process(AESState *s)
     case CMD_FLAG:
         success = cmd_flag(s);
         break;
+    case CMD_DSB:
+    case CMD_SKG:
+        success = true;
+        break;
     default:
         s->irq_status |= REG_IRQ_STATUS_INVALID_CMD;
         break;
     }
 
-    if (success) {
+    drain = success || has_payload(s, cmd_payload_elems(s));
+    if (drain) {
         s->fifo_idx = 0;
     }
 

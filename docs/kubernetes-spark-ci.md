@@ -1,0 +1,73 @@
+# Ephemeral ARM64 macOS 26 CI Runners on Talos Kubernetes (NVIDIA DGX Spark)
+
+This document describes the containerized QEMU/KVM runtime for running ephemeral, headless ARM64 macOS 26 (`25F84`) GitHub Actions (ARC `gha-runner-scale-set`) build VMs inside unprivileged (`restricted` PSA, UID `10001`, read-only rootfs) Kubernetes pods on **NVIDIA DGX Spark (GB10)** Talos Linux nodes.
+
+> **No Apple proprietary binaries or images are included in this repository or container image.** Users must supply their own licensed `AVPBooter.vmapple2.bin`, `disk.img`, trimmed `aux.img`, and `config.json` via cluster-private storage.
+
+## Hardware & 64 KiB Host Kernel Adaptations
+
+Target node profile: NVIDIA DGX Spark (GB10, 10 Cortex-X925 P-cores `5-9,15-19` + 10 Cortex-A725 E-cores `0-4,10-14`), Talos Linux (`7.3.10-talos-64k`, 64 KiB host pages, THP `[never]`, `/dev/kvm` exposed via `generic-device-plugin` as `squat.ai/kvm`).
+
+Key QEMU/KVM changes in this repository:
+
+1. **64 KiB KVM memory slot & dirty-log safety:**
+   - All `vmapple` RAM/ROM slots (`VMAPPLE_FIRMWARE`, `VMAPPLE_CONFIG`, `VMAPPLE_MEM`) and GICv3 regions (`VMAPPLE_GIC_DIST`, `VMAPPLE_GIC_REDIST`) are 64 KiB aligned (`0x10000`). `mach_vmapple_init()` rejects unaligned guest RAM sizes under KVM.
+   - `hw/display/pvg-vulkan-dirty.c` aligns dirty-log reset spans outward to `qemu_real_host_page_size()` so `KVM_CLEAR_DIRTY_LOG` works accurately when guest pages (16 KiB) are smaller than host pages (64 KiB).
+   - PCI devices pass `romfile=` to prevent sub-64 KiB option-ROM memory slots.
+   - Non-hugepage anonymous RAM (`-m <MB>M`) is used directly (`THP=[never]`, zero hugepage pre-allocation required).
+   - `Dockerfile` verifies `readelf -lW` `LOAD` segment alignment `>= 0x10000` on `qemu-system-aarch64`, `qemu-img`, and `qemu-nbd`.
+2. **ARM64 KVM `vmapple` bring-up (`target/arm/kvm.c`, `hw/vmapple/aes.c`, `hw/vmapple/vmapple.c`):**
+   - Propagates the host's real `CNTFRQ_EL0` into `cpu->gt_cntfrq_hz` so `vmapple_firmware_init()` patches `AVPBooter`'s 24 MHz timebase constant to match GB10's counter rate.
+   - Emulates `KVM_EXIT_ARM_NISV` (ISV=0 AArch64 indexed/pair/SIMD MMIO loads/stores) and dispatches in-kernel GICv3 accesses to `kvm_arm_gicv3_nisv_access()`.
+   - Installs `KVM_ARM_VM_SMCCC_FILTER` (`KVM_SMCCC_FILTER_FWD_TO_USER`) for Apple vendor PAC hypercalls (`0xC1000000..+0x100`) and (for SMP `> 1`) `PSCI_0_2_FN64_CPU_ON` (`0xC4000003`) to copy CPU0's 10 Pointer Authentication key registers onto secondary vCPUs.
+   - Applies the `hw/vmapple/aes.c` builtin-key & payload-complete FIFO drain fixes so `CMD_FLAG` completion interrupts are never lost.
+   - Adds optional `gfx-device=none` (RAZ/WI stub MMIO windows) alongside `pvg-vulkan-mmio` (`-display none`, `LP_NUM_THREADS=1`).
+   - Honors `PVG_VULKAN_LOG_DIR` in `crates/pvg-vulkan/src/observe/sink.rs` for `readOnlyRootFilesystem: true` compatibility.
+3. **Homogeneous P-core pinning & unprivileged networking:**
+   - `docker/entrypoint.sh` pins QEMU strictly to Cortex-X925 P-cores via `taskset -c "${PCORE_SET:-5-9,15-19}"`.
+   - User-mode networking supports QEMU SLIRP (`VM_NET_MODE=slirp`, default — uses ordinary pod sockets with zero `unshare`/userns requirements under `RuntimeDefault` seccomp + `restricted` PSA) and `passt` (`VM_NET_MODE=passt`).
+
+## Container Image
+
+Build natively for `linux/arm64`:
+
+```bash
+docker buildx build --platform linux/arm64 \
+  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.1.0 .
+```
+
+The runtime image runs as non-root `10001:10001` with `/scratch` writable (`emptyDir`), and bundles `qemu-system-aarch64`, `qemu-img`, `qemu-nbd`, `python3`, `curl`, `passt`, `taskset`, `sfdisk`, `mkfs.vfat`, `mcopy`, Mesa lavapipe, `llvm-dis`, and `spirv-val`.
+
+## Artifact Cache & `CISEED` Contract
+
+In Kubernetes, runner pods stay strictly `restricted`-PSA (zero `hostPath`) by reading the node-local NVMe golden image cache through a same-node `internalTrafficPolicy: Local` Service (`macos-ci-cache.macos-ci-cache.svc.cluster.local`):
+
+- **NBD (`:10809/disk`)**: read-only `disk.img` backing a fast per-pod CoW overlay `/scratch/disk-overlay.qcow2` (and direct read-only `if=pflash` for iBoot).
+- **HTTP (`:8080`)**: read-only fetch of `AVPBooter.vmapple2.bin`, `config.json`, and trimmed 32 MiB `aux.img` (auto-trimmed if a raw `VZMacAuxiliaryStorage` `HUFA` payload is detected), with a per-pod CoW overlay `/scratch/aux-overlay.qcow2`.
+- **`CISEED` volume**: ephemeral 16 MiB MBR-partitioned FAT16 image (`/scratch/seed.img`) attached read-only via modern `virtio-blk-pci`, containing:
+  - `/jitconfig` from `ACTIONS_RUNNER_INPUT_JITCONFIG` (ARC native) or `RUNNER_JITCONFIG`, and/or
+  - `/selftest.sh` from `RUNNER_SELFTEST_SCRIPT` or `RUNNER_SELFTEST_SCRIPT_B64`.
+
+Guest serial output (`pl011` UART) streams directly to container `stdout` (`-serial stdio`), and `-no-reboot` exits cleanly when macOS runs `/sbin/shutdown -h now`.
+
+## Environment Variables (`docker/entrypoint.sh`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CACHE_HOST` | `macos-ci-cache.macos-ci-cache.svc.cluster.local` | Node-local cache Service host |
+| `CACHE_NBD_PORT` | `10809` | Read-only `qemu-nbd` port (`disk` export) |
+| `CACHE_HTTP_PORT` | `8080` | Read-only HTTP port for `AVPBooter`, `config.json`, `aux.img` |
+| `ARTIFACT_DIR` | *(unset)* | Optional local directory override (skips NBD/HTTP cache) |
+| `PCORE_SET` | `5-9,15-19` | `taskset` CPU list (DGX Spark Cortex-X925 P-cores) |
+| `VM_CPUS` | `4` | Guest vCPU count (`1`–`8`) |
+| `VM_MEMORY_MB` | `16384` | Guest RAM in MiB (must be 64 KiB aligned) |
+| `VM_KVM_CPU` | `host,pmu=off` | QEMU `-cpu` argument |
+| `VM_NET_MODE` | `slirp` | `slirp` (default, `RuntimeDefault`-seccomp safe), `passt`, or `none` |
+| `VM_GUEST_MAC` | `52:54:00:76:61:70` | Fixed guest `en0` VirtIO NIC MAC address |
+| `VM_GFX_DEVICE` | `pvg-vulkan-mmio` | `pvg-vulkan-mmio` or `none` (headless stub MMIO) |
+| `PVG_LAVAPIPE_THREADS` | `1` | `LP_NUM_THREADS` when using `pvg-vulkan-mmio` |
+| `VMAPPLE_APFS_UNENC_PATCH` | `1` | Enable 25F84 unencrypted Data volume APFS gate patch |
+| `ACTIONS_RUNNER_INPUT_JITCONFIG` | *(unset)* | ARC one-shot JIT runner config written to `CISEED:/jitconfig` |
+| `RUNNER_JITCONFIG` | *(unset)* | Fallback JIT config variable |
+| `RUNNER_SELFTEST_SCRIPT` | *(unset)* | Optional test script written to `CISEED:/selftest.sh` |
+| `RUNNER_SELFTEST_SCRIPT_B64` | *(unset)* | Base64-encoded variant of `RUNNER_SELFTEST_SCRIPT` |

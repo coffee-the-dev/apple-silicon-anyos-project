@@ -40,6 +40,9 @@ QEMU_TARGET="${QEMU_TARGET:-}"
 # 0 (default) keeps QEMU's public HVF contract. 1 is a local Tahoe diagnostic
 # on an explicitly prepared macOS host; this script never changes host policy.
 PVG_HVF_PRIVATE_ISA="${PVG_HVF_PRIVATE_ISA:-0}"
+QEMU_ENABLE_TOOLS="${QEMU_ENABLE_TOOLS:-0}"
+QEMU_ENABLE_SLIRP="${QEMU_ENABLE_SLIRP:-0}"
+QEMU_BUILD_NO_KVM_CHECK="${QEMU_BUILD_NO_KVM_CHECK:-0}"
 
 echo "[qemu-build] qemu source: $QEMU_SRC"
 
@@ -217,7 +220,7 @@ fi
 # staticlib whose counters nothing ever wrote out — and reported every function
 # in the crate as never having run. The path and not just a flag, because a
 # different clang major is a different archive.
-STAMP_WANTED="${QEMU_TARGET}:${PVG_VULKAN_BACKEND}:pvg-vulkan-crates:cov=${PVG_VULKAN_COVERAGE:-off}:hvf-private-isa=${PVG_HVF_PRIVATE_ISA}"
+STAMP_WANTED="${QEMU_TARGET}:${PVG_VULKAN_BACKEND}:pvg-vulkan-crates:cov=${PVG_VULKAN_COVERAGE:-off}:hvf-private-isa=${PVG_HVF_PRIVATE_ISA}:tools=${QEMU_ENABLE_TOOLS}:slirp=${QEMU_ENABLE_SLIRP}"
 if [ -f "build/build.ninja" ]; then
   prev=""
   if [ -f "build/qemu-build.stamp" ]; then
@@ -251,6 +254,14 @@ if [ ! -f "build/build.ninja" ]; then
         echo "[qemu-build] configuring (aarch64-softmmu, kvm, headless) ..."
         ACCEL_ARGS=(--enable-kvm --disable-hvf --disable-cocoa)
       fi
+      TOOLS_OPT="--disable-tools"
+      if [ "$QEMU_ENABLE_TOOLS" = 1 ]; then
+        TOOLS_OPT="--enable-tools"
+      fi
+      SLIRP_ARGS=()
+      if [ "$QEMU_ENABLE_SLIRP" = 1 ]; then
+        SLIRP_ARGS=(--enable-slirp)
+      fi
       ./configure \
         --target-list=aarch64-softmmu \
         "${ACCEL_ARGS[@]}" \
@@ -258,7 +269,8 @@ if [ ! -f "build/build.ninja" ]; then
         --disable-docs \
         --disable-bsd-user \
         --disable-linux-user \
-        --disable-tools \
+        "$TOOLS_OPT" \
+        "${SLIRP_ARGS[@]}" \
         --disable-install-blobs \
         --disable-gnutls \
         "$HVF_PRIVATE_ISA_MESON_OPT" \
@@ -291,7 +303,11 @@ printf '%s\n' "$PVG_VULKAN_BACKEND" > build/pvg-vulkan-backend.stamp
 # --- Build ----------------------------------------------------------------------
 QEMU_BIN="$QEMU_SRC/build/qemu-system-${QEMU_TARGET}"
 echo "[qemu-build] building qemu-system-${QEMU_TARGET} (links pvg-vulkan / $PVG_VULKAN_BACKEND) ..."
-ninja -C build "qemu-system-${QEMU_TARGET}"
+NINJA_TARGETS=("qemu-system-${QEMU_TARGET}")
+if [ "$QEMU_ENABLE_TOOLS" = 1 ]; then
+  NINJA_TARGETS+=(qemu-img qemu-nbd)
+fi
+ninja -C build "${NINJA_TARGETS[@]}"
 
 # --- Verify (target-specific) ---------------------------------------------------
 case "$QEMU_TARGET" in
@@ -310,7 +326,7 @@ case "$QEMU_TARGET" in
         echo "[qemu-build] ERROR: qemu-system-aarch64 lacks $ENTITLEMENT_KEY" >&2
         exit 1
       fi
-    elif [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    elif [ "$QEMU_BUILD_NO_KVM_CHECK" != 1 ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
       echo "[qemu-build] ERROR: current user cannot access /dev/kvm" >&2
       exit 1
     elif ! "$QEMU_BIN" -accel help 2>/dev/null | grep -qi kvm; then

@@ -71,6 +71,8 @@ struct VMAppleMachineState {
     PCIBus *bus;
     MemoryRegion fw_mr;
     MemoryRegion ecam_alias;
+    MemoryRegion null_gfx_mr;
+    MemoryRegion null_iosfc_mr;
     uint64_t uuid;
     char *gfx_device;
     QEMUTimer *kvm_hvc_patch_timer;
@@ -507,12 +509,50 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
     return true;
 }
 
+static uint64_t vmapple_null_gfx_read(void *opaque, hwaddr offset,
+                                      unsigned size)
+{
+    return 0;
+}
+
+static void vmapple_null_gfx_write(void *opaque, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+}
+
+static const MemoryRegionOps vmapple_null_gfx_ops = {
+    .read = vmapple_null_gfx_read,
+    .write = vmapple_null_gfx_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
 static void create_gfx(VMAppleMachineState *vms, MemoryRegion *mem)
 {
     int irq_gfx = vms->irqmap[VMAPPLE_APV_GFX];
     int irq_iosfc = vms->irqmap[VMAPPLE_APV_IOSFC];
     DeviceState *gfx_dev;
     SysBusDevice *gfx;
+
+    if (strcmp(vms->gfx_device, "none") == 0) {
+        memory_region_init_io(&vms->null_gfx_mr, OBJECT(vms),
+                              &vmapple_null_gfx_ops, vms,
+                              "vmapple-null-gfx",
+                              vms->memmap[VMAPPLE_APV_GFX].size);
+        memory_region_init_io(&vms->null_iosfc_mr, OBJECT(vms),
+                              &vmapple_null_gfx_ops, vms,
+                              "vmapple-null-iosfc",
+                              vms->memmap[VMAPPLE_APV_IOSFC].size);
+        memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_GFX].base,
+                                    &vms->null_gfx_mr);
+        memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_IOSFC].base,
+                                    &vms->null_iosfc_mr);
+        info_report("vmapple: headless null gfx-device mapped (no GPU/Vulkan backend)");
+        return;
+    }
 
     /*
      * The platform's fixed PVG_VULKAN_GFX/PVG_VULKAN_IOSFC slots are backed by either
@@ -866,6 +906,14 @@ static void mach_vmapple_init(MachineState *machine)
         object_unref(cpu);
     }
 
+    if (kvm_enabled() &&
+        !QEMU_IS_ALIGNED(machine->ram_size, qemu_real_host_page_size())) {
+        error_report("vmapple: guest RAM size (0x%" PRIx64
+                     ") must be aligned to host page size (0x%zx)",
+                     (uint64_t)machine->ram_size, qemu_real_host_page_size());
+        exit(1);
+    }
+
     memory_region_add_subregion(sysmem, vms->memmap[VMAPPLE_MEM].base,
                                 machine->ram);
 
@@ -998,9 +1046,10 @@ static void vmapple_set_gfx_device(Object *obj, const char *value,
     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
 
     if (strcmp(value, "apple-gfx-mmio") != 0 &&
-        strcmp(value, "pvg-vulkan-mmio") != 0) {
+        strcmp(value, "pvg-vulkan-mmio") != 0 &&
+        strcmp(value, "none") != 0) {
         error_setg(errp,
-                   "invalid gfx-device '%s' (valid: apple-gfx-mmio, pvg-vulkan-mmio)",
+                   "invalid gfx-device '%s' (valid: apple-gfx-mmio, pvg-vulkan-mmio, none)",
                    value);
         return;
     }
@@ -1023,7 +1072,7 @@ static void vmapple_instance_init(Object *obj)
                             vmapple_set_gfx_device);
     object_property_set_description(obj, "gfx-device",
                                     "Paravirt GPU device backing the PVG Vulkan "
-                                    "slots (apple-gfx-mmio | pvg-vulkan-mmio)");
+                                    "slots (apple-gfx-mmio | pvg-vulkan-mmio | none)");
 }
 
 static void vmapple_instance_finalize(Object *obj)
