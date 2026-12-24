@@ -86,10 +86,15 @@ git --version
 swift --version
 make --version
 
-if [[ -n "$XCODE_APP_SRC" && -d "$XCODE_APP_SRC" ]]; then
+if [[ -n "$XCODE_APP_SRC" && ( -f "$XCODE_APP_SRC" || -d "$XCODE_APP_SRC" ) ]]; then
     log "=== 3b. Installing Xcode.app from $XCODE_APP_SRC ==="
     rm -rf /Applications/Xcode.app
-    ditto "$XCODE_APP_SRC" /Applications/Xcode.app
+    if [[ -f "$XCODE_APP_SRC" ]]; then
+        # Archive (.tar / .tar.gz) avoids virtiofs ELOOP errors on macOS .framework symlinks
+        tar -xf "$XCODE_APP_SRC" -C /Applications
+    else
+        ditto "$XCODE_APP_SRC" /Applications/Xcode.app
+    fi
     chown -R root:wheel /Applications/Xcode.app
     xattr -dr com.apple.quarantine /Applications/Xcode.app 2>/dev/null || true
     xcode-select -s /Applications/Xcode.app/Contents/Developer

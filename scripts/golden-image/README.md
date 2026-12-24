@@ -42,8 +42,10 @@ WORK=/Users/$USER/.cache/macos27-vm-build
 
 # 2. Boot and complete Setup Assistant via VNC (create admin user `runner`, decline FileVault)
 # 3. Shut down, boot with --recovery, open Utilities -> Terminal, run `csrutil disable`, shut down
-# 4. Boot normally with --share <staging>:staging --share /Applications/Xcode.app:xcodeapp:ro
-#    and run `sudo XCODE_APP_SRC=/var/tmp/xcodeapp bash provision-guest.sh`
+# 4. (If baking Xcode.app) archive it once into staging to avoid Apple virtiofs ELOOP on .framework symlinks:
+#    tar -cf "$WORK/staging/Xcode.tar" -C /Applications Xcode.app
+#    Boot normally with --share "$WORK/staging:staging" and run:
+#    sudo XCODE_APP_SRC=/var/tmp/stg/Xcode.tar bash provision-guest.sh
 # 5. Locally verify ephemeral CISEED selftest on a CoW clone (cp -c) of the VM
 
 # 6. Export QEMU-ready artifacts (trims aux.img to 32 MiB HUFA, pairs AVPBooter, writes checksums.sha512)
