@@ -21,6 +21,7 @@ Key QEMU/KVM changes in this repository:
    - Automatically caps `KVM_REG_ARM_PSCI_VERSION` to PSCI `1.1` for `vmapple` on newer Linux kernels (6.13+/7.x default to PSCI 1.3, which macOS `ApplePSCI` rejects), enabling full multi-vCPU bring-up alongside `KVM_ARM_VM_SMCCC_FILTER` (`PSCI_0_2_FN64_CPU_ON` PAC key sharing across all 10 Pointer Authentication registers and Apple vendor HVC `0xC1000000..+0x100` forwarding).
    - Emulates `KVM_EXIT_ARM_NISV` (ISV=0 AArch64 indexed/pair/SIMD MMIO loads/stores) and dispatches in-kernel GICv3 accesses to `kvm_arm_gicv3_nisv_access()`, using `start_exclusive()` on `-EBUSY` so peer vCPUs are parked safely outside `KVM_RUN` without spinning or BQL deadlocks.
    - Applies the `hw/vmapple/aes.c` builtin-key & payload-complete FIFO drain fixes so `CMD_FLAG` completion interrupts are never lost.
+   - Reports the dynamic `blk_getlength() / BDRV_SECTOR_SIZE` sector count in `hw/vmapple/bdif.c` (`REG_NEXT_DEVICE`) instead of hardcoding 64 GiB so larger golden disks (such as 80 GiB macOS 27.2.1 + Xcode 27.3) pass `iBootStage1` GPT size checks.
    - Matches early-XNU `ml_set_interrupts_enabled_with_debug` panic and DAIF-check sites (including generalized `mrs xR, daif` register encoding and single-hop `b` trampolines) for **macOS 26.5 (`25F71`), macOS 26.5.2 (`25F84`), and macOS 27.2.1 (`26B131`)**, plus the identical 6-word `apfs_mount_crypto_check` unencrypted-Data gate (`VMAPPLE_APFS_UNENC_PATCH=1`).
    - Adds headless `gfx-device=none` (RAZ/WI stub MMIO windows, default for CI pods to avoid `IOMFB`/`AppleParavirtGPU` GPU-restart crashes and lavapipe overhead) while keeping `pvg-vulkan-mmio` (`-display none`, `LP_NUM_THREADS=1`) available as opt-in.
    - Honors `PVG_VULKAN_LOG_DIR` in `crates/pvg-vulkan/src/observe/sink.rs` for `readOnlyRootFilesystem: true` compatibility.
@@ -34,7 +35,7 @@ Build natively for `linux/arm64`:
 
 ```bash
 docker buildx build --platform linux/arm64 \
-  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.1 .
+  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.2 .
 ```
 
 The runtime image runs as non-root `10001:10001` with `/scratch` writable (`emptyDir`), and bundles `qemu-system-aarch64`, `qemu-img`, `qemu-nbd`, `python3`, `curl`, `passt`, `taskset`, `sfdisk`, `mkfs.vfat`, `mcopy`, Mesa lavapipe, `llvm-dis`, and `spirv-val`.

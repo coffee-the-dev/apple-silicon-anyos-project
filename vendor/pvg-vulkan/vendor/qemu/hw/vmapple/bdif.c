@@ -77,6 +77,7 @@ typedef struct VblkReq {
 
 static uint64_t bdif_read(void *opaque, hwaddr offset, unsigned size)
 {
+    VMAppleBdifState *s = opaque;
     uint64_t ret = -1;
     uint64_t devid = offset & REG_DEVID_MASK;
 
@@ -102,9 +103,23 @@ static uint64_t bdif_read(void *opaque, hwaddr offset, unsigned size)
     case REG_NEXT_DEVICE:
         switch (devid) {
         case DEVID_ROOT:
+            if (s->root) {
+                int64_t len = blk_getlength(s->root);
+                if (len > 0) {
+                    ret = (uint64_t)len / BDRV_SECTOR_SIZE;
+                    break;
+                }
+            }
             ret = 0x8000000;
             break;
         case DEVID_AUX:
+            if (s->aux) {
+                int64_t len = blk_getlength(s->aux);
+                if (len > 0) {
+                    ret = (uint64_t)len / BDRV_SECTOR_SIZE;
+                    break;
+                }
+            }
             ret = 0x10000;
             break;
         }
