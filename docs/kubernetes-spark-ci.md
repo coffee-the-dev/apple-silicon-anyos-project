@@ -22,7 +22,7 @@ Key QEMU/KVM changes in this repository:
    - Emulates `KVM_EXIT_ARM_NISV` (ISV=0 AArch64 indexed/pair/SIMD MMIO loads/stores) and dispatches in-kernel GICv3 accesses to `kvm_arm_gicv3_nisv_access()`, using `start_exclusive()` on `-EBUSY` so peer vCPUs are parked safely outside `KVM_RUN` without spinning or BQL deadlocks.
    - Applies the `hw/vmapple/aes.c` builtin-key & payload-complete FIFO drain fixes so `CMD_FLAG` completion interrupts are never lost.
    - Matches early-XNU `ml_set_interrupts_enabled_with_debug` panic and DAIF-check sites (including generalized `mrs xR, daif` register encoding and single-hop `b` trampolines) for **macOS 26.5 (`25F71`), macOS 26.5.2 (`25F84`), and macOS 27.2.1 (`26B131`)**, plus the identical 6-word `apfs_mount_crypto_check` unencrypted-Data gate (`VMAPPLE_APFS_UNENC_PATCH=1`).
-   - Adds optional `gfx-device=none` (RAZ/WI stub MMIO windows) alongside `pvg-vulkan-mmio` (`-display none`, `LP_NUM_THREADS=1`).
+   - Adds headless `gfx-device=none` (RAZ/WI stub MMIO windows, default for CI pods to avoid `IOMFB`/`AppleParavirtGPU` GPU-restart crashes and lavapipe overhead) while keeping `pvg-vulkan-mmio` (`-display none`, `LP_NUM_THREADS=1`) available as opt-in.
    - Honors `PVG_VULKAN_LOG_DIR` in `crates/pvg-vulkan/src/observe/sink.rs` for `readOnlyRootFilesystem: true` compatibility.
 3. **Homogeneous P-core pinning & unprivileged networking:**
    - `docker/entrypoint.sh` pins QEMU strictly to Cortex-X925 P-cores via `taskset -c "${PCORE_SET:-5-9,15-19}"`.
@@ -34,7 +34,7 @@ Build natively for `linux/arm64`:
 
 ```bash
 docker buildx build --platform linux/arm64 \
-  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.0 .
+  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.1 .
 ```
 
 The runtime image runs as non-root `10001:10001` with `/scratch` writable (`emptyDir`), and bundles `qemu-system-aarch64`, `qemu-img`, `qemu-nbd`, `python3`, `curl`, `passt`, `taskset`, `sfdisk`, `mkfs.vfat`, `mcopy`, Mesa lavapipe, `llvm-dis`, and `spirv-val`.
@@ -65,8 +65,8 @@ Guest serial output (`pl011` UART) streams directly to container `stdout` (`-ser
 | `VM_KVM_CPU` | `host,pmu=off` | QEMU `-cpu` argument |
 | `VM_NET_MODE` | `slirp` | `slirp` (default, `RuntimeDefault`-seccomp safe), `passt`, or `none` |
 | `VM_GUEST_MAC` | `52:54:00:76:61:70` | Fixed guest `en0` VirtIO NIC MAC address |
-| `VM_GFX_DEVICE` | `pvg-vulkan-mmio` | `pvg-vulkan-mmio` or `none` (headless stub MMIO) |
-| `PVG_LAVAPIPE_THREADS` | `1` | `LP_NUM_THREADS` when using `pvg-vulkan-mmio` |
+| `VM_GFX_DEVICE` | `none` | `none` (default, headless stub MMIO for CI) or `pvg-vulkan-mmio` (opt-in Vulkan/lavapipe) |
+| `PVG_LAVAPIPE_THREADS` | `1` | `LP_NUM_THREADS` (only used when `VM_GFX_DEVICE=pvg-vulkan-mmio`) |
 | `VMAPPLE_APFS_UNENC_PATCH` | `1` | Enable unencrypted Data volume APFS gate patch (`25F84` and `26B131`) |
 | `ACTIONS_RUNNER_INPUT_JITCONFIG` | *(unset)* | ARC one-shot JIT runner config written to `CISEED:/jitconfig` |
 | `RUNNER_JITCONFIG` | *(unset)* | Fallback JIT config variable |

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ephemeral headless ARM64 macOS 26 QEMU/KVM CI runner entrypoint for Talos
+# Ephemeral headless ARM64 macOS 26 / 27 QEMU/KVM CI runner entrypoint for Talos
 # Kubernetes on NVIDIA DGX Spark (GB10, 64 KiB host pages, restricted PSA).
 set -euo pipefail
 
@@ -26,7 +26,7 @@ VM_MEMORY_MB="${VM_MEMORY_MB:-16384}"
 VM_KVM_CPU="${VM_KVM_CPU:-host,pmu=off}"
 VM_NET_MODE="${VM_NET_MODE:-slirp}"
 VM_GUEST_MAC="${VM_GUEST_MAC:-52:54:00:76:61:70}"
-VM_GFX_DEVICE="${VM_GFX_DEVICE:-pvg-vulkan-mmio}"
+VM_GFX_DEVICE="${VM_GFX_DEVICE:-none}"
 PVG_LAVAPIPE_THREADS="${PVG_LAVAPIPE_THREADS:-1}"
 CACHE_HOST="${CACHE_HOST:-macos-ci-cache.macos-ci-cache.svc.cluster.local}"
 CACHE_NBD_PORT="${CACHE_NBD_PORT:-10809}"
