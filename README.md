@@ -352,7 +352,11 @@ The display remains black:
 
 ```text
 README.md                       this complete public guide
+Dockerfile                      multi-stage ARM64 container for K8s/Spark CI runners
+docker/entrypoint.sh            restricted-PSA P-core-pinned QEMU/KVM CI entrypoint
+docs/kubernetes-spark-ci.md     DGX Spark (64 KiB) + Talos Kubernetes CI runner guide
 patches/qemu-upstream/          unified patches applied over vendor/qemu-upstream
+scripts/golden-image/           reproducible macOS 26.5.2 (25F84) VM builder scripts
 scripts/setup-ubuntu-arm64.sh   tested Ubuntu dependencies and host setup
 scripts/build-linux-arm64.sh    clean source check and QEMU/Vulkan build
 scripts/run-linux-arm64.sh      measured snapshot-only Axion profile

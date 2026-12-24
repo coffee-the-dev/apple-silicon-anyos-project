@@ -71,3 +71,8 @@ Guest serial output (`pl011` UART) streams directly to container `stdout` (`-ser
 | `RUNNER_JITCONFIG` | *(unset)* | Fallback JIT config variable |
 | `RUNNER_SELFTEST_SCRIPT` | *(unset)* | Optional test script written to `CISEED:/selftest.sh` |
 | `RUNNER_SELFTEST_SCRIPT_B64` | *(unset)* | Base64-encoded variant of `RUNNER_SELFTEST_SCRIPT` |
+
+## Golden Image Builder Scripts
+
+Reproducible Apple Silicon host scripts for creating a fresh macOS 26.5.2 (`25F84`) golden VM image with `Virtualization.framework`, provisioning CLT + GitHub Actions Runner + ephemeral `CISEED` `LaunchDaemon`, trimming `aux.img` to the exact 32 MiB `HUFA` payload, and staging to private cluster NFS live in [`scripts/golden-image/`](../scripts/golden-image/README.md).
+
