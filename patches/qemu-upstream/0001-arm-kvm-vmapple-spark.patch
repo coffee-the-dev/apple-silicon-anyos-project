@@ -1,16 +1,18 @@
 From: apple-silicon-anyos-project
-Subject: [PATCH 1/2] target/arm/kvm: vmapple KVM support for 64 KiB DGX Spark
+Subject: [PATCH 1/2] target/arm/kvm: vmapple KVM support for 64 KiB DGX Spark & macOS 26/27
 
 Applies repository KVM adaptations on top of upstream QEMU b83371668192a705b878e909c5ae9c1233cbd5fb:
-- Propagate host CNTFRQ_EL0 into cpu->gt_cntfrq_hz for AVPBooter timebase patching.
+- Propagate host CNTFRQ_EL0 into cpu->gt_cntfrq_hz for AVPBooter & ADT timebase patching.
+- Cap KVM_REG_ARM_PSCI_VERSION to PSCI 1.1 for vmapple on Linux 6.13+/7.x hosts.
 - Install KVM_ARM_VM_SMCCC_FILTER for Apple vendor HVCs (0xC1000000..+0x100) and
-  PSCI_0_2_FN64_CPU_ON (0xC4000003) PAC key sharing across all 10 Pointer Auth registers.
+  PSCI_0_2_FN64_CPU_ON (0xC4000003) PAC key sharing across all 10 Pointer Auth registers,
+  plus synchronous ADT timebase-frequency patching on the first Apple vendor HVC.
 - Emulate KVM_EXIT_ARM_NISV (ISV=0 AArch64 indexed/pair/SIMD MMIO) and dispatch
   in-kernel GICv3 accesses to kvm_arm_gicv3_nisv_access().
 - Include default-off VMAPPLE_KVM_ECV_AB=1 diagnostic (from vendor/qemu-patches/0007).
 ---
 diff --git a/target/arm/kvm.c b/target/arm/kvm.c
-index a54ef51e..834dbff4 100644
+index a54ef51e..5907e44d 100644
 --- a/target/arm/kvm.c
 +++ b/target/arm/kvm.c
 @@ -36,6 +36,9 @@
@@ -89,7 +91,7 @@ index a54ef51e..834dbff4 100644
      return ret;
  }
  
-@@ -1427,6 +1482,412 @@ static void kvm_arm_vm_state_change(void *opaque, bool running, RunState state)
+@@ -1427,6 +1482,422 @@ static void kvm_arm_vm_state_change(void *opaque, bool running, RunState state)
      }
  }
  
@@ -195,6 +197,7 @@ index a54ef51e..834dbff4 100644
 +    }
 +
 +    if (cap_apple_hvc_filter && (func_id & 0xffffff00u) == 0xc1000000u) {
++        vmapple_kvm_sync_adt_timebase();
 +        env->xregs[0] = 0;
 +        return 0;
 +    }
@@ -232,10 +235,19 @@ index a54ef51e..834dbff4 100644
 +                    psci_ret = QEMU_PSCI_RET_ON_PENDING;
 +                } else {
 +                    VMAppleKvmCpuOnInfo *info = g_new0(VMAppleKvmCpuOnInfo, 1);
++                    unsigned int pac_count = 0;
++                    for (i = 0; i < G_N_ELEMENTS(pac_valid); i++) {
++                        if (pac_valid[i]) {
++                            pac_count++;
++                        }
++                    }
 +                    info->entry = entry;
 +                    info->context_id = context_id;
 +                    memcpy(info->pac_vals, pac_vals, sizeof(pac_vals));
 +                    memcpy(info->pac_valid, pac_valid, sizeof(pac_valid));
++                    info_report("vmapple: PSCI CPU_ON mpidr=0x%" PRIx64
++                                " entry=0x%" PRIx64 " pac_keys=%u/10",
++                                mpidr, entry, pac_count);
 +                    arm_set_cpu_power_state(target_cpu, PSCI_ON_PENDING);
 +                    async_run_on_cpu(target_cs, vmapple_kvm_cpu_on_async_work,
 +                                     RUN_ON_CPU_HOST_PTR(info));
@@ -502,7 +514,7 @@ index a54ef51e..834dbff4 100644
  /**
   * kvm_arm_handle_dabt_nisv:
   * @cpu: ARMCPU
-@@ -1440,6 +1901,15 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
+@@ -1440,6 +1911,15 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
                                      uint64_t fault_ipa)
  {
      CPUARMState *env = &cpu->env;
@@ -518,7 +530,7 @@ index a54ef51e..834dbff4 100644
      /*
       * Request KVM to inject the external data abort into the guest
       */
-@@ -1560,6 +2030,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
+@@ -1560,6 +2040,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
          ret = kvm_arm_handle_dabt_nisv(cpu, run->arm_nisv.esr_iss,
                                         run->arm_nisv.fault_ipa);
          break;
@@ -528,7 +540,39 @@ index a54ef51e..834dbff4 100644
      default:
          qemu_log_mask(LOG_UNIMP, "%s: un-handled exit reason %d\n",
                        __func__, run->exit_reason);
-@@ -2052,6 +2525,68 @@ int kvm_arch_init_vcpu(CPUState *cs)
+@@ -2018,6 +2501,31 @@ int kvm_arch_init_vcpu(CPUState *cs)
+         }
+     }
+ 
++    /*
++     * macOS ApplePSCI rejects PSCI 1.2/1.3 ("unsupported PSCI version 1.3")
++     * advertised by default on newer Linux KVM kernels (e.g. 6.13+/7.x),
++     * leaving secondary vCPUs offline. Cap vmapple to PSCI 1.1 unless the
++     * user explicitly configured kvm-psci-version.
++     */
++    if (!cpu->psci_version &&
++        object_dynamic_cast(OBJECT(current_machine), TYPE_VMAPPLE_MACHINE)) {
++        if (!kvm_get_one_reg(cs, KVM_REG_ARM_PSCI_VERSION, &psciver) &&
++            psciver > QEMU_PSCI_VERSION_1_1) {
++            uint64_t capped = QEMU_PSCI_VERSION_1_1;
++            if (kvm_set_one_reg(cs, KVM_REG_ARM_PSCI_VERSION, &capped) == 0) {
++                if (cs->cpu_index == 0) {
++                    info_report("vmapple: capped KVM PSCI version %d.%d -> 1.1",
++                                (int)PSCI_VERSION_MAJOR(psciver),
++                                (int)PSCI_VERSION_MINOR(psciver));
++                }
++            } else {
++                warn_report("vmapple: failed to cap KVM PSCI version %d.%d -> 1.1",
++                            (int)PSCI_VERSION_MAJOR(psciver),
++                            (int)PSCI_VERSION_MINOR(psciver));
++            }
++        }
++    }
++
+     if (cpu->psci_version) {
+         psciver = cpu->psci_version;
+         ret = kvm_set_one_reg(cs, KVM_REG_ARM_PSCI_VERSION, &psciver);
+@@ -2052,6 +2560,68 @@ int kvm_arch_init_vcpu(CPUState *cs)
      }
      cpu->mp_affinity = mpidr & ARM64_AFFINITY_MASK;
  

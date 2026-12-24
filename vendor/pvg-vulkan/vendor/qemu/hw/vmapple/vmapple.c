@@ -15,6 +15,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "qemu/bitops.h"
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
@@ -86,9 +89,15 @@ struct VMAppleMachineState {
     unsigned int kvm_apfs_patch_count;
     unsigned int kvm_apfs_scan_attempts;
     int64_t kvm_apfs_last_scan_ms;
+    QemuMutex kvm_adt_lock;
+    unsigned int kvm_adt_timebase_patch_count;
+    int64_t kvm_adt_last_scan_ms;
+    bool kvm_adt_hvc_synced;
 };
 
 OBJECT_DECLARE_SIMPLE_TYPE(VMAppleMachineState, VMAPPLE_MACHINE)
+
+static VMAppleMachineState *vmapple_kvm_machine;
 
 /*
  * Target-owned register seam for the target-neutral PVG MMIO shim.  The
@@ -135,23 +144,49 @@ uint64_t vmapple_current_cpu_ttbr0_el1(void)
     return ARM_CPU(cs)->env.cp15.ttbr0_el[1];
 }
 
-static bool vmapple_mlsie_string_adds(uint32_t file, uint32_t func,
-                                      uint32_t format)
+static bool vmapple_mlsie_string_adds_26(uint32_t file, uint32_t func,
+                                         uint32_t format)
 {
-    /* 25F71 live-KC layout, then the matched 25F84 artifact layout. */
+    /* 25F71 (26.5) live-KC layout, then matched 25F84 (26.5.2) layout. */
     return (file == 0x91356d29u && func == 0x9136a14au &&
             format == 0x9135d400u) ||
            (file == 0x913b6129u && func == 0x913c954au &&
-           format == 0x913bc800u);
+            format == 0x913bc800u);
+}
+
+static bool vmapple_mlsie_string_adds_27(uint32_t file, uint32_t func,
+                                         uint32_t format)
+{
+    /* 26B131 (macOS 27.2.1): file in x8 (+0x0c), func in x9 (+0x14), fmt in x0 (+0x20). */
+    return file == 0x91331d08u && func == 0x91345129u &&
+           format == 0x91338400u;
+}
+
+static bool vmapple_mlsie_preamble_at(const uint8_t *ram, size_t pre_off,
+                                      size_t scan_len)
+{
+    if (pre_off + 36 > scan_len) {
+        return false;
+    }
+    if (ldl_le_p(ram + pre_off) != 0x52809cc8u) {
+        return false;
+    }
+    return vmapple_mlsie_string_adds_26(ldl_le_p(ram + pre_off + 8),
+                                        ldl_le_p(ram + pre_off + 16),
+                                        ldl_le_p(ram + pre_off + 32)) ||
+           vmapple_mlsie_string_adds_27(ldl_le_p(ram + pre_off + 12),
+                                        ldl_le_p(ram + pre_off + 20),
+                                        ldl_le_p(ram + pre_off + 32));
 }
 
 /*
- * Explicitly authorized compatibility seam for the pinned, intentionally
- * unencrypted 25F84 Data volume.  This is KVM-only and opt-in through the
- * exact value VMAPPLE_APFS_UNENC_PATCH=1.  It is deliberately all-or-nothing:
- * locate exactly two word-aligned copies of the complete six-instruction
- * apfs_mount_crypto_check gate before changing either, then replace only each
- * final `cbnz w8, panic` with a NOP.  Any other census leaves RAM untouched.
+ * Explicitly authorized compatibility seam for pinned, intentionally
+ * unencrypted macOS Data volumes (25F84 and 26B131 share the identical
+ * six-instruction apfs_mount_crypto_check gate).  This is KVM-only and opt-in
+ * through the exact value VMAPPLE_APFS_UNENC_PATCH=1.  It is deliberately
+ * all-or-nothing: locate exactly two word-aligned copies of the complete
+ * six-instruction gate before changing either, then replace only each final
+ * `cbnz w8, panic` with a NOP.  Any other census leaves RAM untouched.
  */
 static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
                                                 uint8_t *ram,
@@ -231,6 +266,153 @@ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
     return true;
 }
 
+static unsigned int vmapple_patch_adt_timebase_range(uint8_t *buf, size_t len,
+                                                     uint64_t host_hz)
+{
+    /*
+     * Apple DeviceTreeNodeProperty binary layout:
+     *   char     name[32];  // NUL-padded ("timebase-frequency")
+     *   uint32_t length;    // bit 31 = template flag, bits [30:0] = byte len
+     *   uint8_t  val[];     // 8-byte (or 4-byte) LE frequency in Hz
+     *
+     * DeviceTree.vma2macosap hardcodes 24000000 Hz on /cpus/cpu0..31; XNU's
+     * pe_identify_machine() reads this ADT property rather than CNTFRQ_EL0,
+     * causing a (host_hz / 24 MHz) clock runaway on non-24 MHz ARM64 hosts.
+     */
+    static const uint8_t needle[32] = "timebase-frequency";
+    const uint64_t native_hz = 24000000ULL;
+    uint8_t *cur = buf;
+    uint8_t *end = buf + len;
+    unsigned int count = 0;
+
+    while ((size_t)(end - cur) >= sizeof(needle) + 8) {
+        uint8_t *hit = memmem(cur, (size_t)(end - cur), needle, sizeof(needle));
+        uint32_t prop_len;
+
+        if (!hit || (size_t)(end - hit) < sizeof(needle) + 8) {
+            break;
+        }
+        prop_len = ldl_le_p(hit + 32) & 0x7fffffffu;
+        if (prop_len == 8 && (size_t)(end - hit) >= sizeof(needle) + 12) {
+            if (ldq_le_p(hit + 36) == native_hz) {
+                stq_le_p(hit + 36, host_hz);
+                count++;
+                cur = hit + 44;
+                continue;
+            }
+        } else if (prop_len == 4 && host_hz <= UINT32_MAX) {
+            if (ldl_le_p(hit + 36) == (uint32_t)native_hz) {
+                stl_le_p(hit + 36, (uint32_t)host_hz);
+                count++;
+                cur = hit + 40;
+                continue;
+            }
+        }
+        cur = hit + 4;
+    }
+    return count;
+}
+
+static unsigned int vmapple_kvm_patch_adt_timebase(VMAppleMachineState *vms,
+                                                   bool full_resident_scan)
+{
+    MachineState *machine = MACHINE(vms);
+    uint64_t host_hz;
+    uint8_t *ram;
+    uint64_t ram_size;
+    unsigned int patched = 0;
+
+    if (!kvm_enabled() || !first_cpu ||
+        getenv("VMAPPLE_NO_KVM_ADT_TIMEBASE_PATCH")) {
+        return 0;
+    }
+    host_hz = ARM_CPU(first_cpu)->gt_cntfrq_hz;
+    if (host_hz == 0 || host_hz == 24000000ULL) {
+        return 0;
+    }
+
+    ram = memory_region_get_ram_ptr(machine->ram);
+    ram_size = machine->ram_size;
+    if (!ram || ram_size == 0) {
+        return 0;
+    }
+
+    qemu_mutex_lock(&vms->kvm_adt_lock);
+    if (full_resident_scan) {
+#ifdef __linux__
+        size_t psize = qemu_real_host_page_size();
+        size_t npages = (size_t)((ram_size + psize - 1) / psize);
+        g_autofree unsigned char *vec = g_malloc(npages);
+
+        /* Scan only host-resident guest pages so untouched RAM stays unallocated. */
+        if (mincore(ram, (size_t)ram_size, vec) == 0) {
+            size_t p = 0;
+            while (p < npages) {
+                size_t start;
+                uint64_t off, end;
+
+                while (p < npages && !(vec[p] & 1)) {
+                    p++;
+                }
+                if (p >= npages) {
+                    break;
+                }
+                start = p;
+                while (p < npages && (vec[p] & 1)) {
+                    p++;
+                }
+                off = (uint64_t)start * psize;
+                end = MIN((uint64_t)p * psize, ram_size);
+                patched += vmapple_patch_adt_timebase_range(
+                    ram + off, (size_t)(end - off), host_hz);
+            }
+        } else {
+            patched += vmapple_patch_adt_timebase_range(
+                ram, (size_t)MIN(ram_size, 0x40000000ULL), host_hz);
+        }
+#else
+        patched += vmapple_patch_adt_timebase_range(
+            ram, (size_t)MIN(ram_size, 0x40000000ULL), host_hz);
+#endif
+    } else {
+        patched += vmapple_patch_adt_timebase_range(
+            ram, (size_t)MIN(ram_size, 0x10000000ULL), host_hz);
+    }
+    if (patched > 0) {
+        smp_wmb();
+        vms->kvm_adt_timebase_patch_count += patched;
+        info_report("vmapple: KVM ADT timebase-frequency 24000000 -> %" PRIu64
+                    " Hz (patched=%u total=%u)",
+                    host_hz, patched, vms->kvm_adt_timebase_patch_count);
+    }
+    qemu_mutex_unlock(&vms->kvm_adt_lock);
+    return patched;
+}
+
+void vmapple_kvm_sync_adt_timebase(void)
+{
+    VMAppleMachineState *vms = vmapple_kvm_machine;
+    bool kc_loaded;
+    int64_t now_ms;
+
+    if (!vms || qatomic_read(&vms->kvm_adt_hvc_synced)) {
+        return;
+    }
+
+    kc_loaded = qatomic_read(&vms->kvm_hvc_patch_count) > 0;
+    now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
+    if (!kc_loaded && vms->kvm_adt_last_scan_ms &&
+        now_ms - vms->kvm_adt_last_scan_ms < 50) {
+        return;
+    }
+    vms->kvm_adt_last_scan_ms = now_ms;
+
+    vmapple_kvm_patch_adt_timebase(vms, true);
+    if (kc_loaded) {
+        qatomic_set(&vms->kvm_adt_hvc_synced, true);
+    }
+}
+
 /*
  * Linux nested-KVM 6.8 consumes Apple's vendor HVC instead of forwarding it,
  * returning SMCCC_NOT_SUPPORTED even when the userspace filter was accepted.
@@ -284,11 +466,20 @@ static void vmapple_kvm_hvc_patch_tick(void *opaque)
                         ram_base + off + 8);
         }
 
-        if (vmapple_mlsie_string_adds(ldl_le_p(ram + off),
-                                      ldl_le_p(ram + off + 8),
-                                      ldl_le_p(ram + off + 0x18)) &&
+        if (vmapple_mlsie_string_adds_26(ldl_le_p(ram + off),
+                                         ldl_le_p(ram + off + 8),
+                                         ldl_le_p(ram + off + 0x18)) &&
             (ldl_le_p(ram + off + 0x1c) & 0xfc000000u) == 0x94000000u) {
             stl_le_p(ram + off + 0x1c, nop);
+            vms->kvm_mlsie_patch_count++;
+            patched++;
+        }
+
+        if (vmapple_mlsie_string_adds_27(ldl_le_p(ram + off),
+                                         ldl_le_p(ram + off + 8),
+                                         ldl_le_p(ram + off + 0x14)) &&
+            (ldl_le_p(ram + off + 0x18) & 0xfc000000u) == 0x94000000u) {
+            stl_le_p(ram + off + 0x18, nop);
             vms->kvm_mlsie_patch_count++;
             patched++;
         }
@@ -307,37 +498,61 @@ static void vmapple_kvm_hvc_patch_tick(void *opaque)
                         ram_base + off + 12);
         }
 
-        if (ldl_le_p(ram + off) == 0xd53b4228u) {
+        if ((ldl_le_p(ram + off) & 0xffffffe0u) == 0xd53b4220u) {
+            uint32_t reg = ldl_le_p(ram + off) & 0x1fu;
             uint32_t br = ldl_le_p(ram + off + 4);
-            bool is_tbz = (br & 0xfff8001fu) == 0x36480008u;
-            bool is_tbnz = (br & 0xfff8001fu) == 0x37480008u;
+            bool is_tbz = reg < 31 && (br & 0xfff8001fu) == (0x36480000u | reg);
+            bool is_tbnz = reg < 31 && (br & 0xfff8001fu) == (0x37480000u | reg);
 
             if (is_tbz || is_tbnz) {
                 int imm14 = (br >> 5) & 0x3fff;
-                size_t pre_off;
+                ssize_t pre_off_s;
                 bool valid;
 
                 if (imm14 & 0x2000) {
                     imm14 -= 0x4000;
                 }
-                pre_off = is_tbz ? off + 4 + (size_t)imm14 * 4 : off + 8;
-                valid = is_tbz ? imm14 > 0 && imm14 <= 600 : true;
-                valid = valid && pre_off + 36 <= scan_len;
-                if (valid &&
-                    ldl_le_p(ram + pre_off) == 0x52809cc8u &&
-                    vmapple_mlsie_string_adds(
-                        ldl_le_p(ram + pre_off + 8),
-                        ldl_le_p(ram + pre_off + 16),
-                        ldl_le_p(ram + pre_off + 32))) {
-                    uint32_t replacement = nop;
+                pre_off_s = is_tbz ? (ssize_t)off + 4 + (ssize_t)imm14 * 4
+                                   : (ssize_t)off + 8;
+                valid = is_tbz ? (imm14 != 0 && imm14 >= -1024 && imm14 <= 1024)
+                               : true;
+                valid = valid && pre_off_s >= 0 &&
+                        (size_t)pre_off_s + 4 <= scan_len;
+                if (valid) {
+                    size_t pre_off = (size_t)pre_off_s;
+                    bool matched = vmapple_mlsie_preamble_at(ram, pre_off,
+                                                             scan_len);
 
-                    if (is_tbnz) {
-                        replacement = 0x14000000u |
-                                      ((uint32_t)imm14 & 0x03ffffffu);
+                    if (!matched) {
+                        /* Follow a single unconditional branch trampoline (`b`). */
+                        uint32_t maybe_b = ldl_le_p(ram + pre_off);
+                        if ((maybe_b & 0xfc000000u) == 0x14000000u) {
+                            int32_t imm26 = (int32_t)(maybe_b & 0x03ffffffu);
+                            ssize_t hop_s;
+
+                            if (imm26 & 0x02000000) {
+                                imm26 -= 0x04000000;
+                            }
+                            hop_s = (ssize_t)pre_off + (ssize_t)imm26 * 4;
+                            if (imm26 != 0 && imm26 >= -1024 && imm26 <= 1024 &&
+                                hop_s >= 0) {
+                                matched = vmapple_mlsie_preamble_at(
+                                    ram, (size_t)hop_s, scan_len);
+                            }
+                        }
                     }
-                    stl_le_p(ram + off + 4, replacement);
-                    vms->kvm_mlsie_daif_patch_count++;
-                    patched++;
+
+                    if (matched) {
+                        uint32_t replacement = nop;
+
+                        if (is_tbnz) {
+                            replacement = 0x14000000u |
+                                          ((uint32_t)imm14 & 0x03ffffffu);
+                        }
+                        stl_le_p(ram + off + 4, replacement);
+                        vms->kvm_mlsie_daif_patch_count++;
+                        patched++;
+                    }
                 }
             }
         }
@@ -352,6 +567,11 @@ static void vmapple_kvm_hvc_patch_tick(void *opaque)
     apfs_complete = !complete ||
                     vmapple_kvm_patch_apfs_unencrypted(vms, ram,
                                                        machine->ram_size);
+    if (complete && (patched || (vms->kvm_adt_timebase_patch_count == 0 &&
+                                 (vms->kvm_hvc_stable_ticks == 0 ||
+                                  vms->kvm_hvc_stable_ticks == 5)))) {
+        vmapple_kvm_patch_adt_timebase(vms, true);
+    }
     if (complete && patched) {
         info_report("vmapple: complete KVM debug-root set hvc=%u impdef=%u kde=%u panic=%u el0=%u daif=%u",
                     vms->kvm_hvc_patch_count,
@@ -944,6 +1164,11 @@ static void mach_vmapple_init(MachineState *machine)
     arm_load_kernel(ARM_CPU(first_cpu), machine, &vms->bootinfo);
 
     qemu_register_reset(vmapple_reset, vms);
+
+    if (kvm_enabled()) {
+        qemu_mutex_init(&vms->kvm_adt_lock);
+        vmapple_kvm_machine = vms;
+    }
 
     if (kvm_enabled() && !getenv("VMAPPLE_NO_KVM_HVC_PATCH")) {
         vms->kvm_hvc_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
