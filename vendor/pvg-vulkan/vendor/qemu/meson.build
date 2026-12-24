@@ -4592,7 +4592,11 @@ endif
 subdir('scripts')
 subdir('tools')
 subdir('pc-bios')
-subdir('docs')
+build_docs = false
+sphinx_build = find_program('sphinx-build', required: false)
+if fs.is_file('docs/meson.build')
+  subdir('docs')
+endif
 subdir('pyvenv')
 # Tests are disabled on emscripten because they rely on host features that aren't
 # supported by emscripten (e.g. fork and unix socket).

@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "hw/core/cpu.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/arm/virt.h"
 #include "qemu/error-report.h"
@@ -807,11 +808,16 @@ static GICv3State *kvm_arm_gicv3_nisv_gic;
 static QemuMutex kvm_arm_gicv3_nisv_lock;
 
 /*
- * The vGIC register-state API takes every kernel vCPU mutex and returns
- * -EBUSY while any vCPU is in KVM_RUN. NISV exits are live guest MMIO, not a
- * migration stop. Serialize callers, kick peer KVM_RUN calls into userspace,
- * and retry the transient collision without changing QEMU CPU stop state.
+ * The vGIC register-state API takes every kernel vCPU mutex via
+ * lock_all_vcpus() and returns -EBUSY while any vCPU is inside KVM_RUN
+ * (including powered-off PSCI peers halted in kernel space). Fast-path
+ * uncontended accesses; on -EBUSY, temporarily leave cpu_exec and take an
+ * exclusive CPU section so all peers are safely parked outside KVM_RUN
+ * without holding the BQL or racing with peer re-entry.
  */
+bool kvm_arm_gicv3_nisv_access(uint64_t fault_ipa, bool is_write,
+                               uint32_t *data32);
+
 static int kvm_arm_gicv3_nisv_device_access(GICv3State *s, uint32_t group,
                                              uint64_t attr, uint32_t *data32,
                                              bool is_write)
@@ -822,28 +828,44 @@ static int kvm_arm_gicv3_nisv_device_access(GICv3State *s, uint32_t group,
         .attr = attr,
         .addr = (uintptr_t)data32,
     };
-    CPUState *cpu;
-    int ret = -EBUSY;
-    int attempt;
+    int ret;
 
-    qemu_mutex_lock(&kvm_arm_gicv3_nisv_lock);
-    /* Allow up to one second for a window with every peer out of KVM_RUN. */
-    for (attempt = 0; attempt < 10000; attempt++) {
+    ret = kvm_device_ioctl(s->dev_fd,
+                           is_write ? KVM_SET_DEVICE_ATTR
+                                    : KVM_GET_DEVICE_ATTR,
+                           &kvmattr);
+    if (ret == -EBUSY && current_cpu) {
+        bool was_running = current_cpu->running;
+
+        if (was_running) {
+            cpu_exec_end(current_cpu);
+        }
+        start_exclusive();
         ret = kvm_device_ioctl(s->dev_fd,
                                is_write ? KVM_SET_DEVICE_ATTR
                                         : KVM_GET_DEVICE_ATTR,
                                &kvmattr);
-        if (ret != -EBUSY) {
-            break;
+        end_exclusive();
+        if (was_running) {
+            cpu_exec_start(current_cpu);
         }
-        CPU_FOREACH(cpu) {
-            if (!qemu_cpu_is_self(cpu)) {
+    } else if (ret == -EBUSY) {
+        CPUState *cpu;
+        int attempt;
+
+        qemu_mutex_lock(&kvm_arm_gicv3_nisv_lock);
+        for (attempt = 0; attempt < 1000 && ret == -EBUSY; attempt++) {
+            CPU_FOREACH(cpu) {
                 cpu_exit(cpu);
             }
+            g_usleep(100);
+            ret = kvm_device_ioctl(s->dev_fd,
+                                   is_write ? KVM_SET_DEVICE_ATTR
+                                            : KVM_GET_DEVICE_ATTR,
+                                   &kvmattr);
         }
-        g_usleep(100);
+        qemu_mutex_unlock(&kvm_arm_gicv3_nisv_lock);
     }
-    qemu_mutex_unlock(&kvm_arm_gicv3_nisv_lock);
 
     if (ret < 0) {
         error_report("KVM_%s_DEVICE_ATTR failed for live GIC NISV access: "

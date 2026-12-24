@@ -603,9 +603,18 @@ void pvg_vulkan_dirty_harvest(PVGVgpuDirty *d)
             w++;
         }
         if (si >= 0) {
-            memory_region_reset_dirty(
-                slices[si].mr, slices[si].offset + (first.gpa - slices[si].gpa),
-                end - first.gpa, DIRTY_MEMORY_VGA);
+            uint64_t host_page = qemu_real_host_page_size();
+            uint64_t rel_start = first.gpa - slices[si].gpa;
+            uint64_t rel_end = end - slices[si].gpa;
+            uint64_t aligned_start = QEMU_ALIGN_DOWN(rel_start, host_page);
+            uint64_t aligned_end = MIN(slices[si].len,
+                                       QEMU_ALIGN_UP(rel_end, host_page));
+
+            if (aligned_end > aligned_start) {
+                memory_region_reset_dirty(
+                    slices[si].mr, slices[si].offset + aligned_start,
+                    aligned_end - aligned_start, DIRTY_MEMORY_VGA);
+            }
         }
         w++;
     }

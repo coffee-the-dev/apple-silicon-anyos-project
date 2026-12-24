@@ -21,8 +21,8 @@ DeviceTree*
 *.mobileprovision
 
 # Build and runtime output.
-target/
-build/
+/target/
+/build/
 vendor/pvg-vulkan/target/
 vendor/pvg-vulkan/vendor/qemu/build/
 vendor/metal2vulkan/target/
@@ -30,7 +30,7 @@ logs/
 pvg-live-runs/
 *.log
 *.core
-core.*
+/core.*
 
 # Editors and operating systems.
 .DS_Store

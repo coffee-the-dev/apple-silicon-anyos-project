@@ -25,5 +25,6 @@
 uint64_t vmapple_current_cpu_reg(int index);
 uint64_t vmapple_current_cpu_tpidr_el1(void);
 uint64_t vmapple_current_cpu_ttbr0_el1(void);
+void vmapple_kvm_sync_adt_timebase(void);
 
 #endif /* HW_VMAPPLE_VMAPPLE_H */

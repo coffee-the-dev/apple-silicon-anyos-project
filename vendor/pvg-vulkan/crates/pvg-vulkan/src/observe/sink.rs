@@ -119,18 +119,26 @@ fn test_path(kind: &str) -> String {
     format!("/tmp/pvg-vulkan-{kind}-test-{}.log", std::process::id())
 }
 
+#[cfg(not(test))]
+fn product_log_dir() -> String {
+    match std::env::var("PVG_VULKAN_LOG_DIR") {
+        Ok(dir) if !dir.is_empty() => dir.trim_end_matches('/').to_string(),
+        _ => "/tmp".to_string(),
+    }
+}
+
 pub(crate) fn fail_log_path() -> &'static str {
     #[cfg(test)]
     return FAIL_PATH.get_or_init(|| test_path("fail"));
     #[cfg(not(test))]
-    FAIL_PATH.get_or_init(|| "/tmp/pvg-vulkan-fail.log".to_string())
+    FAIL_PATH.get_or_init(|| format!("{}/pvg-vulkan-fail.log", product_log_dir()))
 }
 
 pub(crate) fn draw_log_path() -> &'static str {
     #[cfg(test)]
     return DRAW_PATH.get_or_init(|| test_path("draw"));
     #[cfg(not(test))]
-    DRAW_PATH.get_or_init(|| "/tmp/pvg-vulkan-draw.log".to_string())
+    DRAW_PATH.get_or_init(|| format!("{}/pvg-vulkan-draw.log", product_log_dir()))
 }
 
 /// Test-harness support: point the always-on sinks at per-process files so a

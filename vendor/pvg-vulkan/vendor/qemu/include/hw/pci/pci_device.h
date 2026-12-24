@@ -144,6 +144,9 @@ struct PCIDevice {
     /* Version id needed for VMState */
     int32_t version_id;
 
+    /* Link PCI capabilities in ascending config-space offset order */
+    bool ascending_capabilities;
+
     /* Offset of MSI capability in config space */
     uint8_t msi_cap;
 

@@ -27,6 +27,8 @@ repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 pvg="$repo_root/vendor/pvg-vulkan"
 translator="$repo_root/vendor/metal2vulkan"
 qemu="$pvg/vendor/qemu"
+upstream="$repo_root/vendor/qemu-upstream"
+patches_dir="$repo_root/patches/qemu-upstream"
 
 require_file() {
     [[ -f $1 ]] || {
@@ -41,6 +43,22 @@ require() {
         exit 1
     }
 }
+
+if [[ ! -f $upstream/target/arm/kvm.c || ! -f $upstream/plugins/core.c ]]; then
+    echo "preflight: upstream QEMU submodule is not initialized: $upstream" >&2
+    echo "preflight: run 'git submodule update --init --depth 1'" >&2
+    exit 1
+fi
+[[ -d $patches_dir ]] || {
+    echo "preflight: required patches directory missing: $patches_dir" >&2
+    exit 1
+}
+shopt -s nullglob
+patch_files=("$patches_dir"/*.patch)
+if [[ ${#patch_files[@]} -eq 0 ]]; then
+    echo "preflight: no patches found in $patches_dir" >&2
+    exit 1
+fi
 
 require_file "$pvg/Cargo.toml"
 require_file "$pvg/LICENSE"

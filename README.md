@@ -175,11 +175,14 @@ off on this host. More CPU cores do not become GPU execution units.
 
 ## Build
 
-Clone the repository on the ARM64 Linux host:
+Clone the repository and initialize the pinned upstream QEMU submodule
+(`vendor/qemu-upstream`, used to supply upstream `target/` and `core.{c,h}`
+files overlaid with `patches/qemu-upstream/` into the build workdir):
 
 ```bash
 git clone https://github.com/medfa12/apple-silicon-anyos-project.git
 cd apple-silicon-anyos-project
+git submodule update --init --depth 1
 ```
 
 Install the tested Ubuntu packages:
@@ -202,12 +205,15 @@ Build the translator, device, and QEMU:
 bash scripts/build-linux-arm64.sh
 ```
 
-The build script first checks that every repository-owned source seam is
-present, copies a clean source tree to `$HOME/pvg-live-src`, then builds QEMU
-with the Vulkan backend. It does not download Apple software. The public build
-disables QEMU's GnuTLS feature because this release deliberately omits QEMU's
-bundled TLS private-key test fixtures; the proven display is loopback-only VNC
-and does not use QEMU TLS.
+The build script first checks that every repository-owned source seam and the
+`vendor/qemu-upstream` submodule are present, copies a clean source tree to
+`$HOME/pvg-live-src`, overlays the missing upstream `target/` and `core.{c,h}`
+files plus `patches/qemu-upstream/*.patch` via
+`scripts/pvg_vulkan/assemble_qemu_source.sh`, then builds QEMU with the Vulkan
+backend. It does not download Apple software. The public build disables QEMU's
+GnuTLS feature because this release deliberately omits QEMU's bundled TLS
+private-key test fixtures; the proven display is loopback-only VNC and does not
+use QEMU TLS.
 
 ## Run
 
@@ -346,11 +352,17 @@ The display remains black:
 
 ```text
 README.md                       this complete public guide
+Dockerfile                      multi-stage ARM64 container for K8s/Spark CI runners
+docker/entrypoint.sh            restricted-PSA P-core-pinned QEMU/KVM CI entrypoint
+docs/kubernetes-spark-ci.md     DGX Spark (64 KiB) + Talos Kubernetes CI runner guide
+patches/qemu-upstream/          unified patches applied over vendor/qemu-upstream
+scripts/golden-image/           reproducible macOS 26.5.2 / 27.2.1 VM builder scripts
 scripts/setup-ubuntu-arm64.sh   tested Ubuntu dependencies and host setup
 scripts/build-linux-arm64.sh    clean source check and QEMU/Vulkan build
 scripts/run-linux-arm64.sh      measured snapshot-only Axion profile
-scripts/pvg_vulkan/             lower-level build, launch, and safe-stop tools
+scripts/pvg_vulkan/             lower-level assembly, build, launch, and safe-stop tools
 vendor/pvg-vulkan/              device model plus repository-owned QEMU source
+vendor/qemu-upstream/           pinned upstream QEMU submodule (target/ + core.{c,h} base)
 vendor/metal2vulkan/            Metal AIR to SPIR-V translator
 ```
 

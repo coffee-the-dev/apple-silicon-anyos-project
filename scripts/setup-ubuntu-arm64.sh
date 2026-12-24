@@ -11,7 +11,7 @@ sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
     build-essential clang curl git libfdt-dev libglib2.0-dev \
     libpixman-1-dev libssl-dev libvulkan1 llvm mesa-vulkan-drivers \
-    netcat-openbsd nettle-dev ninja-build passt pkg-config python3 \
+    netcat-openbsd nettle-dev ninja-build passt patch pkg-config python3 \
     python3-venv qemu-system-data rsync rustup spirv-tools vulkan-tools \
     zlib1g-dev
 
