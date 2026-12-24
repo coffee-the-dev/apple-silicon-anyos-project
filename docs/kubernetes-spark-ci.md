@@ -16,7 +16,7 @@ Key QEMU/KVM changes in this repository:
    - PCI devices pass `romfile=` to prevent sub-64 KiB option-ROM memory slots.
    - Non-hugepage anonymous RAM (`-m <MB>M`) is used directly (`THP=[never]`, zero hugepage pre-allocation required).
    - `Dockerfile` verifies `readelf -lW` `LOAD` segment alignment `>= 0x10000` on `qemu-system-aarch64`, `qemu-img`, and `qemu-nbd`.
-2. **ARM64 KVM `vmapple` bring-up (`target/arm/kvm.c`, `hw/vmapple/aes.c`, `hw/vmapple/vmapple.c`, `hw/intc/arm_gicv3_kvm.c`):**
+2. **ARM64 KVM `vmapple` bring-up (`patches/qemu-upstream/0001-arm-kvm-vmapple-spark.patch` -> `target/arm/kvm.c`, plus `hw/vmapple/aes.c`, `hw/vmapple/vmapple.c`, `hw/intc/arm_gicv3_kvm.c`):**
    - Propagates the host's real `CNTFRQ_EL0` into `cpu->gt_cntfrq_hz` so `vmapple_firmware_init()` patches `AVPBooter`'s 24 MHz timebase constant AND `vmapple_kvm_patch_adt_timebase()` patches `DeviceTree.vma2macosap`'s `/cpus/cpu*/timebase-frequency` (`24000000` -> host `CNTFRQ_EL0`, e.g. `1000000000 Hz` on GB10) via resident-page `mincore()` scan plus a synchronous first-Apple-HVC hook before XNU's `pe_identify_machine()`.
    - Automatically caps `KVM_REG_ARM_PSCI_VERSION` to PSCI `1.1` for `vmapple` on newer Linux kernels (6.13+/7.x default to PSCI 1.3, which macOS `ApplePSCI` rejects), enabling full multi-vCPU bring-up alongside `KVM_ARM_VM_SMCCC_FILTER` (`PSCI_0_2_FN64_CPU_ON` PAC key sharing across all 10 Pointer Authentication registers and Apple vendor HVC `0xC1000000..+0x100` forwarding).
    - Emulates `KVM_EXIT_ARM_NISV` (ISV=0 AArch64 indexed/pair/SIMD MMIO loads/stores) and dispatches in-kernel GICv3 accesses to `kvm_arm_gicv3_nisv_access()`, using `start_exclusive()` on `-EBUSY` so peer vCPUs are parked safely outside `KVM_RUN` without spinning or BQL deadlocks.
@@ -32,9 +32,14 @@ Key QEMU/KVM changes in this repository:
 
 ## Container Image
 
-Build natively for `linux/arm64`:
+Initialize the pinned upstream QEMU submodule (`vendor/qemu-upstream`, commit
+`b83371668192a705b878e909c5ae9c1233cbd5fb`), then build natively for `linux/arm64`
+(`Dockerfile` runs `scripts/pvg_vulkan/assemble_qemu_source.sh` to overlay
+omitted upstream `target/` + `core.{c,h}` files and apply
+`patches/qemu-upstream/*.patch` without modifying the tracked git tree):
 
 ```bash
+git submodule update --init --depth 1
 docker buildx build --platform linux/arm64 \
   -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.3 .
 ```
