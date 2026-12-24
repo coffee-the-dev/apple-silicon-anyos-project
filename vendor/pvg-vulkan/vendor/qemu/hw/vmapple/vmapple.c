@@ -1227,6 +1227,13 @@ static bool vmapple_get_vgic_bases(const MachineState *ms,
 }
 
 static GlobalProperty vmapple_compat_defaults[] = {
+    /*
+     * macOS 27's AppleVirtIOPCITransport loops infinitely when PCI capability
+     * next pointers walk backwards (QEMU's default head-insertion order).
+     * Link PCI capabilities in strictly ascending config-space offset order
+     * for all PCI devices on vmapple.
+     */
+    { TYPE_PCI_DEVICE, "x-ascending-capabilities", "on" },
     { TYPE_VIRTIO_PCI, "disable-legacy", "on" },
     /*
      * macOS XHCI driver attempts to schedule events onto even rings 1 & 2

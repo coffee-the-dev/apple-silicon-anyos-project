@@ -99,6 +99,8 @@ static const Property pci_props[] = {
                     QEMU_PCIE_ERR_UNC_MASK_BITNR, true),
     DEFINE_PROP_BIT("x-pcie-ari-nextfn-1", PCIDevice, cap_present,
                     QEMU_PCIE_ARI_NEXTFN_1_BITNR, false),
+    DEFINE_PROP_BOOL("x-ascending-capabilities", PCIDevice,
+                     ascending_capabilities, false),
     DEFINE_PROP_SIZE32("x-max-bounce-buffer-size", PCIDevice,
                      max_bounce_buffer_size, DEFAULT_MAX_BOUNCE_BUFFER_SIZE),
     DEFINE_PROP_STRING("sriov-pf", PCIDevice, sriov_pf),
@@ -2691,8 +2693,20 @@ int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,
 
     config = pdev->config + offset;
     config[PCI_CAP_LIST_ID] = cap_id;
-    config[PCI_CAP_LIST_NEXT] = pdev->config[PCI_CAPABILITY_LIST];
-    pdev->config[PCI_CAPABILITY_LIST] = offset;
+    if (pdev->ascending_capabilities) {
+        uint8_t prev = PCI_CAPABILITY_LIST;
+        uint8_t next = pdev->config[prev];
+
+        while (next && next < offset) {
+            prev = next + PCI_CAP_LIST_NEXT;
+            next = pdev->config[prev];
+        }
+        config[PCI_CAP_LIST_NEXT] = next;
+        pdev->config[prev] = offset;
+    } else {
+        config[PCI_CAP_LIST_NEXT] = pdev->config[PCI_CAPABILITY_LIST];
+        pdev->config[PCI_CAPABILITY_LIST] = offset;
+    }
     pdev->config[PCI_STATUS] |= PCI_STATUS_CAP_LIST;
     memset(pdev->used + offset, 0xFF, QEMU_ALIGN_UP(size, 4));
     /* Make capability read-only by default */
