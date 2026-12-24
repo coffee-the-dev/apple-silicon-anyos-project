@@ -1,0 +1,5 @@
+# The only LFS objects here are vendor/metal2vulkan's corpus ledgers, which live in its original repo.
+# pushurl keeps the pre-push hook's lock check on this repo; without it every push is rejected.
+[lfs]
+	url = https://github.com/steelbrain/metal2vulkan.git/info/lfs
+	pushurl = git@github.com:coffee-the-dev/apple-silicon-anyos-project.git
