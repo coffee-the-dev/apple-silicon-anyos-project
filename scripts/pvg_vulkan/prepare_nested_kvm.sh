@@ -14,6 +14,10 @@ command -v cargo >/dev/null || {
     echo 'prepare-nested-kvm: cargo is unavailable (provision rustup stable)' >&2
     exit 2
 }
+command -v patch >/dev/null || {
+    echo 'prepare-nested-kvm: patch is unavailable (install patch)' >&2
+    exit 2
+}
 
 # Ubuntu's versioned LLVM package can install only llvm-dis-N in /usr/bin,
 # while metal2vulkan invokes the unversioned name. Prefer its canonical bin
@@ -48,6 +52,7 @@ translator=$workdir/metal2vulkan
 mkdir -p "$workdir"
 rsync -a --delete --exclude=/target/ --exclude=/vendor/qemu/build/ \
     "$repo/vendor/pvg-vulkan/" "$checkout/"
+"$repo/scripts/pvg_vulkan/assemble_qemu_source.sh" "$checkout/vendor/qemu"
 rsync -a --delete --exclude=/target/ "$repo/vendor/metal2vulkan/" "$translator/"
 
 cd "$checkout"

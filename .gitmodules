@@ -1,0 +1,4 @@
+[submodule "vendor/qemu-upstream"]
+	path = vendor/qemu-upstream
+	url = https://github.com/qemu/qemu.git
+	shallow = true
