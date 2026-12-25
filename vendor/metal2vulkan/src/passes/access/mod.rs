@@ -1717,4 +1717,38 @@ mod byte_reinterpret_tests {
             "a Private-storage scalar chain is not turned into OpPtrAccessChain"
         );
     }
+
+    /// A 0-index `OpInBoundsAccessChain %ptr_float %base` carries only `[Base]` (no Element index).
+    /// `OpPtrAccessChain` requires at least `[Base, Element]`, so flipping a 0-index chain would
+    /// emit a malformed 4-word SPIR-V instruction. The pass must leave it as `OpInBoundsAccessChain`.
+    #[test]
+    fn scalar_pointer_arithmetic_preserves_zero_index_inbounds_chain() {
+        let mut ctx = Ctx::new(Module::new());
+        let float = ctx.ty_float();
+        let ptr_float = ctx.ty_ptr(StorageClass::StorageBuffer, float);
+        let base = storage_buffer_var(&mut ctx, ptr_float);
+        let chain_id = ctx.module.fresh_id();
+        let ops = vec![Operand::IdRef(base)];
+        install_entry(
+            &mut ctx,
+            vec![Instruction::new(
+                Op::InBoundsAccessChain,
+                Some(ptr_float),
+                Some(chain_id),
+                ops.clone(),
+            )],
+        );
+
+        rewrite_scalar_pointer_arithmetic_access_chains(&mut ctx, 0);
+
+        let inst = only_inst(&ctx);
+        assert_eq!(
+            inst.class.opcode,
+            Op::InBoundsAccessChain,
+            "a 0-index chain (only Base operand) must not be rewritten to OpPtrAccessChain"
+        );
+        assert_eq!(inst.result_type, Some(ptr_float));
+        assert_eq!(inst.result_id, Some(chain_id));
+        assert_eq!(inst.operands, ops);
+    }
 }

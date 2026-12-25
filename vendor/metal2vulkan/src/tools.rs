@@ -412,6 +412,21 @@ pub(crate) fn llc_vulkan_spirv_inline_sroa_raw_with_sidecar(
     native::emit_vulkan_spirv_inline_sroa_raw_with_sidecar(san_ll, kern, entry_name, buffer_layouts)
 }
 
+pub(crate) fn llc_vulkan_spirv_inline_sroa_raw_with_workgroup_sidecar(
+    san_ll: &str,
+    _tmp: &Path,
+    kern: Option<&crate::meta::KernMeta>,
+    entry_name: Option<&str>,
+    buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
+    native::emit_vulkan_spirv_inline_sroa_raw_with_workgroup_with_sidecar(
+        san_ll,
+        kern,
+        entry_name,
+        buffer_layouts,
+    )
+}
+
 /// Like [`llc_vulkan_spirv_inline_sroa_raw`], but ALSO enables the R2 cross-arm restructure — the
 /// missing composition for the straddle-loop-merge + cross-binding-phi cluster (05), where the raw
 /// model needs a restructured CFG before the following PSB rewrite can dissolve the cross-binding phi.

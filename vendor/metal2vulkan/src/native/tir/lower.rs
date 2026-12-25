@@ -143,6 +143,7 @@ pub(in crate::native) fn build(
             terminator,
             ret: ret_emit(&terminator_text),
             switch: switch_emit(&terminator_text),
+            loop_md: parse_loop_metadata_id(&terminator_text),
         });
         Ok(())
     };
@@ -305,6 +306,7 @@ pub(in crate::native) fn lower_block(
         terminator,
         ret: ret_emit(&cur_term_text),
         switch: switch_emit(&cur_term_text),
+        loop_md: parse_loop_metadata_id(&cur_term_text),
     })
 }
 
@@ -353,6 +355,7 @@ pub(in crate::native) fn lower_block_carrier_with_prefix(
         terminator: tail.terminator,
         ret: tail.ret,
         switch: tail.switch,
+        loop_md: tail.loop_md,
     })
 }
 
@@ -380,6 +383,7 @@ pub(in crate::native) fn lower_block_carrier_from_suffix(
         terminator: term.terminator,
         ret: term.ret,
         switch: term.switch,
+        loop_md: term.loop_md,
     })
 }
 
@@ -408,6 +412,7 @@ pub(in crate::native) fn lower_block_carrier_prefix(
         terminator: term.terminator,
         ret: term.ret,
         switch: term.switch,
+        loop_md: term.loop_md,
     })
 }
 

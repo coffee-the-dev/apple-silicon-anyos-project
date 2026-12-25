@@ -69,6 +69,18 @@ pub(in crate::native) fn parse_terminator(line: &str) -> Option<TirTerminator> {
     None
 }
 
+/// Extract the numeric metadata id from a trailing `, !llvm.loop !N` attachment on a terminator
+/// line (e.g., `br i1 %c, label %t, label %f, !llvm.loop !65` -> `Some(65)`).
+pub(in crate::native) fn parse_loop_metadata_id(line: &str) -> Option<u32> {
+    let (_, tail) = line.split_once("!llvm.loop")?;
+    let rest = tail.trim_start().strip_prefix('!')?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
 /// Every `label %X` target in a terminator's operand text, in order. Tolerates trailing metadata.
 pub(in crate::native) fn collect_labels(s: &str) -> Vec<String> {
     s.split("label ")

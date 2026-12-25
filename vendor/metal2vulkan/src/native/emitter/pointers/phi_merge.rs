@@ -281,7 +281,7 @@ impl Emitter {
         template: &RawBufferOffset,
     ) -> bool {
         incoming.iter().all(|(value, _)| {
-            let LlValue::Local(incoming_name) = value else {
+            let (LlValue::Local(incoming_name) | LlValue::Global(incoming_name)) = value else {
                 return false;
             };
             if let Some(raw) = self.raw_offsets.get(incoming_name) {
@@ -306,7 +306,7 @@ impl Emitter {
             return Ok(false);
         };
         let Some(template) = incoming.iter().find_map(|(value, _)| match value {
-            LlValue::Local(name) => self.raw_offsets.get(name).cloned(),
+            LlValue::Local(name) | LlValue::Global(name) => self.raw_offsets.get(name).cloned(),
             _ => None,
         }) else {
             return Ok(false);
@@ -318,20 +318,21 @@ impl Emitter {
         // (seeded in `network_pointees`) must reconcile on that real type via `pointer_merge_meta`, not
         // be flattened to a byte/word index here — the raw path is what strands `05/b00a8a8d`'s
         // `float*` incoming under a `uchar*` result. Defer so the typed merge path claims it.
-        // EXCEPT for a fully-RAW single-root induction: when every arm is raw-modeled under the
-        // template's root (or the loop-carried forward GEP off the phi itself), the typed merge path
-        // CANNOT express the phi — its arms materialize against the root's RAW declaration
-        // (`{ [0 x i32] }` block), so the seeded network pointee yields a mistyped element chain on one
-        // arm and the raw runtime-array base value on the other (`OpPhi` result/incoming type mismatch
-        // — the 4-row MPSRNNLSTMRecursionCombined banked floor family). The raw byte/word-index phi
-        // models the shape exactly, so it keeps the claim.
+        // EXCEPT for a fully-RAW single-root induction (or a raw-remodeled Workgroup global whose
+        // backing variable is already declared `[N x u32]`): when every arm is raw-modeled under
+        // the template's root (or the loop-carried forward GEP off the phi itself), the typed merge
+        // path CANNOT express the phi — its arms materialize against the root's RAW declaration
+        // (`{ [0 x i32] }` block or `[N x u32]` Workgroup array), so the seeded network pointee
+        // yields a mistyped element chain on one arm and the raw array base value on the other.
+        // The raw byte/word-index phi models the shape exactly, so it keeps the claim.
         if self.network_pointees.contains_key(name)
+            && !self.ir.raw_workgroup_globals.contains(&template.root)
             && !self.raw_only_induction_phi(name, incoming, &template)
         {
             return Ok(false);
         }
         let all_incoming_raw = incoming.iter().all(|(value, _)| match value {
-            LlValue::Local(name) => self.raw_offsets.contains_key(name),
+            LlValue::Local(name) | LlValue::Global(name) => self.raw_offsets.contains_key(name),
             _ => false,
         });
         // A raw phi can use word indices only when EVERY arm is word-aligned. Choosing the
@@ -340,8 +341,9 @@ impl Emitter {
         // that shape as byte offsets; `emit_raw_word_pointer_for_access` converts the byte cursor
         // only at a later access whose alignment proves it legal.
         let word_indexed = all_incoming_raw
+            && !self.values.contains_key(&raw_byte_index_name(name))
             && incoming.iter().all(|(value, _)| {
-                matches!(value, LlValue::Local(name) if self
+                matches!(value, LlValue::Local(name) | LlValue::Global(name) if self
                     .raw_offsets
                     .get(name)
                     .is_some_and(|raw| self.raw_pointer_word_aligned(raw)))
@@ -359,7 +361,7 @@ impl Emitter {
         let mut seen_incoming: HashMap<Word, Word> = HashMap::new();
         for (value, label) in incoming {
             let value_id = match value {
-                LlValue::Local(incoming_name) => {
+                LlValue::Local(incoming_name) | LlValue::Global(incoming_name) => {
                     if let Some(raw) = self.raw_offsets.get(incoming_name).cloned() {
                         if raw.root != template.root
                             || raw.addrspace != template.addrspace
@@ -382,7 +384,9 @@ impl Emitter {
                         } else {
                             return Ok(false);
                         }
-                    } else if self.values.contains_key(incoming_name) {
+                    } else if matches!(value, LlValue::Global(_))
+                        || self.values.contains_key(incoming_name)
+                    {
                         return Ok(false);
                     } else {
                         self.phi_value_id(
@@ -411,6 +415,15 @@ impl Emitter {
             ops.push(Operand::IdRef(label_id));
         }
         instructions.push(Self::inst(Op::Phi, Some(result_type), Some(result), ops));
+        let needs_nullness_phi = self.pointer_nullness.contains_key(name)
+            || incoming.iter().any(|(value, _)| match value {
+                LlValue::Zero => true,
+                LlValue::Local(inc) => self.pointer_nullness.contains_key(inc),
+                _ => false,
+            });
+        if needs_nullness_phi {
+            self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
+        }
         self.pointer_storage
             .insert(name.to_string(), llvm_pointer_storage(*addrspace)?);
         self.pointer_pointees

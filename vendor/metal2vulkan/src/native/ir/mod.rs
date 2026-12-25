@@ -115,6 +115,7 @@ pub(super) struct LlDeclaration {
 pub(super) struct LlGlobal {
     pub(super) name: String,
     pub(super) addrspace: u32,
+    pub(super) is_constant: bool,
     pub(super) ty: LlType,
     pub(super) initializer: Option<TypedValue>,
 }
@@ -164,6 +165,13 @@ pub(super) struct LlModule {
     /// as opposed to `air.texture`/sampler args that also arrive as `ptr addrspace(1)` params.
     pub(super) metadata_data_buffer_params: HashSet<(String, String)>,
     pub(super) raw_buffer_params: HashSet<(String, String)>,
+    /// Module-scope `addrspace(3)` (Workgroup) globals modeled as raw `[N x u32]` word arrays
+    /// (populated by `mark_all_device_buffers_raw(..., true)` so mixed-width/reinterpreted
+    /// threadgroup globals lower without logical-pointer bitcasts).
+    pub(super) raw_workgroup_globals: HashSet<String>,
+    /// AIR `!llvm.loop !N` metadata id -> resolved SPIR-V `LoopControl` (`UNROLL` for
+    /// `llvm.loop.unroll.{enable,full}`, `DONT_UNROLL` for `llvm.loop.unroll.disable`).
+    pub(super) loop_unroll_controls: HashMap<u32, spirv::LoopControl>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

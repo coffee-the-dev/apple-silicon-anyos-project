@@ -68,6 +68,17 @@ impl Emitter {
             LlType::Vector(elem, lanes) => {
                 let elem = self.resolve_type(elem)?;
                 let (elem_size, _) = self.raw_type_size_align(&elem)?;
+                if self.emit_raw_packed_word_vector_store(
+                    &elem,
+                    *lanes,
+                    elem_size,
+                    value,
+                    raw,
+                    access_align,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 let elem_ty = self.type_id(&elem)?;
                 for lane in 0..*lanes {
                     let lane_id = self.fresh();
@@ -89,6 +100,200 @@ impl Emitter {
                 Ok(())
             }
             scalar => self.emit_raw_scalar_store(scalar, value, raw, 0, access_align, instructions),
+        }
+    }
+
+    /// When a sub-word vector (`<2 x half>`, `<4 x half>`, `<2 x i16>`, `<4 x i16>`, `<4 x i8>`,
+    /// etc.) is stored to a word-backed raw buffer at a provably 4-byte-aligned offset and covers
+    /// whole 32-bit words, pack adjacent lanes into `u32` words and emit plain `OpStore %uint`
+    /// instead of per-byte `OpAtomicAnd` + `OpAtomicOr` RMWs.
+    fn emit_raw_packed_word_vector_store(
+        &mut self,
+        elem: &LlType,
+        lanes: u32,
+        elem_size: u64,
+        value: Word,
+        raw: &RawBufferOffset,
+        access_align: Option<u64>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if self.raw_byte_array_root_len(raw).is_some()
+            || !self.raw_word_access_can_use_word_index(raw, 0, access_align)
+        {
+            return Ok(false);
+        }
+        let total_bytes = u64::from(lanes).saturating_mul(elem_size);
+        if total_bytes == 0 || !total_bytes.is_multiple_of(4) {
+            return Ok(false);
+        }
+        match elem {
+            LlType::Half if elem_size == 2 && lanes >= 2 && lanes.is_multiple_of(2) => {
+                let uint_ty = self.type_id(&LlType::Int(32))?;
+                let v2half_ty = self.type_id(&LlType::Vector(Box::new(LlType::Half), 2))?;
+                let half_ty = self.type_id(&LlType::Half)?;
+                let words = lanes / 2;
+                for w in 0..words {
+                    let pair = if lanes == 2 {
+                        value
+                    } else {
+                        let lo = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::CompositeExtract,
+                            Some(half_ty),
+                            Some(lo),
+                            vec![Operand::IdRef(value), Operand::LiteralBit32(w * 2)],
+                        ));
+                        let hi = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::CompositeExtract,
+                            Some(half_ty),
+                            Some(hi),
+                            vec![Operand::IdRef(value), Operand::LiteralBit32(w * 2 + 1)],
+                        ));
+                        let pair = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::CompositeConstruct,
+                            Some(v2half_ty),
+                            Some(pair),
+                            vec![Operand::IdRef(lo), Operand::IdRef(hi)],
+                        ));
+                        pair
+                    };
+                    let word = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::Bitcast,
+                        Some(uint_ty),
+                        Some(word),
+                        vec![Operand::IdRef(pair)],
+                    ));
+                    self.emit_raw_word_store_for_access(
+                        raw,
+                        u64::from(w) * 4,
+                        word,
+                        access_align,
+                        instructions,
+                    )?;
+                }
+                Ok(true)
+            }
+            LlType::Int(16) | LlType::BFloat
+                if elem_size == 2 && lanes >= 2 && lanes.is_multiple_of(2) =>
+            {
+                let uint_ty = self.type_id(&LlType::Int(32))?;
+                let elem_ty = self.type_id(elem)?;
+                let shift16 = self.const_uint(16)?;
+                let words = lanes / 2;
+                for w in 0..words {
+                    let lo_lane = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::CompositeExtract,
+                        Some(elem_ty),
+                        Some(lo_lane),
+                        vec![Operand::IdRef(value), Operand::LiteralBit32(w * 2)],
+                    ));
+                    let hi_lane = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::CompositeExtract,
+                        Some(elem_ty),
+                        Some(hi_lane),
+                        vec![Operand::IdRef(value), Operand::LiteralBit32(w * 2 + 1)],
+                    ));
+                    let lo32 = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::UConvert,
+                        Some(uint_ty),
+                        Some(lo32),
+                        vec![Operand::IdRef(lo_lane)],
+                    ));
+                    let hi32 = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::UConvert,
+                        Some(uint_ty),
+                        Some(hi32),
+                        vec![Operand::IdRef(hi_lane)],
+                    ));
+                    let hi_shifted = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ShiftLeftLogical,
+                        Some(uint_ty),
+                        Some(hi_shifted),
+                        vec![Operand::IdRef(hi32), Operand::IdRef(shift16)],
+                    ));
+                    let word = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::BitwiseOr,
+                        Some(uint_ty),
+                        Some(word),
+                        vec![Operand::IdRef(lo32), Operand::IdRef(hi_shifted)],
+                    ));
+                    self.emit_raw_word_store_for_access(
+                        raw,
+                        u64::from(w) * 4,
+                        word,
+                        access_align,
+                        instructions,
+                    )?;
+                }
+                Ok(true)
+            }
+            LlType::Int(8) if elem_size == 1 && lanes >= 4 && lanes.is_multiple_of(4) => {
+                let uint_ty = self.type_id(&LlType::Int(32))?;
+                let byte_ty = self.type_id(&LlType::Int(8))?;
+                let words = lanes / 4;
+                for w in 0..words {
+                    let mut acc = 0;
+                    for b in 0..4u32 {
+                        let lane = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::CompositeExtract,
+                            Some(byte_ty),
+                            Some(lane),
+                            vec![Operand::IdRef(value), Operand::LiteralBit32(w * 4 + b)],
+                        ));
+                        let wide = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::UConvert,
+                            Some(uint_ty),
+                            Some(wide),
+                            vec![Operand::IdRef(lane)],
+                        ));
+                        let term = if b == 0 {
+                            wide
+                        } else {
+                            let shift = self.const_uint(b * 8)?;
+                            let shifted = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::ShiftLeftLogical,
+                                Some(uint_ty),
+                                Some(shifted),
+                                vec![Operand::IdRef(wide), Operand::IdRef(shift)],
+                            ));
+                            shifted
+                        };
+                        acc = if b == 0 {
+                            term
+                        } else {
+                            let next = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::BitwiseOr,
+                                Some(uint_ty),
+                                Some(next),
+                                vec![Operand::IdRef(acc), Operand::IdRef(term)],
+                            ));
+                            next
+                        };
+                    }
+                    self.emit_raw_word_store_for_access(
+                        raw,
+                        u64::from(w) * 4,
+                        acc,
+                        access_align,
+                        instructions,
+                    )?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 

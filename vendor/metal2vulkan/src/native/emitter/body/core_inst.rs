@@ -1171,7 +1171,7 @@ impl Emitter {
         align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        if let LlValue::Local(ptr_name) = &ptr.value {
+        if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &ptr.value {
             if let Some(vector_word) = self.vector_word_pointers.get(ptr_name).cloned() {
                 let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
                 self.emit_vector_word_store(&vector_word, &object.ty, object_id, instructions)?;
@@ -1532,7 +1532,7 @@ impl Emitter {
         let dst_ty = self.convert_dst_type(&name, dst_text)?;
         let src_ty = self.resolve_type(&src.ty)?;
         if matches!((&src_ty, &dst_ty), (LlType::Ptr(_), LlType::Ptr(_))) {
-            if let LlValue::Local(src_name) = &src.value {
+            if let LlValue::Local(src_name) | LlValue::Global(src_name) = &src.value {
                 if let Some(selected) = self.selected_load_pointers.get(src_name).cloned() {
                     self.selected_load_pointers.insert(name.clone(), selected);
                     if let Some(storage) = self.pointer_storage.get(src_name).copied() {
@@ -1631,7 +1631,7 @@ impl Emitter {
             }
         };
         if matches!(dst_ty, LlType::Ptr(_)) {
-            if let LlValue::Local(src_name) = &src.value {
+            if let LlValue::Local(src_name) | LlValue::Global(src_name) = &src.value {
                 if let Some(storage) = self.pointer_storage.get(src_name).copied() {
                     self.pointer_storage.insert(name.clone(), storage);
                 }
@@ -1674,7 +1674,7 @@ impl Emitter {
     ) -> Result<(), String> {
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
-        if let LlValue::Local(ptr_name) = &load.ptr.value {
+        if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &load.ptr.value {
             if let Some(selected) = self.selected_load_pointers.get(ptr_name).cloned() {
                 self.emit_selected_pointer_load(
                     result,

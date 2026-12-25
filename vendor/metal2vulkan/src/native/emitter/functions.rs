@@ -2,6 +2,228 @@ use super::*;
 use crate::native::cfg::BodyBlock;
 use std::collections::{HashMap, HashSet};
 
+/// Resolve each loop header's SPIR-V `LoopControl` from AIR `!llvm.loop` attachments on its
+/// back-edge(s). Requires unanimous agreement across every dominated back-edge targeting `header`,
+/// and refuses to claim a back-edge whose block also latches a strictly nested inner loop (that
+/// terminator's `!llvm.loop` belongs to the innermost loop). Unannotated, missing, or conflicting
+/// latches resolve conservatively to `LoopControl::NONE`.
+fn resolve_loop_controls(
+    body_blocks: &[BodyBlock],
+    loop_merges: &HashMap<String, LoopMergeInfo>,
+    md_controls: &HashMap<u32, LoopControl>,
+) -> HashMap<String, LoopControl> {
+    if loop_merges.is_empty() || md_controls.is_empty() {
+        return HashMap::new();
+    }
+    let lf = crate::native::cfg::loopforest::analyze(body_blocks);
+    let mut out = HashMap::new();
+    for header in loop_merges.keys() {
+        let mut saw_backedge = false;
+        let mut unanimous: Option<LoopControl> = None;
+        let mut valid = true;
+        for b in body_blocks {
+            let Some(t) = &b.typed else { continue };
+            let succs = t.terminator.successors();
+            if !succs.contains(&header.as_str()) || !lf.dominates(header, &b.name) {
+                continue;
+            }
+            saw_backedge = true;
+            // If `b` also latches a strictly nested inner loop (`header` dominates `inner` and
+            // `inner` dominates `b`), its `!llvm.loop` metadata belongs to that inner loop, not
+            // to `header`.
+            let owned_by_inner = lf.loops.iter().any(|inner| {
+                inner.header != *header
+                    && lf.dominates(header, &inner.header)
+                    && lf.dominates(&inner.header, &b.name)
+                    && succs.contains(&inner.header.as_str())
+            });
+            if owned_by_inner {
+                valid = false;
+                break;
+            }
+            let Some(ctrl) = t.loop_md.and_then(|md| md_controls.get(&md).copied()) else {
+                valid = false;
+                break;
+            };
+            match unanimous {
+                None => unanimous = Some(ctrl),
+                Some(prev) if prev == ctrl => {}
+                Some(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid && saw_backedge {
+            if let Some(ctrl) = unanimous {
+                out.insert(header.clone(), ctrl);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod loop_control_tests {
+    use super::*;
+    use crate::native::cfg::BlockRole;
+    use crate::native::tir::lower_block_carrier;
+
+    fn bb(name: &str, lines: &[&str]) -> BodyBlock {
+        let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        BodyBlock {
+            name: name.to_string(),
+            role: BlockRole::Normal,
+            typed: lower_block_carrier(name, &owned, &HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn resolve_loop_controls_blocks_inner_unroll_leak_and_requires_unanimity() {
+        // Case 1: inner latch `%bb2` branches back to `%bb2` AND exits directly to outer `%bb1`,
+        // with `loop_merges[%bb1].continue_target = %bb2` (the `infer_loop_merges` fallback shape).
+        // `%bb2` must receive `UNROLL`, while `%bb1` must NOT inherit `%bb2`'s metadata.
+        let nested_blocks = vec![
+            bb("%entry", &["br label %bb1"]),
+            bb("%bb1", &["br i1 %cond_out, label %exit, label %bb2"]),
+            bb(
+                "%bb2",
+                &["br i1 %cond_in, label %bb2, label %bb1, !llvm.loop !10"],
+            ),
+            bb("%exit", &["ret void"]),
+        ];
+        let nested_merges = HashMap::from([
+            (
+                "%bb1".to_string(),
+                LoopMergeInfo {
+                    merge: "%exit".to_string(),
+                    continue_target: "%bb2".to_string(),
+                },
+            ),
+            (
+                "%bb2".to_string(),
+                LoopMergeInfo {
+                    merge: "%bb1".to_string(),
+                    continue_target: "%bb2".to_string(),
+                },
+            ),
+        ]);
+        let md = HashMap::from([(10u32, LoopControl::UNROLL)]);
+        let controls = resolve_loop_controls(&nested_blocks, &nested_merges, &md);
+        assert_eq!(controls.get("%bb2"), Some(&LoopControl::UNROLL));
+        assert_eq!(controls.get("%bb1"), None);
+
+        // Case 2: multi-latch loop with one annotated latch and one unannotated latch must fail
+        // closed (None) rather than applying partial metadata.
+        let partial_blocks = vec![
+            bb("%entry", &["br label %hdr"]),
+            bb("%hdr", &["br i1 %c0, label %l1, label %l2"]),
+            bb("%l1", &["br i1 %c1, label %hdr, label %exit, !llvm.loop !10"]),
+            bb("%l2", &["br label %hdr"]),
+            bb("%exit", &["ret void"]),
+        ];
+        let partial_merges = HashMap::from([(
+            "%hdr".to_string(),
+            LoopMergeInfo {
+                merge: "%exit".to_string(),
+                continue_target: "%l1".to_string(),
+            },
+        )]);
+        let partial_controls = resolve_loop_controls(&partial_blocks, &partial_merges, &md);
+        assert_eq!(partial_controls.get("%hdr"), None);
+
+        // Case 3: `synth_multi_latch_continue` on an outer loop `%bb1` whose latches include an
+        // inner loop `%bb2` (`br i1 %c, label %bb2, label %bb1, !llvm.loop !10`) must NOT steal
+        // `!10` onto `%bb1`'s synthesized latch and must preserve `!10` on `%bb2`.
+        let mut multi_nested = vec![
+            bb("%entry", &["br label %bb1"]),
+            bb("%bb1", &["br i1 %c_out, label %exit, label %disp"]),
+            bb("%disp", &["br i1 %c_arm, label %bb2, label %bb_alt"]),
+            bb("%bb_alt", &["br label %bb1"]),
+            bb(
+                "%bb2",
+                &["br i1 %c_in, label %bb2, label %bb1, !llvm.loop !10"],
+            ),
+            bb("%exit", &["ret void"]),
+        ];
+        let mut counter = 0usize;
+        let new_latch = crate::native::cfg::structured_emit::synth_multi_latch_continue(
+            &mut multi_nested,
+            "%bb1",
+            &["%bb2".to_string(), "%bb_alt".to_string()],
+            &mut counter,
+        )
+        .expect("multi-latch continue synthesized");
+        let new_latch_md = multi_nested
+            .iter()
+            .find(|b| b.name == new_latch)
+            .and_then(|b| b.typed.as_ref())
+            .and_then(|t| t.loop_md);
+        let inner_md = multi_nested
+            .iter()
+            .find(|b| b.name == "%bb2")
+            .and_then(|b| b.typed.as_ref())
+            .and_then(|t| t.loop_md);
+        assert_eq!(new_latch_md, None, "outer latch must not steal inner !llvm.loop");
+        assert_eq!(inner_md, Some(10), "inner latch must retain its !llvm.loop");
+
+        // Case 4: multi-latch INNER loop `%inner` enclosed by `%outer`, where inner latch `%l1`
+        // exits directly to `%outer` (`br i1 %c, label %inner, label %outer, !llvm.loop !10`) and
+        // `%l2` loops unconditionally (`br label %inner, !llvm.loop !10`). `%inner`'s synthesized
+        // latch must receive `Some(10)`, `%l1` must clear its `loop_md`, and `resolve_loop_controls`
+        // must assign `UNROLL` ONLY to `%inner` and `None` to `%outer`.
+        let mut multi_inner = vec![
+            bb("%entry", &["br label %outer"]),
+            bb("%outer", &["br i1 %c_out, label %exit, label %inner"]),
+            bb("%inner", &["br i1 %c_arm, label %l1, label %l2"]),
+            bb(
+                "%l1",
+                &["br i1 %c_in, label %inner, label %outer, !llvm.loop !10"],
+            ),
+            bb("%l2", &["br label %inner, !llvm.loop !10"]),
+            bb("%exit", &["ret void"]),
+        ];
+        let inner_new_latch = crate::native::cfg::structured_emit::synth_multi_latch_continue(
+            &mut multi_inner,
+            "%inner",
+            &["%l1".to_string(), "%l2".to_string()],
+            &mut counter,
+        )
+        .expect("inner multi-latch continue synthesized");
+        let inner_new_md = multi_inner
+            .iter()
+            .find(|b| b.name == inner_new_latch)
+            .and_then(|b| b.typed.as_ref())
+            .and_then(|t| t.loop_md);
+        let l1_md = multi_inner
+            .iter()
+            .find(|b| b.name == "%l1")
+            .and_then(|b| b.typed.as_ref())
+            .and_then(|t| t.loop_md);
+        assert_eq!(inner_new_md, Some(10), "inner new_latch must receive unanimous !10");
+        assert_eq!(l1_md, None, "l1 must clear !10 so outer cannot inherit it");
+        let inner_merges = HashMap::from([
+            (
+                "%outer".to_string(),
+                LoopMergeInfo {
+                    merge: "%exit".to_string(),
+                    continue_target: "%l1".to_string(),
+                },
+            ),
+            (
+                "%inner".to_string(),
+                LoopMergeInfo {
+                    merge: "%outer".to_string(),
+                    continue_target: inner_new_latch,
+                },
+            ),
+        ]);
+        let inner_controls = resolve_loop_controls(&multi_inner, &inner_merges, &md);
+        assert_eq!(inner_controls.get("%inner"), Some(&LoopControl::UNROLL));
+        assert_eq!(inner_controls.get("%outer"), None);
+    }
+}
+
 impl Emitter {
     /// Internal Logical-SPIR-V pointers cannot be compared directly. For every pointer parameter
     /// whose call sites do not prove it non-null, carry one trailing Boolean alongside the ordinary
@@ -94,6 +316,12 @@ impl Emitter {
                     StorageClass::Private
                 },
             );
+            if global.addrspace == 3 && self.ir.raw_workgroup_globals.contains(&global.name) {
+                self.raw_offsets.insert(
+                    global.name.clone(),
+                    RawBufferOffset::root(global.name.clone(), 3),
+                );
+            }
         }
         self.raw_buffer_params = self
             .ir
@@ -382,6 +610,11 @@ impl Emitter {
                 self.switch_merges = infer_switch_merges(&body_blocks);
             }
         }
+        self.loop_controls = resolve_loop_controls(
+            &body_blocks,
+            &self.loop_merges,
+            &self.ir.loop_unroll_controls,
+        );
         // R3: index resolved typed operands by result name, built from the now-finalized structurized
         // block list — the exact IR the emission loop below walks. Straight-line instruction text is
         // never rewritten by structurization, so migrated consumers (binary/unary/convert/compare/
@@ -872,6 +1105,16 @@ impl Emitter {
     /// (`emit_function` clears `pointer_pointees` and reseeds globals) so both agree.
     pub(super) fn global_declared_pointee(&mut self, global: &LlGlobal) -> Result<LlType, String> {
         let ty = self.resolve_type(&global.ty)?;
+        if global.addrspace == 3 && self.ir.raw_workgroup_globals.contains(&global.name) {
+            let (byte_size, _) = self.raw_type_size_align(&ty)?;
+            let words = u32::try_from(byte_size.div_ceil(4).max(1)).map_err(|_| {
+                format!(
+                    "native emitter: raw workgroup global {} byte size {byte_size} exceeds u32 word count",
+                    global.name
+                )
+            })?;
+            return Ok(LlType::Array(Box::new(LlType::Int(32)), words));
+        }
         if global.addrspace == 3
             && ty == LlType::Float
             && self.int_atomic_reinterpret_globals.contains(&global.name)
@@ -1122,6 +1365,9 @@ impl Emitter {
                 Operand::LiteralString(global.name.trim_start_matches('@').to_string()),
             ],
         ));
+        if global.addrspace == 2 && global.is_constant && storage == StorageClass::Private {
+            self.emit_sidecar.addrspace2_constant_globals.insert(id);
+        }
         self.global_values
             .insert(global.name.clone(), (id, LlType::Ptr(global.addrspace)));
         self.pointer_pointees.insert(global.name.clone(), ty);

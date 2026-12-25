@@ -712,21 +712,42 @@ impl<'a> RetryCtx<'a> {
     // lower the `%10` pointer array to a direct select over byte buffers, and raw to make the typed
     // byte-offset access on them legal. Adopt-if-validates, so floor-safe.
     pub(crate) fn inline_sroa_raw_retry(&self) -> Option<Vec<u8>> {
-        let r = tools::llc_vulkan_spirv_inline_sroa_raw_with_sidecar(
+        let primary = tools::llc_vulkan_spirv_inline_sroa_raw_with_sidecar(
             self.san_ll,
             self.tmp,
             self.kern,
             self.entry_name,
             self.buffer_layouts(),
-        )
-        .and_then(|b| self.finish(b));
+        );
+        if let Some(valid) = self.finish_inline_sroa_raw_candidate(primary, "inline_sroa_raw") {
+            return Some(valid);
+        }
+        if !self.san_ll.contains("addrspace(3)") {
+            return None;
+        }
+        let with_wg = tools::llc_vulkan_spirv_inline_sroa_raw_with_workgroup_sidecar(
+            self.san_ll,
+            self.tmp,
+            self.kern,
+            self.entry_name,
+            self.buffer_layouts(),
+        );
+        self.finish_inline_sroa_raw_candidate(with_wg, "inline_sroa_raw_wg")
+    }
+
+    fn finish_inline_sroa_raw_candidate(
+        &self,
+        emitted: Result<crate::emit_sidecar::EmittedSpirv, String>,
+        tag: &str,
+    ) -> Option<Vec<u8>> {
+        let r = emitted.and_then(|b| self.finish(b));
         if self.retry_debug_on {
             if let Err(e) = &r {
-                eprintln!("[retry-debug] inline_sroa_raw emit failed: {e}");
+                eprintln!("[retry-debug] {tag} emit failed: {e}");
             }
         }
         let finished = r.ok()?;
-        if self.validates_dbg("inline_sroa_raw", &finished) {
+        if self.validates_dbg(tag, &finished) {
             return Some(finished);
         }
         // The lowered device-pointer array selects among DISTINCT buffer bindings (an `OpSelect` over
@@ -736,11 +757,11 @@ impl<'a> RetryCtx<'a> {
         // validates; a module WITHOUT a cross-binding merge (the rewrite errors) falls through to the
         // relooper escalation below rather than bailing the whole tier.
         let mut finished_module = load_bytes(&finished).ok()?;
-        if let Some(valid) = self.psb_then_wg_remodel_module(
-            finished_module.clone(),
-            "inline_sroa_raw+psb",
-            "inline_sroa_raw+psb+wg",
-        ) {
+        let psb_tag = format!("{tag}+psb");
+        let psb_wg_tag = format!("{tag}+psb+wg");
+        if let Some(valid) =
+            self.psb_then_wg_remodel_module(finished_module.clone(), &psb_tag, &psb_wg_tag)
+        {
             return Some(valid);
         }
         // The collapsed+raw module can be right in every way EXCEPT its control flow (the
@@ -756,22 +777,21 @@ impl<'a> RetryCtx<'a> {
         });
         if self.retry_debug_on {
             if let Err(e) = &relooped {
-                eprintln!("[retry-debug] inline_sroa_raw relooper rewrite failed: {e}");
+                eprintln!("[retry-debug] {tag} relooper rewrite failed: {e}");
             }
         }
         relooped.ok()?;
         let relooped_bytes = module_bytes(&finished_module);
-        if self.validates_dbg("inline_sroa_raw_relooped", &relooped_bytes) {
+        let relooped_tag = format!("{tag}_relooped");
+        if self.validates_dbg(&relooped_tag, &relooped_bytes) {
             return Some(relooped_bytes);
         }
         if !self.psb_retry_enabled {
             return None;
         }
-        self.psb_then_wg_remodel_module(
-            finished_module,
-            "inline_sroa_raw_relooped+psb",
-            "inline_sroa_raw_relooped+psb+wg",
-        )
+        let relooped_psb_tag = format!("{tag}_relooped+psb");
+        let relooped_psb_wg_tag = format!("{tag}_relooped+psb+wg");
+        self.psb_then_wg_remodel_module(finished_module, &relooped_psb_tag, &relooped_psb_wg_tag)
     }
 
     // Combined inline+SROA → raw → cross-arm-restructure → PSB retry — the straddle-loop-merge +

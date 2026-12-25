@@ -77,7 +77,7 @@ fn descriptor_cursor_callees(san_ll: &str) -> Option<HashSet<String>> {
                 continue;
             };
             if call.args.iter().enumerate().any(|(index, arg)| {
-                derived.contains(arg)
+                arg.as_local().is_some_and(|local| derived.contains(local))
                     && signature
                         .params
                         .get(index)
@@ -296,14 +296,33 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
 // Call-site model
 // ---------------------------------------------------------------------------------------------
 
+/// A parsed call argument: either a direct substitutable token (`%name`, `@global`, literal), or a
+/// constant `getelementptr [inbounds|nuw|nusw]... (...)` expression that must be hoisted to an SSA
+/// instruction before entering the inlined callee body so `phi` and other instructions receive a
+/// valid local.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallArg {
+    Token(String),
+    ConstGep { flags: String, inner: String },
+}
+
+impl CallArg {
+    fn as_local(&self) -> Option<&str> {
+        match self {
+            Self::Token(tok) if tok.starts_with('%') => Some(tok.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// A parsed direct call to a named callee found on one body line.
 struct CallSite {
     /// `Some("%r")` when the call has a result; `None` for a void call.
     result: Option<String>,
     callee: String,
     ret_ty: String,
-    /// Each argument's trailing value token (`%name` or a literal like `3`/`null`), positionally.
-    args: Vec<String>,
+    /// Each argument's parsed operand, positionally.
+    args: Vec<CallArg>,
 }
 
 /// Parse a body line as a direct call. Returns None unless the line is exactly a call instruction
@@ -400,11 +419,11 @@ fn ret_type_from_call_prefix(prefix: &str) -> String {
     toks[idx..].join(" ")
 }
 
-/// Parse a call argument list into the ordered value tokens (trailing `%name` or literal). Returns
-/// None if any argument is not a simple `<ty> <value>` we can substitute (e.g. an inline `blockaddress`
-/// or a nested aggregate literal we would mis-handle). We accept `%name`, plain integer/float
-/// literals, `null`, `undef`, `poison`, `zeroinitializer`, `true`, `false`, and `splat (...)`.
-fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
+/// Parse a call argument list into the ordered parsed arguments. Returns None if any argument is
+/// not a shape we can substitute or hoist (e.g. varargs `...`). We accept `%name`, `@global`,
+/// plain integer/float literals, `null`, `undef`, `poison`, `zeroinitializer`, `true`, `false`,
+/// `splat (...)`, and constant `getelementptr [inbounds] (...)` expressions.
+fn parse_call_args(args_str: &str) -> Option<Vec<CallArg>> {
     let s = args_str.trim();
     if s.is_empty() {
         return Some(Vec::new());
@@ -420,20 +439,34 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Extract the substitutable value from a typed argument operand. The value is everything after the
-/// leading type + attribute tokens; we take the trailing top-level token, but preserve a `splat (…)`
-/// as a whole. Returns None for shapes we cannot safely reduce to a single substitutable token.
-fn arg_value_token(chunk: &str) -> Option<String> {
+/// Extract the substitutable value from a typed argument operand. Constant `getelementptr`
+/// expressions (`ptr addrspace(N) getelementptr [inbounds|nuw|nusw]... (...)`) are captured as
+/// `CallArg::ConstGep` so `inline_one` hoists them into a dominating SSA GEP instruction rather
+/// than truncating the `getelementptr` keyword or splicing a constant expression into a `phi`.
+fn arg_value_token(chunk: &str) -> Option<CallArg> {
     let toks = super::lex::split_top_level_whitespace(chunk);
     let last = *toks.last()?;
-    // A `splat (<ty> %v)` or similar wrapped constant: only substitutable if it is self-contained
-    // (balanced) and contains no `%`-local we'd need to leave un-substituted improperly. We allow it
-    // verbatim since it references caller-scope values that are already correct in F.
-    if last.starts_with('%') {
-        return Some(last.to_string());
+    if last.starts_with('(') && last.ends_with(')') {
+        let inner = last[1..last.len() - 1].trim();
+        if !inner.is_empty() {
+            let mut flag_start = toks.len() - 1;
+            while flag_start > 0 && matches!(toks[flag_start - 1], "inbounds" | "nuw" | "nusw") {
+                flag_start -= 1;
+            }
+            if flag_start > 0 && toks[flag_start - 1] == "getelementptr" {
+                let flags = toks[flag_start..toks.len() - 1].join(" ");
+                return Some(CallArg::ConstGep {
+                    flags,
+                    inner: inner.to_string(),
+                });
+            }
+        }
     }
-    // Literal / keyword operands: the trailing token is the value.
-    Some(last.to_string())
+    if last.starts_with('%') {
+        return Some(CallArg::Token(last.to_string()));
+    }
+    // Literal / keyword / global operands: the trailing token is the value.
+    Some(CallArg::Token(last.to_string()))
 }
 
 /// Strip a leading whitespace-delimited word from `s` if it matches one of `words`.
@@ -995,9 +1028,31 @@ fn inline_one(
     // (instruction results) and every callee block label id.
     let (local_values, local_labels) = collect_callee_locals(callee_body)?;
 
-    // value_map: %param_i -> arg_i (verbatim caller token); other %local -> %prefix.local
+    // Hoist any constant-GEP call arguments into dominating SSA instructions in the caller block
+    // right before entering the inlined callee so phi nodes and instructions see a normal `%local`.
+    let call_indent = leading_ws(&body[idx]);
+    let mut hoisted_arg_insts: Vec<String> = Vec::new();
+    let mut bound_args: Vec<String> = Vec::with_capacity(call.args.len());
+    for (arg_idx, arg) in call.args.iter().enumerate() {
+        match arg {
+            CallArg::Token(tok) => bound_args.push(tok.clone()),
+            CallArg::ConstGep { flags, inner } => {
+                let tmp = format!("%{prefix}.arg{arg_idx}");
+                if flags.is_empty() {
+                    hoisted_arg_insts.push(format!("{call_indent}{tmp} = getelementptr {inner}"));
+                } else {
+                    hoisted_arg_insts.push(format!(
+                        "{call_indent}{tmp} = getelementptr {flags} {inner}"
+                    ));
+                }
+                bound_args.push(tmp);
+            }
+        }
+    }
+
+    // value_map: %param_i -> bound_arg_i; other %local -> %prefix.local
     let mut value_map: HashMap<String, String> = HashMap::new();
-    for (p, a) in sig.params.iter().zip(call.args.iter()) {
+    for (p, a) in sig.params.iter().zip(bound_args.iter()) {
         value_map.insert(p.clone(), a.clone());
     }
     for v in &local_values {
@@ -1010,7 +1065,7 @@ fn inline_one(
         }
     }
     // Ensure params that are ALSO shadow a local (shouldn't be) keep the arg mapping; re-apply.
-    for (p, a) in sig.params.iter().zip(call.args.iter()) {
+    for (p, a) in sig.params.iter().zip(bound_args.iter()) {
         value_map.insert(p.clone(), a.clone());
     }
 
@@ -1100,10 +1155,11 @@ fn inline_one(
     //   cont_label:
     //     [ %r = phi ... ]  (if value-returning with a result)
     //   after (relabeled)...
-    let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
+    let mut new_body: Vec<String> =
+        Vec::with_capacity(body.len() + hoisted_arg_insts.len() + renamed.len() + 4);
     new_body.extend(before);
+    new_body.extend(hoisted_arg_insts);
     // Terminate the pre-call region with a branch to the callee entry.
-    let call_indent = leading_ws(&body[idx]);
     new_body.push(format!("{call_indent}br label %{entry_label}"));
     new_body.extend(renamed);
     // Continuation block.
@@ -1757,6 +1813,71 @@ merge:
         assert!(
             !out.contains("[ %pre, %bcall ]"),
             "stale %bcall phi predecessor survived:\n{out}"
+        );
+    }
+
+    #[test]
+    fn inline_hoists_constant_gep_call_arg_for_phi() {
+        let src = "\
+@scratch = internal addrspace(3) global [16 x <4 x half>] undef, align 8
+define internal void @helper(ptr addrspace(3) %0, ptr addrspace(3) %1) {
+  br label %3
+3:
+  %4 = phi ptr addrspace(3) [ %0, %2 ], [ %5, %3 ]
+  %5 = phi ptr addrspace(3) [ %1, %2 ], [ %4, %3 ]
+  ret void
+}
+define void @main() {
+  tail call void @helper(ptr addrspace(3) @scratch, ptr addrspace(3) getelementptr ([16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0))
+  ret void
+}
+";
+        let out = inline_nonrecursive_internal_calls(src);
+        assert!(!out.contains("call void @helper"), "call remains:\n{out}");
+        assert!(
+            out.contains("%.inl0.arg1 = getelementptr [16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0"),
+            "constant GEP arg must be hoisted into a dominating SSA instruction:\n{out}"
+        );
+        assert!(
+            out.contains("[ %.inl0.arg1, %.inl0.entry ]"),
+            "phi must reference hoisted local instead of raw constant GEP:\n{out}"
+        );
+        assert!(
+            !out.contains("[ ([16 x <4 x half>]"),
+            "truncated constant GEP must never appear in phi:\n{out}"
+        );
+    }
+
+    #[test]
+    fn inline_hoists_constant_gep_with_wrap_flags() {
+        let src = "\
+@scratch = internal addrspace(3) global [16 x <4 x half>] undef, align 8
+define internal void @helper(ptr addrspace(3) %0, ptr addrspace(3) %1) {
+  br label %3
+3:
+  %4 = phi ptr addrspace(3) [ %0, %2 ], [ %5, %3 ]
+  %5 = phi ptr addrspace(3) [ %1, %2 ], [ %4, %3 ]
+  ret void
+}
+define void @main() {
+  tail call void @helper(ptr addrspace(3) getelementptr inbounds nuw ([16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 4, i64 0), ptr addrspace(3) getelementptr nusw ([16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0))
+  ret void
+}
+";
+        let out = inline_nonrecursive_internal_calls(src);
+        assert!(!out.contains("call void @helper"), "call remains:\n{out}");
+        assert!(
+            out.contains("%.inl0.arg0 = getelementptr inbounds nuw [16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 4, i64 0"),
+            "inbounds nuw constant GEP arg must be hoisted with flags preserved:\n{out}"
+        );
+        assert!(
+            out.contains("%.inl0.arg1 = getelementptr nusw [16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0"),
+            "nusw constant GEP arg must be hoisted with flags preserved:\n{out}"
+        );
+        assert!(
+            out.contains("[ %.inl0.arg0, %.inl0.entry ]")
+                && out.contains("[ %.inl0.arg1, %.inl0.entry ]"),
+            "phi must reference hoisted locals:\n{out}"
         );
     }
 }

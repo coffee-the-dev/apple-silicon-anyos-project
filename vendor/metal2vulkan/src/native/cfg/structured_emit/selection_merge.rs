@@ -438,12 +438,14 @@ pub(in crate::native) fn synth_dowhile_continue(
     let cont = format!("{CONT_PREFIX}{counter}");
     *counter += 1;
 
-    // Redirect the latch's back-edge arm (-> header) to the new continue block.
-    if let Some(lb) = blocks.iter_mut().find(|b| b.name == latch) {
-        if let Some(t) = &mut lb.typed {
+    // Redirect the latch's back-edge arm (-> header) to the new continue block, moving any
+    // `!llvm.loop` attachment onto the dedicated back-edge block.
+    let latch_loop_md = blocks.iter_mut().find(|b| b.name == latch).and_then(|lb| {
+        lb.typed.as_mut().and_then(|t| {
             t.redirect_successor(header, &cont);
-        }
-    }
+            t.loop_md.take()
+        })
+    });
     // Rewrite the header's phi incomings: the back-edge predecessor is now C, not the latch.
     if let Some(hb) = blocks.iter_mut().find(|b| b.name == header) {
         if let Some(t) = &mut hb.typed {
@@ -455,14 +457,15 @@ pub(in crate::native) fn synth_dowhile_continue(
         .iter()
         .position(|b| b.name == header)
         .unwrap_or(blocks.len());
-    blocks.insert(
-        at,
-        synthetic_block(
-            cont.clone(),
-            vec![format!("br label {header}")],
-            role_for_name(&cont),
-        ),
+    let mut cont_block = synthetic_block(
+        cont.clone(),
+        vec![format!("br label {header}")],
+        role_for_name(&cont),
     );
+    if let Some(t) = &mut cont_block.typed {
+        t.loop_md = latch_loop_md;
+    }
+    blocks.insert(at, cont_block);
     Some(cont)
 }
 

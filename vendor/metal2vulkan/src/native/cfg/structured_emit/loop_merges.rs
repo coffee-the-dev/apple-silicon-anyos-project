@@ -461,7 +461,11 @@ pub(in crate::native) fn synth_noexit_self_latch(
         &continue_target,
         &[format!("br label {header}")],
         &std::collections::HashMap::new(),
-    );
+    )
+    .map(|mut c| {
+        c.loop_md = src_typed.loop_md;
+        c
+    });
     blocks.insert(
         header_idx + 2,
         BodyBlock {

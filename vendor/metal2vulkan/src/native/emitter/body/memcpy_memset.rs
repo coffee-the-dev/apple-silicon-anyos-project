@@ -28,8 +28,10 @@ impl Emitter {
         if len == 0 {
             return Ok(false);
         }
-        let (LlValue::Local(dst_name), LlValue::Local(src_name)) =
-            (&call.args[0].value, &call.args[1].value)
+        let (
+            LlValue::Local(dst_name) | LlValue::Global(dst_name),
+            LlValue::Local(src_name) | LlValue::Global(src_name),
+        ) = (&call.args[0].value, &call.args[1].value)
         else {
             return Ok(false);
         };
@@ -632,7 +634,7 @@ impl Emitter {
         let len = typed_value_u64(&call.args[2]).ok_or_else(|| {
             "native emitter: zero-memset length is not a positive u64 constant".to_string()
         })?;
-        if let LlValue::Local(name) = &call.args[0].value {
+        if let LlValue::Local(name) | LlValue::Global(name) = &call.args[0].value {
             if let Some(raw) = self.raw_offsets.get(name).cloned() {
                 let align = call.arg_aligns.first().copied().flatten();
                 self.emit_raw_zero_memset(&raw, len, align, instructions)?;

@@ -7,7 +7,7 @@ impl Emitter {
         &self,
         ptr_arg: &TypedValue,
     ) -> Result<Scope, String> {
-        let storage = if let LlValue::Local(name) = &ptr_arg.value {
+        let storage = if let LlValue::Local(name) | LlValue::Global(name) = &ptr_arg.value {
             if self.unmodeled_pointers.contains(name) {
                 StorageClass::Workgroup
             } else if let Some(raw) = self.raw_offsets.get(name) {
@@ -53,7 +53,7 @@ impl Emitter {
         ptr_arg: &TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        if let LlValue::Local(name) = &ptr_arg.value {
+        if let LlValue::Local(name) | LlValue::Global(name) = &ptr_arg.value {
             if let Some(raw) = self.raw_offsets.get(name).cloned() {
                 return self.emit_raw_word_pointer_for_access(&raw, 0, Some(4), instructions);
             }

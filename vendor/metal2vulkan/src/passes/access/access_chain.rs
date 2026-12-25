@@ -262,6 +262,30 @@ pub(in crate::passes) fn lower_scalar_i64_arithmetic_to_u32_halves(ctx: &mut Ctx
     let mask16 = ctx.const_uint(0xffff);
     let zero = ctx.const_uint(0);
     let one = ctx.const_uint(1);
+    let mut const_i64_values: HashMap<Word, u64> = HashMap::new();
+    for inst in ctx
+        .new_globals
+        .iter()
+        .chain(ctx.module.types_global_values.iter())
+    {
+        let (Some(id), Some(ty)) = (inst.result_id, inst.result_type) else {
+            continue;
+        };
+        if !matches!(int_types.get(&ty).copied(), Some((64, _))) {
+            continue;
+        }
+        match inst.class.opcode {
+            Op::Constant => {
+                if let Some(&Operand::LiteralBit64(v)) = inst.operands.first() {
+                    const_i64_values.insert(id, v);
+                }
+            }
+            Op::ConstantNull => {
+                const_i64_values.insert(id, 0);
+            }
+            _ => {}
+        }
+    }
 
     for function_idx in 0..ctx.module.functions.len() {
         for block_idx in 0..ctx.module.functions[function_idx].blocks.len() {
@@ -270,6 +294,17 @@ pub(in crate::passes) fn lower_scalar_i64_arithmetic_to_u32_halves(ctx: &mut Ctx
             );
             let mut out = Vec::with_capacity(insts.len());
             for inst in insts {
+                if matches!(inst.class.opcode, Op::Bitcast | Op::CopyObject) {
+                    if let (Some(res), Some(res_ty), Some(&Operand::IdRef(src))) =
+                        (inst.result_id, inst.result_type, inst.operands.first())
+                    {
+                        if matches!(int_types.get(&res_ty).copied(), Some((64, _))) {
+                            if let Some(&val) = const_i64_values.get(&src) {
+                                const_i64_values.insert(res, val);
+                            }
+                        }
+                    }
+                }
                 if !matches!(inst.class.opcode, Op::IAdd | Op::ISub | Op::IMul)
                     || inst.operands.len() != 2
                     || !matches!(
@@ -309,18 +344,49 @@ pub(in crate::passes) fn lower_scalar_i64_arithmetic_to_u32_halves(ctx: &mut Ctx
                     continue;
                 }
 
-                let lhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, lhs, lhs_ty, ulong);
-                let rhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, rhs, rhs_ty, ulong);
                 let lowered = match inst.class.opcode {
-                    Op::IAdd => scalar_i64_add_as_u32_halves(
-                        ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, bool_ty, shift32, zero, one,
-                    ),
-                    Op::ISub => scalar_i64_sub_as_u32_halves(
-                        ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, bool_ty, shift32, zero, one,
-                    ),
-                    Op::IMul => scalar_i64_mul_as_u32_halves(
-                        ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, shift32, shift16, mask16,
-                    ),
+                    Op::IAdd => {
+                        let lhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, lhs, lhs_ty, ulong);
+                        let rhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, rhs, rhs_ty, ulong);
+                        scalar_i64_add_as_u32_halves(
+                            ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, bool_ty, shift32, zero,
+                            one,
+                        )
+                    }
+                    Op::ISub => {
+                        let lhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, lhs, lhs_ty, ulong);
+                        let rhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, rhs, rhs_ty, ulong);
+                        scalar_i64_sub_as_u32_halves(
+                            ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, bool_ty, shift32, zero,
+                            one,
+                        )
+                    }
+                    Op::IMul => {
+                        let const_pow2_or_trivial = const_i64_values
+                            .get(&rhs)
+                            .copied()
+                            .filter(|&c| c == 0 || c.is_power_of_two())
+                            .map(|c| (lhs, lhs_ty, c))
+                            .or_else(|| {
+                                const_i64_values
+                                    .get(&lhs)
+                                    .copied()
+                                    .filter(|&c| c == 0 || c.is_power_of_two())
+                                    .map(|c| (rhs, rhs_ty, c))
+                            });
+                        if let Some((var, var_ty, c)) = const_pow2_or_trivial {
+                            scalar_i64_mul_const_pow2_as_u32_halves(
+                                ctx, &mut out, var, var_ty, c, uint, ulong, shift32,
+                            )
+                        } else {
+                            let lhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, lhs, lhs_ty, ulong);
+                            let rhs_u64 = bitcast_i64_to_ulong(ctx, &mut out, rhs, rhs_ty, ulong);
+                            scalar_i64_mul_as_u32_halves(
+                                ctx, &mut out, lhs_u64, rhs_u64, uint, ulong, shift32, shift16,
+                                mask16,
+                            )
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 if result_ty == ulong {
@@ -403,6 +469,102 @@ fn scalar_i64_sub_as_u32_halves(
     let high_base = isub_u32(ctx, out, lhs_hi, rhs_hi, uint);
     let high = isub_u32(ctx, out, high_base, borrow, uint);
     assemble_u64_halves(ctx, out, low, high, ulong, shift32)
+}
+
+/// Fast-path 64-bit integer multiplication by `0`, `1`, or `2^k` (`1 <= k <= 63`) using 32-bit
+/// shifts on the low/high halves instead of the general 4-way 16x16 software multiply.
+fn scalar_i64_mul_const_pow2_as_u32_halves(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    var: Word,
+    var_ty: Word,
+    c: u64,
+    uint: Word,
+    ulong: Word,
+    shift32: Word,
+) -> Word {
+    if c == 0 {
+        let zero64 = ctx.const_int_of(ulong, 0);
+        let res = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::CopyObject,
+            Some(ulong),
+            Some(res),
+            vec![Operand::IdRef(zero64)],
+        ));
+        return res;
+    }
+    let x = bitcast_i64_to_ulong(ctx, out, var, var_ty, ulong);
+    if c == 1 {
+        let res = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::CopyObject,
+            Some(ulong),
+            Some(res),
+            vec![Operand::IdRef(x)],
+        ));
+        return res;
+    }
+    debug_assert!(c.is_power_of_two());
+    let k = c.trailing_zeros();
+    if k < 32 {
+        let (x_lo, x_hi) = u64_halves(ctx, out, x, uint, ulong, shift32);
+        let shift_k = ctx.const_uint(k);
+        let shift_rem = ctx.const_uint(32 - k);
+        let lo = shl_u32(ctx, out, x_lo, shift_k, uint);
+        let carry = shr_u32(ctx, out, x_lo, shift_rem, uint);
+        let hi_shifted = shl_u32(ctx, out, x_hi, shift_k, uint);
+        let hi = or_u32(ctx, out, hi_shifted, carry, uint);
+        assemble_u64_halves(ctx, out, lo, hi, ulong, shift32)
+    } else if k == 32 {
+        let x_lo = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(uint),
+            Some(x_lo),
+            vec![Operand::IdRef(x)],
+        ));
+        let hi64 = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(ulong),
+            Some(hi64),
+            vec![Operand::IdRef(x_lo)],
+        ));
+        let res = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ShiftLeftLogical,
+            Some(ulong),
+            Some(res),
+            vec![Operand::IdRef(hi64), Operand::IdRef(shift32)],
+        ));
+        res
+    } else {
+        let x_lo = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(uint),
+            Some(x_lo),
+            vec![Operand::IdRef(x)],
+        ));
+        let shift_hi = ctx.const_uint(k - 32);
+        let hi = shl_u32(ctx, out, x_lo, shift_hi, uint);
+        let hi64 = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(ulong),
+            Some(hi64),
+            vec![Operand::IdRef(hi)],
+        ));
+        let res = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ShiftLeftLogical,
+            Some(ulong),
+            Some(res),
+            vec![Operand::IdRef(hi64), Operand::IdRef(shift32)],
+        ));
+        res
+    }
 }
 
 fn scalar_i64_mul_as_u32_halves(
@@ -793,7 +955,11 @@ pub(in crate::passes) fn rewrite_scalar_pointer_arithmetic_access_chains(
 
     for block in &mut ctx.module.functions[entry_idx].blocks {
         for inst in &mut block.instructions {
-            if inst.class.opcode != Op::InBoundsAccessChain {
+            // `OpPtrAccessChain` requires `[Base, Element, Indexes...]` (at least 2 operands).
+            // A 0-index `OpInBoundsAccessChain %ptr %base` (e.g. a lane-0 scalarized GEP whose
+            // leading zero index was stripped) has only `[Base]`, so flipping its opcode would
+            // produce a binary-invalid instruction missing its mandatory `Element` operand.
+            if inst.class.opcode != Op::InBoundsAccessChain || inst.operands.len() < 2 {
                 continue;
             }
             let Some(result_type) = inst.result_type else {

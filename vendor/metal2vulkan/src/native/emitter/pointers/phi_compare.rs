@@ -356,7 +356,11 @@ impl Emitter {
         if !matches!(pred, Op::IEqual | Op::INotEqual) {
             return Ok(false);
         }
-        let (LlValue::Local(lhs_name), LlValue::Local(rhs_name)) = (lhs, rhs) else {
+        let (
+            LlValue::Local(lhs_name) | LlValue::Global(lhs_name),
+            LlValue::Local(rhs_name) | LlValue::Global(rhs_name),
+        ) = (lhs, rhs)
+        else {
             return Ok(false);
         };
         let (Some(lhs_raw), Some(rhs_raw)) = (
@@ -376,15 +380,96 @@ impl Emitter {
 
         let result_ty = LlType::Bool;
         let result_type = self.type_id(&result_ty)?;
-        let equal = self.fresh();
+        let offset_eq = self.fresh();
         let lhs_index = self.emit_raw_byte_index(&lhs_raw, 0, instructions)?;
         let rhs_index = self.emit_raw_byte_index(&rhs_raw, 0, instructions)?;
         instructions.push(Self::inst(
             Op::IEqual,
             Some(result_type),
-            Some(equal),
+            Some(offset_eq),
             vec![Operand::IdRef(lhs_index), Operand::IdRef(rhs_index)],
         ));
+        // When either operand tracks nullness (e.g. a nullable raw pointer select), identical
+        // backing byte offsets alone do not imply pointer equality: two pointers are equal iff
+        // `(lhs_null && rhs_null) || (!lhs_null && !rhs_null && offset_eq)`.
+        let equal = match (
+            self.pointer_nullness.get(lhs_name).copied(),
+            self.pointer_nullness.get(rhs_name).copied(),
+        ) {
+            (None, None) => offset_eq,
+            (Some(l_null), None) => {
+                let l_non_null = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalNot,
+                    Some(result_type),
+                    Some(l_non_null),
+                    vec![Operand::IdRef(l_null)],
+                ));
+                let eq = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalAnd,
+                    Some(result_type),
+                    Some(eq),
+                    vec![Operand::IdRef(l_non_null), Operand::IdRef(offset_eq)],
+                ));
+                eq
+            }
+            (None, Some(r_null)) => {
+                let r_non_null = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalNot,
+                    Some(result_type),
+                    Some(r_non_null),
+                    vec![Operand::IdRef(r_null)],
+                ));
+                let eq = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalAnd,
+                    Some(result_type),
+                    Some(eq),
+                    vec![Operand::IdRef(r_non_null), Operand::IdRef(offset_eq)],
+                ));
+                eq
+            }
+            (Some(l_null), Some(r_null)) => {
+                let both_null = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalAnd,
+                    Some(result_type),
+                    Some(both_null),
+                    vec![Operand::IdRef(l_null), Operand::IdRef(r_null)],
+                ));
+                let either_null = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalOr,
+                    Some(result_type),
+                    Some(either_null),
+                    vec![Operand::IdRef(l_null), Operand::IdRef(r_null)],
+                ));
+                let neither_null = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalNot,
+                    Some(result_type),
+                    Some(neither_null),
+                    vec![Operand::IdRef(either_null)],
+                ));
+                let non_null_eq = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalAnd,
+                    Some(result_type),
+                    Some(non_null_eq),
+                    vec![Operand::IdRef(neither_null), Operand::IdRef(offset_eq)],
+                ));
+                let eq = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalOr,
+                    Some(result_type),
+                    Some(eq),
+                    vec![Operand::IdRef(both_null), Operand::IdRef(non_null_eq)],
+                ));
+                eq
+            }
+        };
         let result = self.result_id(name, &result_ty)?;
         match pred {
             Op::IEqual => instructions.push(Self::inst(

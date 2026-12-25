@@ -169,6 +169,11 @@ impl Emitter {
         loop_merge: &LoopMergeInfo,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        let control = self
+            .current_block
+            .as_deref()
+            .and_then(|block| self.loop_controls.get(block).copied())
+            .unwrap_or(LoopControl::NONE);
         instructions.push(Self::inst(
             Op::LoopMerge,
             None,
@@ -176,7 +181,7 @@ impl Emitter {
             vec![
                 Operand::IdRef(self.label_id(&loop_merge.merge)?),
                 Operand::IdRef(self.label_id(&loop_merge.continue_target)?),
-                Operand::LoopControl(LoopControl::NONE),
+                Operand::LoopControl(control),
             ],
         ));
         Ok(())

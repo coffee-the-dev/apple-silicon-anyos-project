@@ -5492,6 +5492,121 @@ fn lower_scalar_i64_arithmetic_to_u32_halves_preserves_result_id() {
     }
 }
 
+#[test]
+fn lower_scalar_i64_mul_const_pow2_uses_shifts_without_u32_mul() {
+    let uint = 1;
+    let ulong = 2;
+    let c0 = 3;
+    let c1 = 4;
+    let c2 = 5;
+    let c4 = 6;
+    let c_sh32 = 7;
+    let c_sh40 = 8;
+    let c_sh63 = 9;
+    let x = 10;
+    let r_zero = 20;
+    let r_one = 21;
+    let r_two = 22;
+    let r_four_lhs = 23;
+    let r_sh32 = 24;
+    let r_sh40 = 25;
+    let r_sh63 = 26;
+
+    let mut module = Module::new();
+    module.header = Some(ModuleHeader::new(100));
+    module.types_global_values = vec![
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uint),
+            vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(ulong),
+            vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(Op::Constant, Some(ulong), Some(c0), vec![Operand::LiteralBit64(0)]),
+        Instruction::new(Op::Constant, Some(ulong), Some(c1), vec![Operand::LiteralBit64(1)]),
+        Instruction::new(Op::Constant, Some(ulong), Some(c2), vec![Operand::LiteralBit64(2)]),
+        Instruction::new(Op::Constant, Some(ulong), Some(c4), vec![Operand::LiteralBit64(4)]),
+        Instruction::new(
+            Op::Constant,
+            Some(ulong),
+            Some(c_sh32),
+            vec![Operand::LiteralBit64(1u64 << 32)],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(ulong),
+            Some(c_sh40),
+            vec![Operand::LiteralBit64(1u64 << 40)],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(ulong),
+            Some(c_sh63),
+            vec![Operand::LiteralBit64(1u64 << 63)],
+        ),
+    ];
+    module.functions.push(Function {
+        def: Some(Instruction::new(
+            Op::Function,
+            Some(ulong),
+            Some(40),
+            vec![
+                Operand::FunctionControl(FunctionControl::NONE),
+                Operand::IdRef(41),
+            ],
+        )),
+        parameters: vec![Instruction::new(
+            Op::FunctionParameter,
+            Some(ulong),
+            Some(x),
+            vec![],
+        )],
+        blocks: vec![Block {
+            label: Some(Instruction::new(Op::Label, None, Some(50), vec![])),
+            instructions: vec![
+                Instruction::new(Op::IMul, Some(ulong), Some(r_zero), vec![Operand::IdRef(x), Operand::IdRef(c0)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_one), vec![Operand::IdRef(x), Operand::IdRef(c1)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_two), vec![Operand::IdRef(x), Operand::IdRef(c2)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_four_lhs), vec![Operand::IdRef(c4), Operand::IdRef(x)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_sh32), vec![Operand::IdRef(x), Operand::IdRef(c_sh32)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_sh40), vec![Operand::IdRef(x), Operand::IdRef(c_sh40)]),
+                Instruction::new(Op::IMul, Some(ulong), Some(r_sh63), vec![Operand::IdRef(x), Operand::IdRef(c_sh63)]),
+            ],
+        }],
+        end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
+    });
+
+    let mut ctx = crate::passes::Ctx::new(module);
+    run_idempotent(&mut ctx, lower_scalar_i64_arithmetic_to_u32_halves);
+
+    let body = &ctx.module.functions[0].blocks[0].instructions;
+    assert!(
+        !body.iter().any(|i| i.class.opcode == Op::IMul),
+        "power-of-two / zero / one 64-bit multiplies must not emit any OpIMul"
+    );
+    for (id, expected_op) in [
+        (r_zero, Op::CopyObject),
+        (r_one, Op::CopyObject),
+        (r_two, Op::BitwiseOr),
+        (r_four_lhs, Op::BitwiseOr),
+        (r_sh32, Op::ShiftLeftLogical),
+        (r_sh40, Op::ShiftLeftLogical),
+        (r_sh63, Op::ShiftLeftLogical),
+    ] {
+        let inst = body
+            .iter()
+            .find(|i| i.result_id == Some(id))
+            .expect("original result id preserved");
+        assert_eq!(inst.class.opcode, expected_op, "unexpected final op for id {id}");
+        assert_eq!(inst.result_type, Some(ulong));
+    }
+}
+
 // A wider-scalar `OpStore` through a NARROWER element pointer (a `uint` object written through a
 // `device uchar*` `OpPtrAccessChain` — the pointee-mismatch spirv-val rejects) is lowered to
 // `obj_bits / pointee_bits` little-endian per-element stores through sibling element pointers.

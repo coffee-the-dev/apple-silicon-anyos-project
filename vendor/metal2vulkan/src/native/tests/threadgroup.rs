@@ -1660,3 +1660,165 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
         tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
     }
 }
+
+#[test]
+fn native_reinterpreted_workgroup_global_through_helper_with_const_gep_phi_validates() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+@scratch = internal addrspace(3) global [16 x <4 x half>] undef, align 8
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  tail call fastcc void @helper(ptr addrspace(1) %out, ptr addrspace(3) @scratch, ptr addrspace(3) getelementptr ([16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0), ptr addrspace(3) @scratch, i32 %tid)
+  ret void
+}
+
+define internal fastcc void @helper(ptr addrspace(1) %0, ptr addrspace(3) %1, ptr addrspace(3) %2, ptr addrspace(3) %3, i32 %4) {
+  %6 = getelementptr inbounds half, ptr addrspace(3) %3, i64 8
+  %7 = bitcast ptr addrspace(3) %6 to ptr addrspace(3)
+  %8 = zext i32 %4 to i64
+  %9 = getelementptr inbounds half, ptr addrspace(3) %3, i64 %8
+  %10 = getelementptr inbounds i32, ptr addrspace(3) %7, i64 %8
+  br label %11
+
+11:
+  %12 = phi ptr addrspace(3) [ %1, %5 ], [ %13, %21 ]
+  %13 = phi ptr addrspace(3) [ %2, %5 ], [ %12, %21 ]
+  %14 = phi i32 [ 0, %5 ], [ %22, %21 ]
+  br label %21
+
+21:
+  %15 = getelementptr inbounds half, ptr addrspace(3) %12, i64 %8
+  %16 = load half, ptr addrspace(3) %15, align 2
+  %17 = insertelement <4 x half> undef, half %16, i64 0
+  %18 = shufflevector <4 x half> %17, <4 x half> undef, <4 x i32> zeroinitializer
+  %19 = bitcast ptr addrspace(3) %13 to ptr addrspace(3)
+  %20 = getelementptr inbounds <4 x half>, ptr addrspace(3) %19, i64 %8
+  store <4 x half> %18, ptr addrspace(3) %20, align 8
+  store half %16, ptr addrspace(3) %9, align 2
+  store i32 %14, ptr addrspace(3) %10, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %22 = add nuw nsw i32 %14, 1
+  %23 = icmp eq i32 %22, 2
+  br i1 %23, label %24, label %11
+
+24:
+  %25 = load i32, ptr addrspace(3) %10, align 4
+  %26 = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %8
+  store i32 %25, ptr addrspace(1) %26, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_raw_wg_global_helper_phi_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let out = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    assert!(
+        asm.contains("OpTypeArray %uint %uint_32") || asm.contains("OpTypeArray"),
+        "expected raw u32 workgroup array declaration for 128-byte scratch:\n{asm}"
+    );
+    assert!(
+        !asm.contains("OpSwitch"),
+        "clean loop with barrier must not fall back to the relooper:\n{asm}"
+    );
+    assert!(
+        asm.contains("OpStore"),
+        "expected storage-buffer output store:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_raw_workgroup_phi_forward_byte_reservation_matches_defining_phi_and_select() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+@scratch = internal addrspace(3) global [16 x <4 x half>] undef, align 8
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %halfway = getelementptr inbounds [16 x <4 x half>], ptr addrspace(3) @scratch, i64 0, i64 8, i64 0
+  %idx64 = zext i32 %tid to i64
+  br label %loop
+
+loop:
+  %p1 = phi ptr addrspace(3) [ @scratch, %entry ], [ %p2, %body ]
+  %p2 = phi ptr addrspace(3) [ %halfway, %entry ], [ @scratch, %body ]
+  %p3 = phi ptr addrspace(3) [ @scratch, %entry ], [ %sel_next, %body ]
+  %iter = phi i32 [ 0, %entry ], [ %iter_next, %body ]
+  br label %body
+
+body:
+  %cond = icmp eq i32 %iter, 0
+  %sel_next = select i1 %cond, ptr addrspace(3) %halfway, ptr addrspace(3) @scratch
+  %ptr1 = getelementptr inbounds i32, ptr addrspace(3) %p1, i64 %idx64
+  %ptr3 = getelementptr inbounds i32, ptr addrspace(3) %p3, i64 %idx64
+  %v1 = load i32, ptr addrspace(3) %ptr1, align 4
+  store i32 %v1, ptr addrspace(3) %ptr3, align 4
+  %iter_next = add nuw nsw i32 %iter, 1
+  %done = icmp eq i32 %iter_next, 2
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %res_ptr = getelementptr inbounds i32, ptr addrspace(3) %p2, i64 %idx64
+  %res = load i32, ptr addrspace(3) %res_ptr, align 4
+  %out_ptr = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %res, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let raw_spv = crate::native::emit_vulkan_spirv_inline_sroa_raw_with_workgroup(ll)
+        .expect("raw workgroup emit");
+    let module = crate::spirv_module::load_bytes(&raw_spv).expect("load spv");
+    let spv: Vec<u8> = crate::passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        crate::meta::parse_air_kernel_meta(ll).as_ref(),
+        crate::meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_raw_wg_phi_byte_reserve_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}

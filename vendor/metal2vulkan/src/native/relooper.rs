@@ -52,6 +52,95 @@ use crate::spirv_module::{Block, Function, Instruction};
 use spirv::{Op, StorageClass, Word};
 use std::collections::{HashMap, HashSet};
 
+/// Instructions that depend on uniform/converged execution across a workgroup or subgroup.
+/// The relooper lowers every non-entry block into a sibling `OpSwitch` case inside a single
+/// `OpLoopMerge` dispatch loop; if threads diverge into different cases, placing a barrier or
+/// subgroup collective inside a switch case breaks convergence (causing GPU deadlock on
+/// `OpControlBarrier` or corrupting active lane masks on `OpGroupNonUniform*`).
+fn is_relooper_unsafe_sync_or_subgroup_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::ControlBarrier
+            | Op::GroupNonUniformElect
+            | Op::GroupNonUniformAll
+            | Op::GroupNonUniformAny
+            | Op::GroupNonUniformAllEqual
+            | Op::GroupNonUniformBroadcast
+            | Op::GroupNonUniformBroadcastFirst
+            | Op::GroupNonUniformBallot
+            | Op::GroupNonUniformInverseBallot
+            | Op::GroupNonUniformBallotBitExtract
+            | Op::GroupNonUniformBallotBitCount
+            | Op::GroupNonUniformBallotFindLSB
+            | Op::GroupNonUniformBallotFindMSB
+            | Op::GroupNonUniformShuffle
+            | Op::GroupNonUniformShuffleXor
+            | Op::GroupNonUniformShuffleUp
+            | Op::GroupNonUniformShuffleDown
+            | Op::GroupNonUniformIAdd
+            | Op::GroupNonUniformFAdd
+            | Op::GroupNonUniformIMul
+            | Op::GroupNonUniformFMul
+            | Op::GroupNonUniformSMin
+            | Op::GroupNonUniformUMin
+            | Op::GroupNonUniformFMin
+            | Op::GroupNonUniformSMax
+            | Op::GroupNonUniformUMax
+            | Op::GroupNonUniformFMax
+            | Op::GroupNonUniformBitwiseAnd
+            | Op::GroupNonUniformBitwiseOr
+            | Op::GroupNonUniformBitwiseXor
+            | Op::GroupNonUniformLogicalAnd
+            | Op::GroupNonUniformLogicalOr
+            | Op::GroupNonUniformLogicalXor
+            | Op::GroupNonUniformQuadBroadcast
+            | Op::GroupNonUniformQuadSwap
+            | Op::GroupNonUniformRotateKHR
+            | Op::GroupNonUniformQuadAllKHR
+            | Op::GroupNonUniformQuadAnyKHR
+            | Op::GroupNonUniformPartitionEXT
+    )
+}
+
+/// Function ids that execute a control barrier or subgroup collective directly or transitively.
+fn collect_sync_or_subgroup_callees(functions: &[Function]) -> HashSet<Word> {
+    let mut unsafe_fns: HashSet<Word> = HashSet::new();
+    let mut call_edges: Vec<(Word, Vec<Word>)> = Vec::new();
+    for function in functions {
+        let Some(fn_id) = function.def.as_ref().and_then(|d| d.result_id) else {
+            continue;
+        };
+        let mut callees = Vec::new();
+        for block in &function.blocks {
+            for inst in &block.instructions {
+                if is_relooper_unsafe_sync_or_subgroup_op(inst.class.opcode) {
+                    unsafe_fns.insert(fn_id);
+                } else if inst.class.opcode == Op::FunctionCall {
+                    if let Some(Operand::IdRef(callee)) = inst.operands.first() {
+                        callees.push(*callee);
+                    }
+                }
+            }
+        }
+        if !callees.is_empty() {
+            call_edges.push((fn_id, callees));
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (fn_id, callees) in &call_edges {
+            if !unsafe_fns.contains(fn_id) && callees.iter().any(|c| unsafe_fns.contains(c)) {
+                unsafe_fns.insert(*fn_id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    unsafe_fns
+}
+
 /// Rewrite every eligible multi-block function of `module` into relooper form. Returns true if any
 /// function was rewritten.
 pub(super) fn rewrite_to_relooper(module: &mut Module, max_blocks: usize) -> bool {
@@ -64,11 +153,12 @@ pub(super) fn rewrite_to_relooper(module: &mut Module, max_blocks: usize) -> boo
     // Borrow functions separately from the type table being mutated: collect the new
     // types/constants tc accumulates and append them after the function rewrites.
     let mut functions = std::mem::take(&mut module.functions);
+    let sync_or_subgroup_callees = collect_sync_or_subgroup_callees(&functions);
     if crate::env_vars::reloop_why() {
         eprintln!("RELOOP-ENTER functions={}", functions.len());
     }
     for function in &mut functions {
-        if rewrite_function(function, &mut tc, max_blocks) {
+        if rewrite_function(function, &mut tc, max_blocks, &sync_or_subgroup_callees) {
             any = true;
         }
     }
@@ -312,7 +402,12 @@ pub(super) fn default_max_relooper_blocks() -> usize {
     effective_relooper_block_cap(crate::env_vars::relooper_max_blocks(MAX_RELOOPER_BLOCKS))
 }
 
-fn rewrite_function(function: &mut Function, tc: &mut TypeCtx, max_blocks: usize) -> bool {
+fn rewrite_function(
+    function: &mut Function,
+    tc: &mut TypeCtx,
+    max_blocks: usize,
+    sync_or_subgroup_callees: &HashSet<Word>,
+) -> bool {
     // Bail with a reason string kept at each call site as documentation of the residual cfg limits.
     let bail = |_r: &str| -> bool {
         if crate::env_vars::reloop_why() {
@@ -333,6 +428,27 @@ fn rewrite_function(function: &mut Function, tc: &mut TypeCtx, max_blocks: usize
     }
     if function.blocks.len() > max_blocks {
         return bail("too-many-blocks");
+    }
+
+    // Never flatten a function whose non-entry blocks contain a control barrier or subgroup
+    // collective (directly or via a helper call). Block 0 remains outside the dispatch loop as a
+    // pre-loop prologue (e.g. workgroup zero-initialization barriers stay uniform), while every
+    // block in `blocks[1..]` becomes a switch case where divergent execution deadlocks barriers
+    // and breaks subgroup convergence.
+    for block in &function.blocks[1..] {
+        for inst in &block.instructions {
+            if is_relooper_unsafe_sync_or_subgroup_op(inst.class.opcode) {
+                return bail("non-entry-barrier-or-subgroup");
+            }
+            if inst.class.opcode == Op::FunctionCall
+                && inst
+                    .operands
+                    .first()
+                    .is_some_and(|op| matches!(op, Operand::IdRef(id) if sync_or_subgroup_callees.contains(id)))
+            {
+                return bail("non-entry-barrier-or-subgroup-call");
+            }
+        }
     }
 
     // Decode every block's terminator; bail if any is unhandled.
@@ -2162,6 +2278,218 @@ OpExecutionMode %main OriginUpperLeft
         assert!(
             validates(&out),
             "relooper output must validate (invariant Function pointer phi rematerialized without a select)"
+        );
+    }
+
+    fn make_two_block_compute_module(
+        entry_extra: Vec<Instruction>,
+        body_extra: Vec<Instruction>,
+        helper_fn: Option<Function>,
+    ) -> Module {
+        let mut module = Module::new();
+        module.header = Some(crate::spirv_module::ModuleHeader {
+            magic_number: spirv::MAGIC_NUMBER,
+            version: 0x0001_0600,
+            generator: 0,
+            bound: 64,
+            reserved_word: 0,
+        });
+        let void_ty: Word = 1;
+        let fn_ty: Word = 2;
+        let uint_ty: Word = 3;
+        let u_scope: Word = 4;
+        let u_sem: Word = 5;
+        let main_id: Word = 10;
+        let entry_lbl: Word = 11;
+        let body_lbl: Word = 12;
+
+        module.types_global_values.push(Instruction::new(
+            Op::TypeVoid,
+            None,
+            Some(void_ty),
+            vec![],
+        ));
+        module.types_global_values.push(Instruction::new(
+            Op::TypeFunction,
+            None,
+            Some(fn_ty),
+            vec![Operand::IdRef(void_ty)],
+        ));
+        module.types_global_values.push(Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uint_ty),
+            vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+        ));
+        module.types_global_values.push(Instruction::new(
+            Op::Constant,
+            Some(uint_ty),
+            Some(u_scope),
+            vec![Operand::LiteralBit32(2)], // Workgroup
+        ));
+        module.types_global_values.push(Instruction::new(
+            Op::Constant,
+            Some(uint_ty),
+            Some(u_sem),
+            vec![Operand::LiteralBit32(0x108)], // AcquireRelease | WorkgroupMemory
+        ));
+
+        let mut entry_block = Block::new();
+        entry_block.label = Some(Instruction::new(Op::Label, None, Some(entry_lbl), vec![]));
+        entry_block.instructions.extend(entry_extra);
+        entry_block.instructions.push(Instruction::new(
+            Op::Branch,
+            None,
+            None,
+            vec![Operand::IdRef(body_lbl)],
+        ));
+
+        let mut body_block = Block::new();
+        body_block.label = Some(Instruction::new(Op::Label, None, Some(body_lbl), vec![]));
+        body_block.instructions.extend(body_extra);
+        body_block
+            .instructions
+            .push(Instruction::new(Op::Return, None, None, vec![]));
+
+        let mut main_fn = Function::new();
+        main_fn.def = Some(Instruction::new(
+            Op::Function,
+            Some(void_ty),
+            Some(main_id),
+            vec![
+                Operand::FunctionControl(spirv::FunctionControl::NONE),
+                Operand::IdRef(fn_ty),
+            ],
+        ));
+        main_fn.blocks = vec![entry_block, body_block];
+        main_fn.end = Some(Instruction::new(Op::FunctionEnd, None, None, vec![]));
+
+        if let Some(helper) = helper_fn {
+            module.functions.push(helper);
+        }
+        module.functions.push(main_fn);
+        module
+    }
+
+    #[test]
+    fn relooper_bails_on_non_entry_control_barrier() {
+        let barrier = Instruction::new(
+            Op::ControlBarrier,
+            None,
+            None,
+            vec![Operand::IdRef(4), Operand::IdRef(4), Operand::IdRef(5)],
+        );
+        let mut module = make_two_block_compute_module(vec![], vec![barrier], None);
+        let before: Vec<Vec<Instruction>> = module.functions[0]
+            .blocks
+            .iter()
+            .map(|b| b.instructions.clone())
+            .collect();
+        assert!(
+            !rewrite_to_relooper(&mut module, MAX_RELOOPER_BLOCKS),
+            "relooper must refuse to wrap a non-entry OpControlBarrier in an OpSwitch"
+        );
+        let after: Vec<Vec<Instruction>> = module.functions[0]
+            .blocks
+            .iter()
+            .map(|b| b.instructions.clone())
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn relooper_bails_on_non_entry_subgroup_op() {
+        let shuffle = Instruction::new(
+            Op::GroupNonUniformShuffleXor,
+            Some(3),
+            Some(20),
+            vec![Operand::IdRef(4), Operand::IdRef(5), Operand::IdRef(5)],
+        );
+        let mut module = make_two_block_compute_module(vec![], vec![shuffle], None);
+        let before: Vec<Vec<Instruction>> = module.functions[0]
+            .blocks
+            .iter()
+            .map(|b| b.instructions.clone())
+            .collect();
+        assert!(
+            !rewrite_to_relooper(&mut module, MAX_RELOOPER_BLOCKS),
+            "relooper must refuse to wrap a non-entry OpGroupNonUniform* op in an OpSwitch"
+        );
+        let after: Vec<Vec<Instruction>> = module.functions[0]
+            .blocks
+            .iter()
+            .map(|b| b.instructions.clone())
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn relooper_bails_on_non_entry_call_to_barrier_helper() {
+        let helper_id: Word = 30;
+        let helper_lbl: Word = 31;
+        let mut helper_block = Block::new();
+        helper_block.label = Some(Instruction::new(Op::Label, None, Some(helper_lbl), vec![]));
+        helper_block.instructions.push(Instruction::new(
+            Op::ControlBarrier,
+            None,
+            None,
+            vec![Operand::IdRef(4), Operand::IdRef(4), Operand::IdRef(5)],
+        ));
+        helper_block
+            .instructions
+            .push(Instruction::new(Op::Return, None, None, vec![]));
+        let mut helper_fn = Function::new();
+        helper_fn.def = Some(Instruction::new(
+            Op::Function,
+            Some(1),
+            Some(helper_id),
+            vec![
+                Operand::FunctionControl(spirv::FunctionControl::NONE),
+                Operand::IdRef(2),
+            ],
+        ));
+        helper_fn.blocks = vec![helper_block];
+        helper_fn.end = Some(Instruction::new(Op::FunctionEnd, None, None, vec![]));
+
+        let call = Instruction::new(
+            Op::FunctionCall,
+            Some(1),
+            Some(21),
+            vec![Operand::IdRef(helper_id)],
+        );
+        let mut module = make_two_block_compute_module(vec![], vec![call], Some(helper_fn));
+        assert!(
+            !rewrite_to_relooper(&mut module, MAX_RELOOPER_BLOCKS),
+            "relooper must refuse to flatten a caller that invokes a barrier helper in a non-entry block"
+        );
+    }
+
+    #[test]
+    fn relooper_allows_entry_block_control_barrier() {
+        let barrier = Instruction::new(
+            Op::ControlBarrier,
+            None,
+            None,
+            vec![Operand::IdRef(4), Operand::IdRef(4), Operand::IdRef(5)],
+        );
+        let mut module = make_two_block_compute_module(vec![barrier], vec![], None);
+        assert!(
+            rewrite_to_relooper(&mut module, MAX_RELOOPER_BLOCKS),
+            "an entry-block-only OpControlBarrier stays in the pre-loop prologue and remains safe to reloop"
+        );
+        // Verify the barrier remained in the pre-loop entry block (before OpLoopMerge/OpSwitch).
+        let entry_ops: Vec<Op> = module.functions[0].blocks[0]
+            .instructions
+            .iter()
+            .map(|i| i.class.opcode)
+            .collect();
+        assert!(entry_ops.contains(&Op::ControlBarrier));
+        assert!(
+            !module.functions[0].blocks[1..].iter().any(|b| b
+                .instructions
+                .iter()
+                .any(|i| i.class.opcode == Op::ControlBarrier)),
+            "entry-block barrier must not move into any dispatch-loop block"
         );
     }
 }

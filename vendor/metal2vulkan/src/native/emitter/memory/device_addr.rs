@@ -22,6 +22,57 @@ impl Emitter {
             LlType::Vector(elem, lanes) => {
                 let elem = self.resolve_type(&elem)?;
                 let (elem_size, _) = self.raw_type_size_align(&elem)?;
+                if elem == LlType::Half
+                    && elem_size == 2
+                    && matches!(lanes, 2 | 4)
+                    && self.raw_byte_array_root_len(raw).is_none()
+                    && self.raw_word_access_can_use_word_index(raw, 0, access_align)
+                {
+                    let v2half_ty = self.type_id(&LlType::Vector(Box::new(LlType::Half), 2))?;
+                    let w0 =
+                        self.emit_raw_word_load_for_access(raw, 0, access_align, instructions)?;
+                    if lanes == 2 {
+                        instructions.push(Self::inst(
+                            Op::Bitcast,
+                            Some(v2half_ty),
+                            Some(result),
+                            vec![Operand::IdRef(w0)],
+                        ));
+                    } else {
+                        let lo = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::Bitcast,
+                            Some(v2half_ty),
+                            Some(lo),
+                            vec![Operand::IdRef(w0)],
+                        ));
+                        let w1 =
+                            self.emit_raw_word_load_for_access(raw, 4, access_align, instructions)?;
+                        let hi = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::Bitcast,
+                            Some(v2half_ty),
+                            Some(hi),
+                            vec![Operand::IdRef(w1)],
+                        ));
+                        let result_type =
+                            self.type_id(&LlType::Vector(Box::new(LlType::Half), 4))?;
+                        instructions.push(Self::inst(
+                            Op::VectorShuffle,
+                            Some(result_type),
+                            Some(result),
+                            vec![
+                                Operand::IdRef(lo),
+                                Operand::IdRef(hi),
+                                Operand::LiteralBit32(0),
+                                Operand::LiteralBit32(1),
+                                Operand::LiteralBit32(2),
+                                Operand::LiteralBit32(3),
+                            ],
+                        ));
+                    }
+                    return Ok(());
+                }
                 let mut lane_ids = Vec::with_capacity(lanes as usize);
                 for lane in 0..lanes {
                     let lane_id = self.fresh();

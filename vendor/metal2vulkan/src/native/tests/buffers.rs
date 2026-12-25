@@ -1774,7 +1774,10 @@ entry:
     let spv = crate::translate_native_no_retry(ll, Stage::Kernel).expect("primary translate");
     let module = load_bytes(&spv).expect("load native spv");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpIMul"), "vector stride not scaled:\n{asm}");
+    assert!(
+        asm.contains("OpIMul") || asm.contains("OpShiftLeftLogical"),
+        "vector stride not scaled:\n{asm}"
+    );
     assert_eq!(
         module
             .functions
@@ -7950,4 +7953,400 @@ rhs:
     {
         tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
     }
+}
+
+#[test]
+fn native_raw_pointer_select_null_arm_preserves_guarded_store_and_null_check() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %in_bounds_a = icmp ult i32 %tid, 16
+  %idx64 = zext i32 %tid to i64
+  %base_a = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  %sel_a = select i1 %in_bounds_a, ptr addrspace(1) %base_a, ptr addrspace(1) null
+  %not_null_a = icmp ne ptr addrspace(1) %sel_a, null
+  br i1 %not_null_a, label %store_a, label %check_b
+
+store_a:
+  %elem_a = getelementptr inbounds float, ptr addrspace(1) %sel_a, i64 1
+  store float 1.000000e+00, ptr addrspace(1) %elem_a, align 4
+  br label %check_b
+
+check_b:
+  %is_oob_b = icmp uge i32 %tid, 8
+  %sel_b = select i1 %is_oob_b, ptr addrspace(1) null, ptr addrspace(1) %base_a
+  %is_null_b = icmp eq ptr addrspace(1) %sel_b, null
+  br i1 %is_null_b, label %done, label %store_b
+
+store_b:
+  store float 2.000000e+00, ptr addrspace(1) %sel_b, align 4
+  br label %done
+
+done:
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let raw_spv = crate::native::emit_vulkan_spirv_all_buffers_raw(ll).expect("raw emit");
+    let module = crate::spirv_module::load_bytes(&raw_spv).expect("load raw spv");
+    let spv: Vec<u8> = crate::passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        crate::meta::parse_air_kernel_meta(ll).as_ref(),
+        crate::meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let asm = disassemble(&spv).expect("disassemble");
+    let store_targets: Vec<&str> = asm
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("OpStore ")
+                .and_then(|rest| rest.split_whitespace().next())
+        })
+        .collect();
+    assert_eq!(
+        store_targets.len(),
+        2,
+        "expected both guarded raw stores through nullable selected pointers to survive:\n{asm}"
+    );
+    // Verify neither store targets a Private placeholder variable.
+    let private_vars: HashSet<&str> = asm
+        .lines()
+        .filter(|line| line.contains("OpVariable") && line.contains("Private"))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for target in &store_targets {
+        assert!(
+            !private_vars.contains(target),
+            "store target {target} fell back to a Private placeholder:\n{asm}"
+        );
+    }
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_raw_nullable_select_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_scalarized_vector_store_through_nullable_selected_pointer_validates() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %in_bounds = icmp ult i32 %tid, 16
+  %off = shl nuw nsw i32 %tid, 2
+  %off64 = zext i32 %off to i64
+  %base = getelementptr inbounds float, ptr addrspace(1) %out, i64 %off64
+  %sel = select i1 %in_bounds, ptr addrspace(1) %base, ptr addrspace(1) null
+  %valid = icmp ne ptr addrspace(1) %sel, null
+  br i1 %valid, label %write, label %done
+
+write:
+  %p0 = getelementptr inbounds float, ptr addrspace(1) %sel, i64 0
+  store float 1.000000e+00, ptr addrspace(1) %p0, align 4
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %sel, i64 1
+  store float 2.000000e+00, ptr addrspace(1) %p1, align 4
+  %p2 = getelementptr inbounds float, ptr addrspace(1) %sel, i64 2
+  store float 3.000000e+00, ptr addrspace(1) %p2, align 4
+  %p3 = getelementptr inbounds float, ptr addrspace(1) %sel, i64 3
+  store float 4.000000e+00, ptr addrspace(1) %p3, align 4
+  br label %done
+
+done:
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_nullable_sel_vec_store_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let store_count = asm
+        .lines()
+        .filter(|line| line.trim_start().starts_with("OpStore "))
+        .count();
+    assert!(
+        store_count >= 4,
+        "expected all 4 scalarized stores through nullable selected pointer (got {store_count}):\n{asm}"
+    );
+    assert!(
+        !asm.contains("OpSwitch"),
+        "clean structured kernel must not fall back to the relooper:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_raw_nullable_select_icmp_against_raw_pointer_checks_nullness() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %c1 = icmp ult i32 %tid, 8
+  %c2 = icmp ult i32 %tid, 4
+  %idx64 = zext i32 %tid to i64
+  %base = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  %sel1 = select i1 %c1, ptr addrspace(1) %base, ptr addrspace(1) null
+  %sel2 = select i1 %c2, ptr addrspace(1) %base, ptr addrspace(1) null
+  %eq_base = icmp eq ptr addrspace(1) %sel1, %base
+  %eq_pair = icmp eq ptr addrspace(1) %sel1, %sel2
+  %ne_base = icmp ne ptr addrspace(1) %base, %sel2
+  %m0 = select i1 %eq_base, i32 1, i32 0
+  %m1 = select i1 %eq_pair, i32 2, i32 0
+  %m2 = select i1 %ne_base, i32 4, i32 0
+  %sum0 = or i32 %m0, %m1
+  %sum = or i32 %sum0, %m2
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %sum, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let raw_spv = crate::native::emit_vulkan_spirv_all_buffers_raw(ll).expect("raw emit");
+    let module = crate::spirv_module::load_bytes(&raw_spv).expect("load raw spv");
+    let spv: Vec<u8> = crate::passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        crate::meta::parse_air_kernel_meta(ll).as_ref(),
+        crate::meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.matches("OpLogicalAnd").count() >= 4,
+        "pointer equality with nullable raw selects must combine nullness predicates via OpLogicalAnd:\n{asm}"
+    );
+    assert!(
+        asm.matches("OpLogicalOr").count() >= 2,
+        "nullable-vs-nullable pointer equality must fold both-null and non-null offset equality via OpLogicalOr:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_raw_nullable_icmp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_raw_nullable_select_propagates_nullness_through_select_phi_and_zero_gep() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %c1 = icmp ult i32 %tid, 8
+  %c2 = icmp ult i32 %tid, 4
+  %idx64 = zext i32 %tid to i64
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  %p2 = getelementptr inbounds float, ptr addrspace(1) %out, i64 1
+  %sel1 = select i1 %c1, ptr addrspace(1) %p1, ptr addrspace(1) null
+  %sel2 = select i1 %c2, ptr addrspace(1) %sel1, ptr addrspace(1) %p2
+  %sel2_null = icmp eq ptr addrspace(1) %sel2, null
+  %gep0 = getelementptr inbounds float, ptr addrspace(1) %sel1, i64 0
+  %gep0_null = icmp eq ptr addrspace(1) %gep0, null
+  br i1 %c2, label %branch_a, label %branch_b
+
+branch_a:
+  br label %merge
+
+branch_b:
+  br label %merge
+
+merge:
+  %merged = phi ptr addrspace(1) [ %sel1, %branch_a ], [ %p2, %branch_b ]
+  %merged_non_null = icmp ne ptr addrspace(1) %merged, null
+  %w0 = select i1 %sel2_null, i32 1, i32 0
+  %w1 = select i1 %gep0_null, i32 2, i32 0
+  %w2 = select i1 %merged_non_null, i32 4, i32 0
+  %s0 = or i32 %w0, %w1
+  %s1 = or i32 %s0, %w2
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %s1, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let raw_spv = crate::native::emit_vulkan_spirv_all_buffers_raw(ll).expect("raw emit");
+    let module = crate::spirv_module::load_bytes(&raw_spv).expect("load raw spv");
+    let spv: Vec<u8> = crate::passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        crate::meta::parse_air_kernel_meta(ll).as_ref(),
+        crate::meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let asm = disassemble(&spv).expect("disassemble");
+    let bool_ty = asm
+        .lines()
+        .find(|line| line.contains("OpTypeBool"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_else(|| panic!("missing OpTypeBool:\n{asm}"));
+    assert!(
+        asm.lines().any(|line| {
+            let mut toks = line.split_whitespace();
+            toks.nth(2) == Some("OpSelect") && toks.next() == Some(bool_ty)
+        }),
+        "expected bool OpSelect propagating nullness through 2-arm raw select:\n{asm}"
+    );
+    assert!(
+        asm.lines().any(|line| {
+            let mut toks = line.split_whitespace();
+            toks.nth(2) == Some("OpPhi") && toks.next() == Some(bool_ty)
+        }),
+        "expected bool OpPhi propagating nullness through raw pointer phi:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_raw_nullable_prop_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn raw_word_aligned_half4_and_uchar4_stores_use_packed_word_stores_without_atomics() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @main(ptr addrspace(1) %in_h4, ptr addrspace(1) %out_h4, ptr addrspace(1) %out_u8x4, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %p_in = getelementptr inbounds <4 x half>, ptr addrspace(1) %in_h4, i64 %idx
+  %v = load <4 x half>, ptr addrspace(1) %p_in, align 8
+  %p_out = getelementptr inbounds <4 x half>, ptr addrspace(1) %out_h4, i64 %idx
+  store <4 x half> %v, ptr addrspace(1) %p_out, align 8
+  %p_u8 = getelementptr inbounds <4 x i8>, ptr addrspace(1) %out_u8x4, i64 %idx
+  store <4 x i8> <i8 1, i8 2, i8 3, i8 4>, ptr addrspace(1) %p_u8, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @main, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"in_h4"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"out_h4"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar4", !"air.arg_name", !"out_u8x4"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let raw_spv = crate::native::emit_vulkan_spirv_all_buffers_raw(ll).expect("raw emit");
+    let module = crate::spirv_module::load_bytes(&raw_spv).expect("load raw spv");
+    let spv: Vec<u8> = crate::passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        crate::meta::parse_air_kernel_meta(ll).as_ref(),
+        crate::meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(
+        asm.matches("OpAtomicAnd").count(),
+        0,
+        "word-aligned <4 x half> and <4 x i8> raw stores must not emit byte atomics:\n{asm}"
+    );
+    assert_eq!(
+        asm.matches("OpAtomicOr").count(),
+        0,
+        "word-aligned <4 x half> and <4 x i8> raw stores must not emit byte atomics:\n{asm}"
+    );
+    // Two 32-bit word stores for <4 x half> + one 32-bit word store for <4 x i8> = 3 OpStores.
+    assert_eq!(asm.matches("OpStore ").count(), 3, "{asm}");
+    // Two 32-bit word loads for <4 x half> + one load for GlobalInvocationId = 3 OpLoads.
+    assert_eq!(asm.matches("OpLoad ").count(), 3, "{asm}");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_raw_packed_vec_store_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    if crate::tools::spirv_val_bytes(&spv, &tmp)
+        .err()
+        .is_some_and(|e| !e.contains(tools::NO_VERDICT_MARKER))
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
