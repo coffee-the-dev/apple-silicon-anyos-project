@@ -1,0 +1,3794 @@
+From: apple-silicon-anyos-project
+Subject: [PATCH] metal2vulkan: add pure-diamond if-conversion to OpSelect pass
+
+Adds a generic iterative bottom-up SPIR-V pure-diamond if-conversion pass on top of patch 0002.
+---
+diff --git a/src/native/tests/buffers.rs b/src/native/tests/buffers.rs
+index 6a5fd57..b3d8944 100644
+--- a/src/native/tests/buffers.rs
++++ b/src/native/tests/buffers.rs
+@@ -8233,6 +8233,19 @@ merge:
+ !4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+ "#;
+     let raw_spv = crate::native::emit_vulkan_spirv_all_buffers_raw(ll).expect("raw emit");
++    let raw_asm = disassemble(&raw_spv).expect("disassemble raw");
++    let raw_bool_ty = raw_asm
++        .lines()
++        .find(|line| line.contains("OpTypeBool"))
++        .and_then(|line| line.split_whitespace().next())
++        .unwrap_or_else(|| panic!("missing OpTypeBool in raw spv:\n{raw_asm}"));
++    assert!(
++        raw_asm.lines().any(|line| {
++            let mut toks = line.split_whitespace();
++            toks.nth(2) == Some("OpPhi") && toks.next() == Some(raw_bool_ty)
++        }),
++        "expected bool OpPhi propagating nullness through raw pointer phi:\n{raw_asm}"
++    );
+     let module = crate::spirv_module::load_bytes(&raw_spv).expect("load raw spv");
+     let spv: Vec<u8> = crate::passes::transform(
+         module,
+@@ -8260,13 +8273,6 @@ merge:
+         }),
+         "expected bool OpSelect propagating nullness through 2-arm raw select:\n{asm}"
+     );
+-    assert!(
+-        asm.lines().any(|line| {
+-            let mut toks = line.split_whitespace();
+-            toks.nth(2) == Some("OpPhi") && toks.next() == Some(bool_ty)
+-        }),
+-        "expected bool OpPhi propagating nullness through raw pointer phi:\n{asm}"
+-    );
+     if std::process::Command::new("spirv-val")
+         .arg("--version")
+         .output()
+diff --git a/src/native/tests/control_flow.rs b/src/native/tests/control_flow.rs
+index f25dc2c..b9f31bd 100644
+--- a/src/native/tests/control_flow.rs
++++ b/src/native/tests/control_flow.rs
+@@ -2484,7 +2484,10 @@ join:
+         std::process::id()
+     ));
+     let _ = std::fs::create_dir_all(&tmp);
+-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
++    let raw = emit_vulkan_spirv(ll).expect("native emit");
++    let raw_asm = disassemble(&raw).expect("disassemble native");
++    assert!(raw_asm.contains("OpPhi"), "{raw_asm}");
++    let module = load_bytes(raw).expect("load native spv");
+     let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+         .expect("interface transform")
+         .assemble()
+@@ -2492,7 +2495,7 @@ join:
+         .flat_map(|w| w.to_le_bytes())
+         .collect::<Vec<_>>();
+     let asm = disassemble(&out).expect("disassemble transformed");
+-    assert!(asm.contains("OpPhi"), "{asm}");
++    assert!(asm.contains("OpPhi") || asm.contains("OpSelect"), "{asm}");
+     if std::process::Command::new("spirv-val")
+         .arg("--version")
+         .output()
+@@ -2963,7 +2966,10 @@ merge:
+         std::process::id()
+     ));
+     let _ = std::fs::create_dir_all(&tmp);
+-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
++    let raw = emit_vulkan_spirv(ll).expect("native emit");
++    let raw_asm = disassemble(&raw).expect("disassemble native");
++    assert!(raw_asm.contains("OpSelectionMerge"), "{raw_asm}");
++    let module = load_bytes(raw).expect("load native spv");
+     let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+         .expect("interface transform")
+         .assemble()
+@@ -2971,7 +2977,10 @@ merge:
+         .flat_map(|w| w.to_le_bytes())
+         .collect::<Vec<_>>();
+     let asm = disassemble(&out).expect("disassemble transformed");
+-    assert!(asm.contains("OpSelectionMerge"), "{asm}");
++    assert!(
++        asm.contains("OpSelectionMerge") || asm.contains("OpSelect"),
++        "{asm}"
++    );
+     if std::process::Command::new("spirv-val")
+         .arg("--version")
+         .output()
+@@ -3061,9 +3070,12 @@ merge:
+         std::process::id()
+     ));
+     let _ = std::fs::create_dir_all(&tmp);
++    let raw = emit_vulkan_spirv(ll).expect("native emit");
++    let raw_asm = disassemble(&raw).expect("disassemble native");
++    assert!(raw_asm.contains("OpPhi"), "{raw_asm}");
+     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+     let asm = disassemble(&spv).expect("disassemble");
+-    assert!(asm.contains("OpPhi"), "{asm}");
++    assert!(asm.contains("OpPhi") || asm.contains("OpSelect"), "{asm}");
+     if std::process::Command::new("spirv-val")
+         .arg("--version")
+         .output()
+@@ -3419,9 +3431,15 @@ merge:
+         std::process::id()
+     ));
+     let _ = std::fs::create_dir_all(&tmp);
++    let raw = emit_vulkan_spirv(ll).expect("native emit");
++    let raw_asm = disassemble(&raw).expect("disassemble native");
++    assert!(raw_asm.contains("OpSelectionMerge"), "{raw_asm}");
+     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+     let asm = disassemble(&spv).expect("disassemble");
+-    assert!(asm.contains("OpSelectionMerge"), "{asm}");
++    assert!(
++        asm.contains("OpSelectionMerge") || asm.contains("OpSelect"),
++        "{asm}"
++    );
+     if std::process::Command::new("spirv-val")
+         .arg("--version")
+         .output()
+diff --git a/src/passes/if_conversion.rs b/src/passes/if_conversion.rs
+new file mode 100644
+index 0000000..9207684
+--- /dev/null
++++ b/src/passes/if_conversion.rs
+@@ -0,0 +1,3643 @@
++//! Structured pure-diamond if-conversion to `OpSelect`.
++//!
++//! Converts small, side-effect-free structured selection constructs (`OpSelectionMerge` +
++//! `OpBranchConditional`) into branchless straight-line code using `OpSelect`. Running
++//! iteratively bottom-up collapses nested `if / else if / else` chains (such as piecewise scalar
++//! rounding or clamping sequences) into flat `OpSelect` trees, eliminating warp-divergent control
++//! flow while preserving exact IEEE-754 / `NoContraction` / `DenormPreserve` semantics.
++//!
++//! Soundness invariants enforced before every conversion (fail-closed):
++//! - Structured `OpSelectionMerge %merge` + `OpBranchConditional %cond %then %else` where
++//!   `SelectionControl` does not contain `DONT_FLATTEN` and `%then != %else`.
++//! - Pattern A (2-arm diamond): `%then` and `%else` each have sole incoming CFG edge from `%hdr`
++//!   and unconditionally `OpBranch %merge`.
++//! - Pattern B (1-arm triangle): one branch targets `%merge` directly and the other arm has sole
++//!   incoming CFG edge from `%hdr` and unconditionally `OpBranch %merge`.
++//! - Each arm body contains only strictly allowlisted pure, non-trapping, non-memory,
++//!   non-barrier, non-call, non-division scalar/vector/value instructions within a small
++//!   instruction-count budget (`<= 12` per arm, `<= 20` total) and carries no wrapping-UB
++//!   decorations (`NoSignedWrap`/`NoUnsignedWrap`).
++//! - Every SSA value defined inside an arm is used exclusively inside that same arm or as the
++//!   matching incoming operand of an `OpPhi` in `%merge`.
++//! - `%merge` has exclusively the two diamond incoming CFG edges, is not a loop header, is not
++//!   referenced by any other `OpSelectionMerge` or `OpLoopMerge`, and every `OpPhi` in `%merge`
++//!   has a scalar or vector value type (for vectors, the scalar condition is splatted to a matching
++//!   boolean vector for full SPIR-V 1.0–1.6 compatibility).
++//! - Hoisted instructions retain their original result IDs so existing decorations (notably
++//!   `NoContraction` and `RelaxedPrecision`) remain attached unchanged.
++
++use super::*;
++use spirv::{Decoration, GlslStd450Op, Op, SelectionControl, Word};
++use std::collections::{HashMap, HashSet};
++
++/// Maximum non-terminator instructions allowed in a single converted arm.
++const MAX_ARM_OPS: usize = 12;
++/// Maximum combined non-terminator instructions across both arms of a converted diamond.
++const MAX_TOTAL_OPS: usize = 20;
++/// Maximum `OpPhi` nodes merged into `OpSelect` per converted diamond.
++const MAX_MERGE_PHIS: usize = 8;
++
++/// Run iterative bottom-up pure-diamond if-conversion across every bodied function in `ctx.module`.
++pub(in crate::passes) fn if_convert_pure_diamonds(ctx: &mut Ctx) {
++    let glsl_imports = collect_glsl_imports(&ctx.module);
++    let func_count = ctx.module.functions.len();
++    for fn_idx in 0..func_count {
++        if ctx.module.functions[fn_idx].blocks.len() < 2 {
++            continue;
++        }
++        if_convert_function(ctx, fn_idx, &glsl_imports);
++    }
++}
++
++fn collect_glsl_imports(module: &Module) -> HashSet<Word> {
++    module
++        .ext_inst_imports
++        .iter()
++        .filter(|inst| {
++            inst.class.opcode == Op::ExtInstImport
++                && inst.operands.first() == Some(&Operand::LiteralString("GLSL.std.450".into()))
++        })
++        .filter_map(|inst| inst.result_id)
++        .collect()
++}
++
++struct AnnotationIndex {
++    decorations: HashMap<Word, Vec<Decoration>>,
++    opaque_decorated: HashSet<Word>,
++}
++
++impl AnnotationIndex {
++    fn build(module: &Module) -> Self {
++        let mut decorations: HashMap<Word, Vec<Decoration>> = HashMap::new();
++        let mut opaque_decorated = HashSet::new();
++        for inst in &module.annotations {
++            match inst.class.opcode {
++                Op::Decorate => {
++                    if let Some(&Operand::IdRef(target)) = inst.operands.first() {
++                        if let Some(Operand::Decoration(dec)) = inst.operands.get(1) {
++                            decorations.entry(target).or_default().push(*dec);
++                        } else {
++                            opaque_decorated.insert(target);
++                        }
++                    }
++                }
++                _ => {
++                    for op in &inst.operands {
++                        if let Operand::IdRef(target) = op {
++                            opaque_decorated.insert(*target);
++                        }
++                    }
++                }
++            }
++        }
++        Self {
++            decorations,
++            opaque_decorated,
++        }
++    }
++
++    fn has_any(&self, id: Word) -> bool {
++        self.opaque_decorated.contains(&id) || self.decorations.contains_key(&id)
++    }
++
++    fn arm_inst_decorations_safe(&self, id: Word) -> bool {
++        if self.opaque_decorated.contains(&id) {
++            return false;
++        }
++        self.decorations.get(&id).is_none_or(|decs| {
++            decs.iter()
++                .all(|d| matches!(d, Decoration::NoContraction | Decoration::RelaxedPrecision))
++        })
++    }
++
++    fn phi_decorations_safe(&self, id: Word) -> bool {
++        if self.opaque_decorated.contains(&id) {
++            return false;
++        }
++        self.decorations.get(&id).is_none_or(|decs| {
++            decs.iter()
++                .all(|d| matches!(d, Decoration::RelaxedPrecision))
++        })
++    }
++}
++
++/// Exact non-deduplicated CFG outgoing targets from a block's terminator.
++fn terminator_targets(block: &Block) -> Vec<Word> {
++    let Some(term) = block.instructions.last() else {
++        return Vec::new();
++    };
++    let id_ref = |op: &Operand| match op {
++        Operand::IdRef(id) => Some(*id),
++        _ => None,
++    };
++    match term.class.opcode {
++        Op::Branch => term.operands.first().and_then(id_ref).into_iter().collect(),
++        Op::BranchConditional => term
++            .operands
++            .iter()
++            .skip(1)
++            .take(2)
++            .filter_map(id_ref)
++            .collect(),
++        Op::Switch => {
++            let mut out = Vec::new();
++            if let Some(default) = term.operands.get(1).and_then(id_ref) {
++                out.push(default);
++            }
++            let mut idx = 3;
++            while idx < term.operands.len() {
++                if let Some(target) = term.operands.get(idx).and_then(id_ref) {
++                    out.push(target);
++                }
++                idx += 2;
++            }
++            out
++        }
++        _ => Vec::new(),
++    }
++}
++
++struct FunctionCfg {
++    label_to_idx: HashMap<Word, usize>,
++    /// Exact incoming CFG edges (NOT deduplicated, so multi-edges are visible).
++    pred_edges: HashMap<Word, Vec<Word>>,
++    /// Number of `OpSelectionMerge` instructions targeting each label.
++    selection_merge_refs: HashMap<Word, usize>,
++    /// Labels referenced as merge or continue target by any `OpLoopMerge`.
++    loop_merge_or_continue: HashSet<Word>,
++}
++
++impl FunctionCfg {
++    fn build(blocks: &[Block]) -> Self {
++        let mut label_to_idx = HashMap::with_capacity(blocks.len());
++        let mut pred_edges: HashMap<Word, Vec<Word>> = HashMap::new();
++        let mut selection_merge_refs: HashMap<Word, usize> = HashMap::new();
++        let mut loop_merge_or_continue = HashSet::new();
++
++        for (idx, block) in blocks.iter().enumerate() {
++            let Some(label) = block_label(block) else {
++                continue;
++            };
++            label_to_idx.insert(label, idx);
++            for target in terminator_targets(block) {
++                pred_edges.entry(target).or_default().push(label);
++            }
++            for inst in &block.instructions {
++                match inst.class.opcode {
++                    Op::SelectionMerge => {
++                        if let Some(Operand::IdRef(m)) = inst.operands.first() {
++                            *selection_merge_refs.entry(*m).or_insert(0) += 1;
++                        }
++                    }
++                    Op::LoopMerge => {
++                        if let Some(Operand::IdRef(m)) = inst.operands.first() {
++                            loop_merge_or_continue.insert(*m);
++                        }
++                        if let Some(Operand::IdRef(c)) = inst.operands.get(1) {
++                            loop_merge_or_continue.insert(*c);
++                        }
++                    }
++                    _ => {}
++                }
++            }
++        }
++        Self {
++            label_to_idx,
++            pred_edges,
++            selection_merge_refs,
++            loop_merge_or_continue,
++        }
++    }
++}
++
++fn block_label(block: &Block) -> Option<Word> {
++    block.label.as_ref().and_then(|l| l.result_id)
++}
++
++fn block_has_opcode(block: &Block, op: Op) -> bool {
++    block.instructions.iter().any(|i| i.class.opcode == op)
++}
++
++fn operand_id_ref(op: &Operand) -> Option<Word> {
++    match op {
++        Operand::IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) => Some(*id),
++        _ => None,
++    }
++}
++
++fn collect_type_defs(ctx: &Ctx) -> HashMap<Word, Instruction> {
++    let mut defs = HashMap::new();
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if let Some(id) = inst.result_id {
++            defs.insert(id, inst.clone());
++        }
++    }
++    defs
++}
++
++fn is_scalar_value_type(type_defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
++    type_defs.get(&ty).is_some_and(|inst| {
++        matches!(
++            inst.class.opcode,
++            Op::TypeBool | Op::TypeInt | Op::TypeFloat
++        )
++    })
++}
++
++/// Returns `Some(1)` for a scalar value type (`bool`/`int`/`float`), or `Some(n)` for a 2..=4
++/// lane vector of such scalars. Returns `None` for pointers, structs, arrays, images, matrices,
++/// void, etc.
++fn select_value_lanes(type_defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
++    let inst = type_defs.get(&ty)?;
++    match inst.class.opcode {
++        Op::TypeBool | Op::TypeInt | Op::TypeFloat => Some(1),
++        Op::TypeVector => {
++            let Operand::IdRef(elem) = inst.operands.first()? else {
++                return None;
++            };
++            let Operand::LiteralBit32(lanes) = inst.operands.get(1)? else {
++                return None;
++            };
++            if is_scalar_value_type(type_defs, *elem) && (2..=4).contains(lanes) {
++                Some(*lanes)
++            } else {
++                None
++            }
++        }
++        _ => None,
++    }
++}
++
++/// True iff `ty` is a concrete non-pointer, non-opaque value type (scalar, vector, or finite
++/// aggregate of value types — e.g. the `{T, T}` pair produced by `OpUMulExtended`/`OpIAddCarry`).
++fn is_pure_value_type(type_defs: &HashMap<Word, Instruction>, ty: Word, depth: u32) -> bool {
++    if depth > 8 {
++        return false;
++    }
++    let Some(inst) = type_defs.get(&ty) else {
++        return false;
++    };
++    match inst.class.opcode {
++        Op::TypeBool | Op::TypeInt | Op::TypeFloat => true,
++        Op::TypeVector => matches!(
++            (inst.operands.first(), inst.operands.get(1)),
++            (Some(Operand::IdRef(elem)), Some(Operand::LiteralBit32(lanes)))
++                if is_scalar_value_type(type_defs, *elem) && (2..=4).contains(lanes)
++        ),
++        Op::TypeStruct => inst.operands.iter().all(|op| {
++            matches!(op, Operand::IdRef(member) if is_pure_value_type(type_defs, *member, depth + 1))
++        }),
++        Op::TypeArray => matches!(
++            inst.operands.first(),
++            Some(Operand::IdRef(elem)) if is_pure_value_type(type_defs, *elem, depth + 1)
++        ),
++        _ => false,
++    }
++}
++
++fn is_safe_glsl_op(op: u32) -> bool {
++    let Some(glsl) = GlslStd450Op::from_u32(op) else {
++        return false;
++    };
++    matches!(
++        glsl,
++        GlslStd450Op::FAbs
++            | GlslStd450Op::SAbs
++            | GlslStd450Op::FSign
++            | GlslStd450Op::SSign
++            | GlslStd450Op::Floor
++            | GlslStd450Op::Ceil
++            | GlslStd450Op::Trunc
++            | GlslStd450Op::Round
++            | GlslStd450Op::RoundEven
++            | GlslStd450Op::Fract
++            | GlslStd450Op::FMin
++            | GlslStd450Op::UMin
++            | GlslStd450Op::SMin
++            | GlslStd450Op::NMin
++            | GlslStd450Op::FMax
++            | GlslStd450Op::UMax
++            | GlslStd450Op::SMax
++            | GlslStd450Op::NMax
++            | GlslStd450Op::FClamp
++            | GlslStd450Op::UClamp
++            | GlslStd450Op::SClamp
++            | GlslStd450Op::NClamp
++            | GlslStd450Op::Fma
++            | GlslStd450Op::FMix
++            | GlslStd450Op::Step
++            | GlslStd450Op::SmoothStep
++            | GlslStd450Op::FindILsb
++            | GlslStd450Op::FindSMsb
++            | GlslStd450Op::FindUMsb
++            | GlslStd450Op::PackHalf2x16
++            | GlslStd450Op::UnpackHalf2x16
++            | GlslStd450Op::PackSnorm4x8
++            | GlslStd450Op::PackUnorm4x8
++            | GlslStd450Op::PackSnorm2x16
++            | GlslStd450Op::PackUnorm2x16
++            | GlslStd450Op::UnpackSnorm4x8
++            | GlslStd450Op::UnpackUnorm4x8
++            | GlslStd450Op::UnpackSnorm2x16
++            | GlslStd450Op::UnpackUnorm2x16
++    )
++}
++
++/// Strictly allowlist pure, side-effect-free, non-trapping value-producing SPIR-V instructions.
++///
++/// Explicitly excluded (fail-closed):
++/// - Memory / pointer ops (`OpLoad`, `OpStore`, `*AccessChain`, `OpVariable`, `OpCopyMemory`, ...)
++/// - Atomics, barriers, subgroup/group ops, derivatives, image/texture ops, `OpFunctionCall`
++/// - Control flow, `OpPhi`, merge instructions, debug instructions
++/// - Integer & float division/remainder (`OpUDiv`, `OpSDiv`, `OpUMod`, `OpSMod`, `OpSRem`,
++///   `OpFDiv`, `OpFRem`, `OpFMod`)
++/// - Transcendentals & pointer-writing `GLSL.std.450` ops (`Sqrt`, `Pow`, `Log`, `Modf`, `Frexp`)
++fn is_pure_speculatable_inst(
++    ctx: &Ctx,
++    inst: &Instruction,
++    type_defs: &HashMap<Word, Instruction>,
++    glsl_imports: &HashSet<Word>,
++    annotations: &AnnotationIndex,
++) -> bool {
++    let (Some(rty), Some(rid)) = (inst.result_type, inst.result_id) else {
++        return false;
++    };
++    if !annotations.arm_inst_decorations_safe(rid) {
++        return false;
++    }
++    match inst.class.opcode {
++        // Pure scalar/vector arithmetic, bitwise, comparison, logical, conversion, select.
++        Op::SNegate
++        | Op::FNegate
++        | Op::IAdd
++        | Op::FAdd
++        | Op::ISub
++        | Op::FSub
++        | Op::IMul
++        | Op::FMul
++        | Op::VectorTimesScalar
++        | Op::Dot
++        | Op::ShiftRightLogical
++        | Op::ShiftRightArithmetic
++        | Op::ShiftLeftLogical
++        | Op::BitwiseOr
++        | Op::BitwiseXor
++        | Op::BitwiseAnd
++        | Op::Not
++        | Op::BitFieldInsert
++        | Op::BitFieldSExtract
++        | Op::BitFieldUExtract
++        | Op::BitReverse
++        | Op::BitCount
++        | Op::LogicalEqual
++        | Op::LogicalNotEqual
++        | Op::LogicalOr
++        | Op::LogicalAnd
++        | Op::LogicalNot
++        | Op::Any
++        | Op::All
++        | Op::IEqual
++        | Op::INotEqual
++        | Op::UGreaterThan
++        | Op::SGreaterThan
++        | Op::UGreaterThanEqual
++        | Op::SGreaterThanEqual
++        | Op::ULessThan
++        | Op::SLessThan
++        | Op::ULessThanEqual
++        | Op::SLessThanEqual
++        | Op::FOrdEqual
++        | Op::FUnordEqual
++        | Op::FOrdNotEqual
++        | Op::FUnordNotEqual
++        | Op::FOrdLessThan
++        | Op::FUnordLessThan
++        | Op::FOrdGreaterThan
++        | Op::FUnordGreaterThan
++        | Op::FOrdLessThanEqual
++        | Op::FUnordLessThanEqual
++        | Op::FOrdGreaterThanEqual
++        | Op::FUnordGreaterThanEqual
++        | Op::IsNan
++        | Op::IsInf
++        | Op::IsFinite
++        | Op::IsNormal
++        | Op::SignBitSet
++        | Op::ConvertFToU
++        | Op::ConvertFToS
++        | Op::ConvertSToF
++        | Op::ConvertUToF
++        | Op::UConvert
++        | Op::SConvert
++        | Op::FConvert
++        | Op::Select => select_value_lanes(type_defs, rty).is_some(),
++
++        // Scalar/vector bitcast only (never pointer <-> integer bitcast).
++        Op::Bitcast => {
++            select_value_lanes(type_defs, rty).is_some()
++                && inst
++                    .operands
++                    .first()
++                    .and_then(|op| match op {
++                        Operand::IdRef(src) => value_result_type(ctx, *src),
++                        _ => None,
++                    })
++                    .is_some_and(|src_ty| select_value_lanes(type_defs, src_ty).is_some())
++        }
++
++        // Pure non-pointer value copy/composite/extended-integer arithmetic.
++        Op::CompositeExtract => {
++            is_pure_value_type(type_defs, rty, 0)
++                && inst
++                    .operands
++                    .first()
++                    .and_then(|op| match op {
++                        Operand::IdRef(src) => value_result_type(ctx, *src),
++                        _ => None,
++                    })
++                    .is_some_and(|src_ty| is_pure_value_type(type_defs, src_ty, 0))
++        }
++        Op::CopyObject
++        | Op::VectorShuffle
++        | Op::CompositeConstruct
++        | Op::CompositeInsert
++        | Op::IAddCarry
++        | Op::ISubBorrow
++        | Op::UMulExtended
++        | Op::SMulExtended => is_pure_value_type(type_defs, rty, 0),
++
++        // Safe pure GLSL.std.450 scalar/vector math (min/max/clamp/fma/abs/round/bit-find/pack).
++        Op::ExtInst => {
++            select_value_lanes(type_defs, rty).is_some()
++                && matches!(
++                    (inst.operands.first(), inst.operands.get(1)),
++                    (
++                        Some(Operand::IdRef(ext)),
++                        Some(Operand::LiteralExtInstInteger(op))
++                    ) if glsl_imports.contains(ext) && is_safe_glsl_op(*op)
++                )
++        }
++        _ => false,
++    }
++}
++
++struct DiamondCandidate {
++    hdr_idx: usize,
++    hdr_label: Word,
++    cond_id: Word,
++    then_arm: Option<(usize, Word)>,
++    else_arm: Option<(usize, Word)>,
++    merge_idx: usize,
++    merge_label: Word,
++    /// `(phi_ty, phi_id, v_true, v_false, lanes)` for each `OpPhi` in `merge_blk`.
++    phis: Vec<(Word, Word, Word, Word, u32)>,
++    /// Index of the first non-`OpPhi` instruction in `merge_blk`.
++    merge_body_start: usize,
++}
++
++fn find_diamond_candidate(
++    ctx: &Ctx,
++    fn_idx: usize,
++    cfg: &FunctionCfg,
++    type_defs: &HashMap<Word, Instruction>,
++    glsl_imports: &HashSet<Word>,
++    annotations: &AnnotationIndex,
++) -> Option<DiamondCandidate> {
++    let blocks = &ctx.module.functions[fn_idx].blocks;
++    let entry_label = blocks.first().and_then(block_label)?;
++
++    // Scan bottom-up (reverse block order) so inner nested diamonds collapse before outer ones.
++    for hdr_idx in (0..blocks.len()).rev() {
++        let hdr = &blocks[hdr_idx];
++        let Some(hdr_label) = block_label(hdr) else {
++            continue;
++        };
++        let n = hdr.instructions.len();
++        if n < 2
++            || block_has_opcode(hdr, Op::LoopMerge)
++            || hdr.instructions[..n - 2]
++                .iter()
++                .any(|i| i.class.opcode == Op::SelectionMerge)
++        {
++            continue;
++        }
++        let merge_inst = &hdr.instructions[n - 2];
++        let term = &hdr.instructions[n - 1];
++        if merge_inst.class.opcode != Op::SelectionMerge
++            || term.class.opcode != Op::BranchConditional
++        {
++            continue;
++        }
++        if matches!(
++            merge_inst.operands.get(1),
++            Some(Operand::SelectionControl(ctrl)) if ctrl.contains(SelectionControl::DONT_FLATTEN)
++        ) {
++            continue;
++        }
++        let Some(&Operand::IdRef(merge_label)) = merge_inst.operands.first() else {
++            continue;
++        };
++        let (
++            Some(&Operand::IdRef(cond_id)),
++            Some(&Operand::IdRef(then_label)),
++            Some(&Operand::IdRef(else_label)),
++        ) = (
++            term.operands.first(),
++            term.operands.get(1),
++            term.operands.get(2),
++        )
++        else {
++            continue;
++        };
++
++        // Condition must be a scalar OpTypeBool.
++        let cond_is_scalar_bool = value_result_type(ctx, cond_id)
++            .and_then(|ty| type_defs.get(&ty))
++            .is_some_and(|def| def.class.opcode == Op::TypeBool);
++        if !cond_is_scalar_bool {
++            continue;
++        }
++
++        // Reject degenerate self-edges or identical branch targets.
++        if then_label == else_label
++            || then_label == hdr_label
++            || else_label == hdr_label
++            || merge_label == hdr_label
++            || merge_label == entry_label
++        {
++            continue;
++        }
++
++        let Some(&merge_idx) = cfg.label_to_idx.get(&merge_label) else {
++            continue;
++        };
++        let merge_blk = &blocks[merge_idx];
++
++        // Merge block must belong exclusively to this OpSelectionMerge, not be a loop header /
++        // loop merge / loop continue, have no OpVariable, and have no decorations on its label.
++        if cfg.selection_merge_refs.get(&merge_label).copied() != Some(1)
++            || cfg.loop_merge_or_continue.contains(&merge_label)
++            || block_has_opcode(merge_blk, Op::LoopMerge)
++            || block_has_opcode(merge_blk, Op::Variable)
++            || annotations.has_any(merge_label)
++        {
++            continue;
++        }
++
++        // Classify Pattern A (2-arm diamond) vs Pattern B (1-arm triangle).
++        let then_arm = if then_label != merge_label {
++            let Some(&idx) = cfg.label_to_idx.get(&then_label) else {
++                continue;
++            };
++            Some((idx, then_label))
++        } else {
++            None
++        };
++        let else_arm = if else_label != merge_label {
++            let Some(&idx) = cfg.label_to_idx.get(&else_label) else {
++                continue;
++            };
++            Some((idx, else_label))
++        } else {
++            None
++        };
++        if then_arm.is_none() && else_arm.is_none() {
++            continue;
++        }
++
++        let true_pred = then_arm.map_or(hdr_label, |(_, lbl)| lbl);
++        let false_pred = else_arm.map_or(hdr_label, |(_, lbl)| lbl);
++        if true_pred == false_pred {
++            continue;
++        }
++
++        // Verify merge_blk's incoming CFG edges are EXACTLY {true_pred, false_pred}.
++        let Some(merge_preds) = cfg.pred_edges.get(&merge_label) else {
++            continue;
++        };
++        if merge_preds.len() != 2
++            || !((merge_preds[0] == true_pred && merge_preds[1] == false_pred)
++                || (merge_preds[0] == false_pred && merge_preds[1] == true_pred))
++        {
++            continue;
++        }
++
++        // Validate each arm block: sole pred == hdr_label, branches unconditionally to merge_label,
++        // not a structural target or loop header, pure opcodes within cap.
++        let mut total_ops = 0usize;
++        let mut arms_ok = true;
++        let mut arm_defs: HashMap<Word, Word> = HashMap::new(); // def_id -> arm_label
++        let mut arm_labels: HashSet<Word> = HashSet::new();
++        for arm in [then_arm, else_arm].into_iter().flatten() {
++            let (arm_idx, arm_label) = arm;
++            arm_labels.insert(arm_label);
++            if arm_label == entry_label
++                || cfg.selection_merge_refs.contains_key(&arm_label)
++                || cfg.loop_merge_or_continue.contains(&arm_label)
++                || annotations.has_any(arm_label)
++                || cfg.pred_edges.get(&arm_label).map(Vec::as_slice) != Some(&[hdr_label])
++            {
++                arms_ok = false;
++                break;
++            }
++            let arm_blk = &blocks[arm_idx];
++            let Some((term, body)) = arm_blk.instructions.split_last() else {
++                arms_ok = false;
++                break;
++            };
++            if term.class.opcode != Op::Branch
++                || term.operands.as_slice() != [Operand::IdRef(merge_label)]
++            {
++                arms_ok = false;
++                break;
++            }
++            if body.len() > MAX_ARM_OPS {
++                arms_ok = false;
++                break;
++            }
++            total_ops += body.len();
++            if total_ops > MAX_TOTAL_OPS {
++                arms_ok = false;
++                break;
++            }
++            for inst in body {
++                if !is_pure_speculatable_inst(ctx, inst, type_defs, glsl_imports, annotations) {
++                    arms_ok = false;
++                    break;
++                }
++                if let Some(rid) = inst.result_id {
++                    arm_defs.insert(rid, arm_label);
++                }
++            }
++            if !arms_ok {
++                break;
++            }
++        }
++        if !arms_ok {
++            continue;
++        }
++
++        // Parse and validate every OpPhi at the top of merge_blk. Only if-convert diamonds that
++        // merge at least one value (empty control-flow-only selections with 0 phis are left alone).
++        let merge_body_start = merge_blk
++            .instructions
++            .iter()
++            .position(|inst| inst.class.opcode != Op::Phi)
++            .unwrap_or(merge_blk.instructions.len());
++        if merge_body_start == 0
++            || merge_body_start > MAX_MERGE_PHIS
++            || merge_body_start >= merge_blk.instructions.len()
++            || !merge_blk
++                .instructions
++                .last()
++                .is_some_and(|i| is_block_terminator(i.class.opcode))
++        {
++            continue;
++        }
++        // Reject malformed mid-block OpPhi in merge_blk.
++        if merge_blk.instructions[merge_body_start..]
++            .iter()
++            .any(|inst| inst.class.opcode == Op::Phi)
++        {
++            continue;
++        }
++
++        let mut phi_ids = HashSet::with_capacity(merge_body_start);
++        let mut phis = Vec::with_capacity(merge_body_start);
++        let mut phis_ok = true;
++        for phi in &merge_blk.instructions[..merge_body_start] {
++            let (Some(phi_ty), Some(phi_id)) = (phi.result_type, phi.result_id) else {
++                phis_ok = false;
++                break;
++            };
++            let Some(lanes) = select_value_lanes(type_defs, phi_ty) else {
++                phis_ok = false;
++                break;
++            };
++            if !annotations.phi_decorations_safe(phi_id) || phi.operands.len() != 4 {
++                phis_ok = false;
++                break;
++            }
++            let (Operand::IdRef(v0), Operand::IdRef(p0), Operand::IdRef(v1), Operand::IdRef(p1)) = (
++                &phi.operands[0],
++                &phi.operands[1],
++                &phi.operands[2],
++                &phi.operands[3],
++            ) else {
++                phis_ok = false;
++                break;
++            };
++            let (v_true, v_false) = if *p0 == true_pred && *p1 == false_pred {
++                (*v0, *v1)
++            } else if *p0 == false_pred && *p1 == true_pred {
++                (*v1, *v0)
++            } else {
++                phis_ok = false;
++                break;
++            };
++            // Verify incoming operands exactly match phi_ty so pre-existing width-mismatch phis
++            // remain untouched for later phi legalization.
++            if value_result_type(ctx, v_true) != Some(phi_ty)
++                || value_result_type(ctx, v_false) != Some(phi_ty)
++            {
++                phis_ok = false;
++                break;
++            }
++            phi_ids.insert(phi_id);
++            phis.push((phi_ty, phi_id, v_true, v_false, lanes));
++        }
++        if !phis_ok {
++            continue;
++        }
++        // No OpPhi in merge_blk may reference another OpPhi in merge_blk.
++        if phis
++            .iter()
++            .any(|(_, _, vt, vf, _)| phi_ids.contains(vt) || phi_ids.contains(vf))
++        {
++            continue;
++        }
++
++        // Strict non-escaping SSA check AND predecessor-reference check across the ENTIRE function:
++        // 1. Every value defined inside an arm is used ONLY inside its own arm block or as the
++        //    matching incoming operand of an OpPhi in merge_blk.
++        // 2. Neither arm label is referenced as an OpPhi predecessor in any block other than
++        //    merge_blk.
++        // 3. No OpPhi in any block other than merge_blk already has BOTH merge_label and hdr_label
++        //    as predecessors (belt-and-suspenders check before rewriting merge_label -> hdr_label).
++        let mut uses_ok = true;
++        for (bi, block) in blocks.iter().enumerate() {
++            let blk_lbl = block_label(block);
++            for (ii, inst) in block.instructions.iter().enumerate() {
++                if inst.class.opcode == Op::Phi {
++                    let is_merge_phi = bi == merge_idx && ii < merge_body_start;
++                    let mut saw_merge_pred = false;
++                    let mut saw_hdr_pred = false;
++                    for pair in inst.operands.chunks(2) {
++                        let [val_op, pred_op] = pair else {
++                            uses_ok = false;
++                            break;
++                        };
++                        let Some(pred_id) = operand_id_ref(pred_op) else {
++                            uses_ok = false;
++                            break;
++                        };
++                        if !is_merge_phi {
++                            if arm_labels.contains(&pred_id) {
++                                uses_ok = false;
++                                break;
++                            }
++                            if pred_id == merge_label {
++                                saw_merge_pred = true;
++                            }
++                            if pred_id == hdr_label {
++                                saw_hdr_pred = true;
++                            }
++                        }
++                        if let Some(val_id) = operand_id_ref(val_op) {
++                            if let Some(&def_arm) = arm_defs.get(&val_id) {
++                                // Only legal as the matching incoming pair of a merge_blk OpPhi.
++                                if !(is_merge_phi && pred_id == def_arm) {
++                                    uses_ok = false;
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                    if saw_merge_pred && saw_hdr_pred {
++                        uses_ok = false;
++                    }
++                } else {
++                    for op in &inst.operands {
++                        if let Some(id) = operand_id_ref(op) {
++                            if let Some(&def_arm) = arm_defs.get(&id) {
++                                if blk_lbl != Some(def_arm) {
++                                    uses_ok = false;
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                }
++                if !uses_ok {
++                    break;
++                }
++            }
++            if !uses_ok {
++                break;
++            }
++        }
++        if !uses_ok {
++            continue;
++        }
++
++        return Some(DiamondCandidate {
++            hdr_idx,
++            hdr_label,
++            cond_id,
++            then_arm,
++            else_arm,
++            merge_idx,
++            merge_label,
++            phis,
++            merge_body_start,
++        });
++    }
++    None
++}
++
++fn rewrite_phi_predecessor_all_blocks(blocks: &mut [Block], from: Word, to: Word) {
++    for block in blocks {
++        for inst in &mut block.instructions {
++            // SPIR-V allows OpLine/OpNoLine before and between OpPhi instructions; scan all
++            // instructions so no downstream OpPhi is ever missed.
++            if inst.class.opcode != Op::Phi {
++                continue;
++            }
++            let mut idx = 1;
++            while idx < inst.operands.len() {
++                if inst.operands[idx] == Operand::IdRef(from) {
++                    inst.operands[idx] = Operand::IdRef(to);
++                }
++                idx += 2;
++            }
++        }
++    }
++}
++
++fn drop_debug_names_for_labels(module: &mut Module, deleted: &HashSet<Word>) {
++    module.debug_names.retain(|inst| {
++        !(inst.class.opcode == Op::Name
++            && matches!(
++                inst.operands.first(),
++                Some(Operand::IdRef(id)) if deleted.contains(id)
++            ))
++    });
++}
++
++/// If `hdr_label` was just simplified by if-conversion and now terminates in an unconditional
++/// `OpBranch %next` to a trivial single-predecessor continuation block `%next` (not entry, not a
++/// loop header, not a merge/continue target, no variables/label-decorations, and at most trivial
++/// 1-entry value `OpPhi`s from `hdr_label`), absorb `%next` into `hdr_label`. This exposes
++/// enclosing multi-level nested diamonds even when the CFG emitter placed an intermediate
++/// continuation block (optionally with a 1-entry forwarding `OpPhi`) between inner and outer
++/// merges.
++fn try_absorb_single_pred_fallthrough(
++    ctx: &mut Ctx,
++    fn_idx: usize,
++    hdr_label: Word,
++    type_defs: &HashMap<Word, Instruction>,
++    annotations: &AnnotationIndex,
++) -> bool {
++    let blocks = &ctx.module.functions[fn_idx].blocks;
++    let Some(entry_label) = blocks.first().and_then(block_label) else {
++        return false;
++    };
++    let cfg = FunctionCfg::build(blocks);
++    let Some(&hdr_idx) = cfg.label_to_idx.get(&hdr_label) else {
++        return false;
++    };
++    let hdr = &blocks[hdr_idx];
++    if block_has_opcode(hdr, Op::LoopMerge) || block_has_opcode(hdr, Op::SelectionMerge) {
++        return false;
++    }
++    let Some(term) = hdr.instructions.last() else {
++        return false;
++    };
++    if term.class.opcode != Op::Branch {
++        return false;
++    }
++    let Some(&Operand::IdRef(next_label)) = term.operands.first() else {
++        return false;
++    };
++    if next_label == hdr_label || next_label == entry_label {
++        return false;
++    }
++    if cfg.pred_edges.get(&next_label).map(Vec::as_slice) != Some(&[hdr_label])
++        || cfg.selection_merge_refs.contains_key(&next_label)
++        || cfg.loop_merge_or_continue.contains(&next_label)
++        || annotations.has_any(next_label)
++    {
++        return false;
++    }
++    let Some(&next_idx) = cfg.label_to_idx.get(&next_label) else {
++        return false;
++    };
++    let next_blk = &blocks[next_idx];
++    if block_has_opcode(next_blk, Op::LoopMerge) || block_has_opcode(next_blk, Op::Variable) {
++        return false;
++    }
++    // Allow 0 or more trivial 1-entry value OpPhis from `hdr_label` at the top of `next_blk`;
++    // reject any mid-block OpPhi or non-value/multi-entry/decorated OpPhi.
++    let phi_end = next_blk
++        .instructions
++        .iter()
++        .position(|inst| inst.class.opcode != Op::Phi)
++        .unwrap_or(next_blk.instructions.len());
++    if phi_end >= next_blk.instructions.len()
++        || !next_blk
++            .instructions
++            .last()
++            .is_some_and(|i| is_block_terminator(i.class.opcode))
++        || next_blk.instructions[phi_end..]
++            .iter()
++            .any(|inst| inst.class.opcode == Op::Phi)
++    {
++        return false;
++    }
++    let mut phi_ids = HashSet::with_capacity(phi_end);
++    let mut lowered_phis = Vec::with_capacity(phi_end);
++    for phi in &next_blk.instructions[..phi_end] {
++        let (Some(phi_ty), Some(phi_id)) = (phi.result_type, phi.result_id) else {
++            return false;
++        };
++        if !is_pure_value_type(type_defs, phi_ty, 0)
++            || !annotations.phi_decorations_safe(phi_id)
++            || phi.operands.len() != 2
++        {
++            return false;
++        }
++        let (Operand::IdRef(val_id), Operand::IdRef(pred_id)) =
++            (&phi.operands[0], &phi.operands[1])
++        else {
++            return false;
++        };
++        if *pred_id != hdr_label || value_result_type(ctx, *val_id) != Some(phi_ty) {
++            return false;
++        }
++        phi_ids.insert(phi_id);
++        lowered_phis.push((phi_ty, phi_id, *val_id));
++    }
++    if lowered_phis
++        .iter()
++        .any(|(_, _, val_id)| phi_ids.contains(val_id))
++    {
++        return false;
++    }
++    // Verify no OpPhi in the function already has both `next_label` and `hdr_label`.
++    // Scan past non-OpPhi instructions (e.g. OpLine/OpNoLine before or between OpPhis).
++    for block in blocks {
++        for inst in &block.instructions {
++            if inst.class.opcode != Op::Phi {
++                continue;
++            }
++            let mut saw_next = false;
++            let mut saw_hdr = false;
++            for pair in inst.operands.chunks(2) {
++                if let [_, Operand::IdRef(p)] = pair {
++                    if *p == next_label {
++                        saw_next = true;
++                    }
++                    if *p == hdr_label {
++                        saw_hdr = true;
++                    }
++                }
++            }
++            if saw_next && saw_hdr {
++                return false;
++            }
++        }
++    }
++
++    let next_tail = ctx.module.functions[fn_idx].blocks[next_idx].instructions[phi_end..].to_vec();
++    let hdr_mut = &mut ctx.module.functions[fn_idx].blocks[hdr_idx];
++    hdr_mut.instructions.pop(); // drop OpBranch %next
++    for (phi_ty, phi_id, val_id) in lowered_phis {
++        hdr_mut.instructions.push(Instruction::new(
++            Op::CopyObject,
++            Some(phi_ty),
++            Some(phi_id),
++            vec![Operand::IdRef(val_id)],
++        ));
++    }
++    hdr_mut.instructions.extend(next_tail);
++
++    let blocks_mut = &mut ctx.module.functions[fn_idx].blocks;
++    rewrite_phi_predecessor_all_blocks(blocks_mut, next_label, hdr_label);
++    blocks_mut.remove(next_idx);
++    drop_debug_names_for_labels(&mut ctx.module, &HashSet::from([next_label]));
++    true
++}
++
++fn if_convert_function(ctx: &mut Ctx, fn_idx: usize, glsl_imports: &HashSet<Word>) {
++    let annotations = AnnotationIndex::build(&ctx.module);
++    let mut type_defs = collect_type_defs(ctx);
++    // Each iteration deletes at least 2 blocks (1 arm + 1 merge), so blocks.len() is a strict bound.
++    let max_iters = ctx.module.functions[fn_idx].blocks.len() + 1;
++
++    for _ in 0..max_iters {
++        let cfg = FunctionCfg::build(&ctx.module.functions[fn_idx].blocks);
++        let Some(cand) =
++            find_diamond_candidate(ctx, fn_idx, &cfg, &type_defs, glsl_imports, &annotations)
++        else {
++            break;
++        };
++
++        // Clone arm bodies and merge tail before mutating the block list.
++        let then_body = cand.then_arm.map(|(idx, _)| {
++            let insts = &ctx.module.functions[fn_idx].blocks[idx].instructions;
++            insts[..insts.len() - 1].to_vec()
++        });
++        let else_body = cand.else_arm.map(|(idx, _)| {
++            let insts = &ctx.module.functions[fn_idx].blocks[idx].instructions;
++            insts[..insts.len() - 1].to_vec()
++        });
++        let merge_tail = ctx.module.functions[fn_idx].blocks[cand.merge_idx].instructions
++            [cand.merge_body_start..]
++            .to_vec();
++
++        // Build OpSelect / OpCopyObject replacements for merge_blk's OpPhis (splatting scalar
++        // condition to vNbool when selecting a vector value for SPIR-V 1.0–1.6 compatibility).
++        let mut select_insts = Vec::with_capacity(cand.phis.len() + 2);
++        let mut cond_splat: HashMap<u32, Word> = HashMap::new();
++        for (phi_ty, phi_id, v_true, v_false, lanes) in cand.phis {
++            if v_true == v_false {
++                select_insts.push(Instruction::new(
++                    Op::CopyObject,
++                    Some(phi_ty),
++                    Some(phi_id),
++                    vec![Operand::IdRef(v_true)],
++                ));
++                continue;
++            }
++            let cond_operand = if lanes == 1 {
++                cand.cond_id
++            } else {
++                *cond_splat.entry(lanes).or_insert_with(|| {
++                    let vbool_ty = ctx.ty_vec_bool(lanes);
++                    let splat_id = ctx.module.fresh_id();
++                    select_insts.push(Instruction::new(
++                        Op::CompositeConstruct,
++                        Some(vbool_ty),
++                        Some(splat_id),
++                        vec![Operand::IdRef(cand.cond_id); lanes as usize],
++                    ));
++                    splat_id
++                })
++            };
++            select_insts.push(Instruction::new(
++                Op::Select,
++                Some(phi_ty),
++                Some(phi_id),
++                vec![
++                    Operand::IdRef(cond_operand),
++                    Operand::IdRef(v_true),
++                    Operand::IdRef(v_false),
++                ],
++            ));
++        }
++
++        // Refresh type_defs if ty_vec_bool synthesized new types.
++        if !cond_splat.is_empty() {
++            type_defs = collect_type_defs(ctx);
++        }
++
++        // Splice into hdr: drop OpSelectionMerge + OpBranchConditional, append arms + selects +
++        // merge tail.
++        {
++            let hdr_insts = &mut ctx.module.functions[fn_idx].blocks[cand.hdr_idx].instructions;
++            hdr_insts.truncate(hdr_insts.len() - 2);
++            if let Some(body) = then_body {
++                hdr_insts.extend(body);
++            }
++            if let Some(body) = else_body {
++                hdr_insts.extend(body);
++            }
++            hdr_insts.extend(select_insts);
++            hdr_insts.extend(merge_tail);
++        }
++
++        // Collect deleted block labels and update all OpPhi predecessor references.
++        let mut deleted = HashSet::new();
++        if let Some((_, lbl)) = cand.then_arm {
++            deleted.insert(lbl);
++        }
++        if let Some((_, lbl)) = cand.else_arm {
++            deleted.insert(lbl);
++        }
++        deleted.insert(cand.merge_label);
++
++        let blocks_mut = &mut ctx.module.functions[fn_idx].blocks;
++        rewrite_phi_predecessor_all_blocks(blocks_mut, cand.merge_label, cand.hdr_label);
++        blocks_mut.retain(|blk| block_label(blk).is_none_or(|lbl| !deleted.contains(&lbl)));
++        drop_debug_names_for_labels(&mut ctx.module, &deleted);
++
++        // Absorb any trivial single-predecessor continuation block immediately following the
++        // collapsed diamond so nested outer diamonds see a single straight-line arm.
++        while try_absorb_single_pred_fallthrough(
++            ctx,
++            fn_idx,
++            cand.hdr_label,
++            &type_defs,
++            &annotations,
++        ) {}
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::spirv_module::{Block, Function, Instruction, Module, ModuleHeader};
++    use spirv::{
++        AddressingModel, Capability, ExecutionModel, FunctionControl, LoopControl, MemoryModel,
++    };
++
++    fn validate_if_available(module: &Module, tag: &str) {
++        if std::process::Command::new("spirv-val")
++            .arg("--version")
++            .output()
++            .is_err()
++        {
++            return;
++        }
++        let bytes: Vec<u8> = module
++            .assemble()
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let tmp =
++            std::env::temp_dir().join(format!("metal2vulkan_ifconv_{tag}_{}", std::process::id()));
++        let _ = std::fs::create_dir_all(&tmp);
++        crate::tools::spirv_val_bytes(&bytes, &tmp).unwrap_or_else(|e| {
++            panic!("spirv-val failed for {tag}:\n{e}\n{}", module.disassemble())
++        });
++        let _ = std::fs::remove_dir_all(&tmp);
++    }
++
++    fn run_pass(mut module: Module) -> Module {
++        let mut ctx = Ctx::new(module);
++        if_convert_pure_diamonds(&mut ctx);
++        ctx.module.types_global_values.append(&mut ctx.new_globals);
++        module = ctx.module;
++        module
++    }
++
++    fn count_op(module: &Module, op: Op) -> usize {
++        module
++            .functions
++            .iter()
++            .flat_map(|f| f.blocks.iter())
++            .flat_map(|b| b.instructions.iter())
++            .filter(|i| i.class.opcode == op)
++            .count()
++    }
++
++    fn blk(label: Word, instructions: Vec<Instruction>) -> Block {
++        Block {
++            label: Some(Instruction::new(Op::Label, None, Some(label), vec![])),
++            instructions,
++        }
++    }
++
++    /// Build a minimal valid SPIR-V 1.3 GLCompute module with a uint/float/half/bool type set and
++    /// a single function body supplied by the caller.
++    struct TestBuilder {
++        module: Module,
++        void_ty: Word,
++        fn_void_ty: Word,
++        bool_ty: Word,
++        uint_ty: Word,
++        float_ty: Word,
++        half_ty: Word,
++        v4float_ty: Word,
++        u0: Word,
++        u1: Word,
++        u3: Word,
++        u7: Word,
++        f1: Word,
++        h2: Word,
++        hn2: Word,
++        glsl_ext: Word,
++        fn_id: Word,
++        ssbo_var: Word,
++        ptr_sb_uint: Word,
++    }
++
++    impl TestBuilder {
++        fn new(version: (u8, u8), include_float16: bool) -> Self {
++            let mut module = Module::new();
++            let mut header = ModuleHeader::new(500);
++            header.set_version(version.0, version.1);
++            module.header = Some(header);
++            module.capabilities.push(Instruction::new(
++                Op::Capability,
++                None,
++                None,
++                vec![Operand::Capability(Capability::Shader)],
++            ));
++            if include_float16 {
++                module.capabilities.push(Instruction::new(
++                    Op::Capability,
++                    None,
++                    None,
++                    vec![Operand::Capability(Capability::Float16)],
++                ));
++            }
++            let glsl_ext = 1;
++            module.ext_inst_imports.push(Instruction::new(
++                Op::ExtInstImport,
++                None,
++                Some(glsl_ext),
++                vec![Operand::LiteralString("GLSL.std.450".into())],
++            ));
++            module.memory_model = Some(Instruction::new(
++                Op::MemoryModel,
++                None,
++                None,
++                vec![
++                    Operand::AddressingModel(AddressingModel::Logical),
++                    Operand::MemoryModel(MemoryModel::GLSL450),
++                ],
++            ));
++
++            let void_ty = 2;
++            let fn_void_ty = 3;
++            let bool_ty = 4;
++            let uint_ty = 5;
++            let float_ty = 6;
++            let half_ty = 7;
++            let v4float_ty = 8;
++            let u0 = 9;
++            let u1 = 10;
++            let u3 = 11;
++            let u7 = 12;
++            let f1 = 13;
++            let h2 = 14;
++            let hn2 = 15;
++            let rarr_uint = 18;
++            let sb_struct = 19;
++            let ptr_sb_struct = 20;
++            let ptr_sb_uint = 21;
++            let ssbo_var = 22;
++            let fn_id = 30;
++
++            module.types_global_values = vec![
++                Instruction::new(Op::TypeVoid, None, Some(void_ty), vec![]),
++                Instruction::new(
++                    Op::TypeFunction,
++                    None,
++                    Some(fn_void_ty),
++                    vec![Operand::IdRef(void_ty)],
++                ),
++                Instruction::new(Op::TypeBool, None, Some(bool_ty), vec![]),
++                Instruction::new(
++                    Op::TypeInt,
++                    None,
++                    Some(uint_ty),
++                    vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
++                ),
++                Instruction::new(
++                    Op::TypeFloat,
++                    None,
++                    Some(float_ty),
++                    vec![Operand::LiteralBit32(32)],
++                ),
++                Instruction::new(
++                    Op::TypeVector,
++                    None,
++                    Some(v4float_ty),
++                    vec![Operand::IdRef(float_ty), Operand::LiteralBit32(4)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u0),
++                    vec![Operand::LiteralBit32(0)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u1),
++                    vec![Operand::LiteralBit32(1)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u3),
++                    vec![Operand::LiteralBit32(3)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u7),
++                    vec![Operand::LiteralBit32(7)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(float_ty),
++                    Some(f1),
++                    vec![Operand::LiteralBit32(1.0f32.to_bits())],
++                ),
++                Instruction::new(
++                    Op::TypeRuntimeArray,
++                    None,
++                    Some(rarr_uint),
++                    vec![Operand::IdRef(uint_ty)],
++                ),
++                Instruction::new(
++                    Op::TypeStruct,
++                    None,
++                    Some(sb_struct),
++                    vec![Operand::IdRef(rarr_uint)],
++                ),
++                Instruction::new(
++                    Op::TypePointer,
++                    None,
++                    Some(ptr_sb_struct),
++                    vec![
++                        Operand::StorageClass(StorageClass::StorageBuffer),
++                        Operand::IdRef(sb_struct),
++                    ],
++                ),
++                Instruction::new(
++                    Op::TypePointer,
++                    None,
++                    Some(ptr_sb_uint),
++                    vec![
++                        Operand::StorageClass(StorageClass::StorageBuffer),
++                        Operand::IdRef(uint_ty),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_sb_struct),
++                    Some(ssbo_var),
++                    vec![Operand::StorageClass(StorageClass::StorageBuffer)],
++                ),
++            ];
++            if include_float16 {
++                module.types_global_values.push(Instruction::new(
++                    Op::TypeFloat,
++                    None,
++                    Some(half_ty),
++                    vec![Operand::LiteralBit32(16)],
++                ));
++                module.types_global_values.push(Instruction::new(
++                    Op::Constant,
++                    Some(half_ty),
++                    Some(h2),
++                    vec![Operand::LiteralBit32(0x4000)],
++                ));
++                module.types_global_values.push(Instruction::new(
++                    Op::Constant,
++                    Some(half_ty),
++                    Some(hn2),
++                    vec![Operand::LiteralBit32(0xC000)],
++                ));
++            }
++
++            module.annotations = vec![
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(rarr_uint),
++                        Operand::Decoration(Decoration::ArrayStride),
++                        Operand::LiteralBit32(4),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(sb_struct),
++                        Operand::Decoration(Decoration::Block),
++                    ],
++                ),
++                Instruction::new(
++                    Op::MemberDecorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(sb_struct),
++                        Operand::LiteralBit32(0),
++                        Operand::Decoration(Decoration::Offset),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(ssbo_var),
++                        Operand::Decoration(Decoration::DescriptorSet),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(ssbo_var),
++                        Operand::Decoration(Decoration::Binding),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++            ];
++
++            let mut ep_ops = vec![
++                Operand::ExecutionModel(ExecutionModel::GLCompute),
++                Operand::IdRef(fn_id),
++                Operand::LiteralString("main".into()),
++            ];
++            if version >= (1, 4) {
++                ep_ops.push(Operand::IdRef(ssbo_var));
++            }
++            module
++                .entry_points
++                .push(Instruction::new(Op::EntryPoint, None, None, ep_ops));
++            module.execution_modes.push(Instruction::new(
++                Op::ExecutionMode,
++                None,
++                None,
++                vec![
++                    Operand::IdRef(fn_id),
++                    Operand::ExecutionMode(spirv::ExecutionMode::LocalSize),
++                    Operand::LiteralBit32(64),
++                    Operand::LiteralBit32(1),
++                    Operand::LiteralBit32(1),
++                ],
++            ));
++
++            Self {
++                module,
++                void_ty,
++                fn_void_ty,
++                bool_ty,
++                uint_ty,
++                float_ty,
++                half_ty,
++                v4float_ty,
++                u0,
++                u1,
++                u3,
++                u7,
++                f1,
++                h2,
++                hn2,
++                glsl_ext,
++                fn_id,
++                ssbo_var,
++                ptr_sb_uint,
++            }
++        }
++
++        fn finish(mut self, build_blocks: impl FnOnce(&Self) -> Vec<Block>) -> Module {
++            let blocks = build_blocks(&self);
++            self.module.functions.push(Function {
++                def: Some(Instruction::new(
++                    Op::Function,
++                    Some(self.void_ty),
++                    Some(self.fn_id),
++                    vec![
++                        Operand::FunctionControl(FunctionControl::NONE),
++                        Operand::IdRef(self.fn_void_ty),
++                    ],
++                )),
++                end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
++                parameters: vec![],
++                blocks,
++            });
++            self.module
++        }
++    }
++
++    #[test]
++    fn if_convert_two_arm_scalar_diamond_matches_phi_predecessors_and_is_idempotent() {
++        let tb = TestBuilder::new((1, 3), false);
++        let (hdr, then_l, else_l, merge_l) = (100, 101, 102, 103);
++        let (ptr, x, cond, v_then, v_else, phi_res) = (110, 111, 112, 113, 114, 115);
++
++        let module = tb.finish(|tb| {
++            vec![
++                blk(
++                    hdr,
++                    vec![
++                        Instruction::new(
++                            Op::AccessChain,
++                            Some(tb.ptr_sb_uint),
++                            Some(ptr),
++                            vec![
++                                Operand::IdRef(tb.ssbo_var),
++                                Operand::IdRef(tb.u0),
++                                Operand::IdRef(tb.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Load,
++                            Some(tb.uint_ty),
++                            Some(x),
++                            vec![Operand::IdRef(ptr)],
++                        ),
++                        Instruction::new(
++                            Op::UGreaterThan,
++                            Some(tb.bool_ty),
++                            Some(cond),
++                            vec![Operand::IdRef(x), Operand::IdRef(tb.u7)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(merge_l),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(cond),
++                                Operand::IdRef(then_l),
++                                Operand::IdRef(else_l),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    then_l,
++                    vec![
++                        Instruction::new(
++                            Op::IAdd,
++                            Some(tb.uint_ty),
++                            Some(v_then),
++                            vec![Operand::IdRef(x), Operand::IdRef(tb.u1)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                    ],
++                ),
++                blk(
++                    else_l,
++                    vec![
++                        Instruction::new(
++                            Op::IMul,
++                            Some(tb.uint_ty),
++                            Some(v_else),
++                            vec![Operand::IdRef(x), Operand::IdRef(tb.u3)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                    ],
++                ),
++                blk(
++                    merge_l,
++                    vec![
++                        // Intentionally put else_l BEFORE then_l to verify label-based operand matching.
++                        Instruction::new(
++                            Op::Phi,
++                            Some(tb.uint_ty),
++                            Some(phi_res),
++                            vec![
++                                Operand::IdRef(v_else),
++                                Operand::IdRef(else_l),
++                                Operand::IdRef(v_then),
++                                Operand::IdRef(then_l),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(ptr), Operand::IdRef(phi_res)],
++                        ),
++                        Instruction::new(Op::Return, None, None, vec![]),
++                    ],
++                ),
++            ]
++        });
++
++        let out = run_pass(module);
++        assert_eq!(count_op(&out, Op::SelectionMerge), 0);
++        assert_eq!(count_op(&out, Op::BranchConditional), 0);
++        assert_eq!(count_op(&out, Op::Phi), 0);
++        assert_eq!(count_op(&out, Op::Select), 1);
++        assert_eq!(out.functions[0].blocks.len(), 1);
++        let sel = out.functions[0].blocks[0]
++            .instructions
++            .iter()
++            .find(|i| i.class.opcode == Op::Select)
++            .expect("OpSelect emitted");
++        assert_eq!(sel.result_id, Some(phi_res));
++        assert_eq!(
++            sel.operands,
++            vec![
++                Operand::IdRef(cond),
++                Operand::IdRef(v_then),
++                Operand::IdRef(v_else),
++            ]
++        );
++        validate_if_available(&out, "two_arm_scalar");
++
++        // Idempotent on second run.
++        let before = out.assemble();
++        let out2 = run_pass(out);
++        assert_eq!(before, out2.assemble());
++    }
++
++    #[test]
++    fn if_convert_one_arm_triangles_both_orientations() {
++        for true_arm_only in [true, false] {
++            let tb = TestBuilder::new((1, 3), false);
++            let (hdr, arm_l, merge_l) = (100, 101, 102);
++            let (ptr, x, cond, arm_val, phi_res) = (110, 111, 112, 113, 114);
++            let (t_lbl, f_lbl) = if true_arm_only {
++                (arm_l, merge_l)
++            } else {
++                (merge_l, arm_l)
++            };
++            let module = tb.finish(|tb| {
++                vec![
++                    blk(
++                        hdr,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(cond),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u7)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(merge_l),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(cond),
++                                    Operand::IdRef(t_lbl),
++                                    Operand::IdRef(f_lbl),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        arm_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(arm_val),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u3)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        merge_l,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(phi_res),
++                                vec![
++                                    Operand::IdRef(arm_val),
++                                    Operand::IdRef(arm_l),
++                                    Operand::IdRef(x),
++                                    Operand::IdRef(hdr),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(phi_res)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]
++            });
++
++            let out = run_pass(module);
++            assert_eq!(count_op(&out, Op::SelectionMerge), 0);
++            assert_eq!(count_op(&out, Op::BranchConditional), 0);
++            assert_eq!(count_op(&out, Op::Select), 1);
++            let sel = out.functions[0].blocks[0]
++                .instructions
++                .iter()
++                .find(|i| i.class.opcode == Op::Select)
++                .unwrap();
++            let expected = if true_arm_only {
++                vec![
++                    Operand::IdRef(cond),
++                    Operand::IdRef(arm_val),
++                    Operand::IdRef(x),
++                ]
++            } else {
++                vec![
++                    Operand::IdRef(cond),
++                    Operand::IdRef(x),
++                    Operand::IdRef(arm_val),
++                ]
++            };
++            assert_eq!(sel.operands, expected);
++            validate_if_available(
++                &out,
++                if true_arm_only {
++                    "tri_true"
++                } else {
++                    "tri_false"
++                },
++            );
++        }
++    }
++
++    #[test]
++    fn if_convert_nested_three_level_diamond_preserves_no_contraction_and_denorm_preserve() {
++        let mut tb = TestBuilder::new((1, 4), true);
++        let ushort_ty = 40;
++        let us_mask = 41;
++        let us_t1 = 42;
++        let us_t2 = 43;
++        let us_t3 = 44;
++        let us_c1 = 45;
++        let us_c2 = 46;
++        let us_c3 = 47;
++        tb.module.capabilities.push(Instruction::new(
++            Op::Capability,
++            None,
++            None,
++            vec![Operand::Capability(Capability::Int16)],
++        ));
++        tb.module.capabilities.push(Instruction::new(
++            Op::Capability,
++            None,
++            None,
++            vec![Operand::Capability(Capability::DenormPreserve)],
++        ));
++        tb.module.execution_modes.push(Instruction::new(
++            Op::ExecutionMode,
++            None,
++            None,
++            vec![
++                Operand::IdRef(tb.fn_id),
++                Operand::ExecutionMode(spirv::ExecutionMode::DenormPreserve),
++                Operand::LiteralBit32(16),
++            ],
++        ));
++        tb.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(ushort_ty),
++                vec![Operand::LiteralBit32(16), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_mask),
++                vec![Operand::LiteralBit32(0x7FFF)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_t1),
++                vec![Operand::LiteralBit32(0x2400)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_t2),
++                vec![Operand::LiteralBit32(0x5F00)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_t3),
++                vec![Operand::LiteralBit32(0x7C00)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_c1),
++                vec![Operand::LiteralBit32(0x7E00)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_c2),
++                vec![Operand::LiteralBit32(0x5F00)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(ushort_ty),
++                Some(us_c3),
++                vec![Operand::LiteralBit32(0x003F)],
++            ),
++        ]);
++
++        let (hdr, lvl2_hdr, lvl3_hdr, lvl3_then, lvl3_else, lvl3_merge, lvl3_cont) =
++            (100, 101, 102, 103, 104, 105, 106);
++        let (lvl2_else, lvl2_merge, lvl1_else, lvl1_merge) = (107, 108, 109, 110);
++        let (ptr, raw_u32, raw_u16, mag, c1, c2, c3) = (200, 201, 202, 203, 204, 205, 206);
++        let (v3_t, v3_e, p3, p3_fwd, v2_e, p2) = (210, 211, 212, 213, 214, 215);
++        let (mh, fadd1, fadd2, v1_e, p1, out_u32) = (220, 221, 222, 223, 224, 225);
++
++        // Attach NoContraction to both FP ops in the else arm before the pass runs.
++        tb.module.annotations.push(Instruction::new(
++            Op::Decorate,
++            None,
++            None,
++            vec![
++                Operand::IdRef(fadd1),
++                Operand::Decoration(Decoration::NoContraction),
++            ],
++        ));
++        tb.module.annotations.push(Instruction::new(
++            Op::Decorate,
++            None,
++            None,
++            vec![
++                Operand::IdRef(fadd2),
++                Operand::Decoration(Decoration::NoContraction),
++            ],
++        ));
++
++        let module = tb.finish(|tb| {
++            vec![
++                blk(
++                    hdr,
++                    vec![
++                        Instruction::new(
++                            Op::AccessChain,
++                            Some(tb.ptr_sb_uint),
++                            Some(ptr),
++                            vec![
++                                Operand::IdRef(tb.ssbo_var),
++                                Operand::IdRef(tb.u0),
++                                Operand::IdRef(tb.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Load,
++                            Some(tb.uint_ty),
++                            Some(raw_u32),
++                            vec![Operand::IdRef(ptr)],
++                        ),
++                        Instruction::new(
++                            Op::UConvert,
++                            Some(ushort_ty),
++                            Some(raw_u16),
++                            vec![Operand::IdRef(raw_u32)],
++                        ),
++                        Instruction::new(
++                            Op::BitwiseAnd,
++                            Some(ushort_ty),
++                            Some(mag),
++                            vec![Operand::IdRef(raw_u16), Operand::IdRef(us_mask)],
++                        ),
++                        Instruction::new(
++                            Op::UGreaterThanEqual,
++                            Some(tb.bool_ty),
++                            Some(c1),
++                            vec![Operand::IdRef(mag), Operand::IdRef(us_t1)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(lvl1_merge),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(c1),
++                                Operand::IdRef(lvl2_hdr),
++                                Operand::IdRef(lvl1_else),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    lvl2_hdr,
++                    vec![
++                        Instruction::new(
++                            Op::UGreaterThanEqual,
++                            Some(tb.bool_ty),
++                            Some(c2),
++                            vec![Operand::IdRef(mag), Operand::IdRef(us_t2)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(lvl2_merge),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(c2),
++                                Operand::IdRef(lvl3_hdr),
++                                Operand::IdRef(lvl2_else),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    lvl3_hdr,
++                    vec![
++                        Instruction::new(
++                            Op::UGreaterThan,
++                            Some(tb.bool_ty),
++                            Some(c3),
++                            vec![Operand::IdRef(mag), Operand::IdRef(us_t3)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(lvl3_merge),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(c3),
++                                Operand::IdRef(lvl3_then),
++                                Operand::IdRef(lvl3_else),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    lvl3_then,
++                    vec![
++                        Instruction::new(
++                            Op::BitwiseOr,
++                            Some(ushort_ty),
++                            Some(v3_t),
++                            vec![Operand::IdRef(us_c1), Operand::IdRef(us_c1)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl3_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl3_else,
++                    vec![
++                        Instruction::new(
++                            Op::BitwiseOr,
++                            Some(ushort_ty),
++                            Some(v3_e),
++                            vec![Operand::IdRef(us_c2), Operand::IdRef(us_c2)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl3_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl3_merge,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(ushort_ty),
++                            Some(p3),
++                            vec![
++                                Operand::IdRef(v3_t),
++                                Operand::IdRef(lvl3_then),
++                                Operand::IdRef(v3_e),
++                                Operand::IdRef(lvl3_else),
++                            ],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl3_cont)]),
++                    ],
++                ),
++                // Intermediate continuation block with a 1-entry forwarding OpPhi between level 3 and 2.
++                blk(
++                    lvl3_cont,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(ushort_ty),
++                            Some(p3_fwd),
++                            vec![Operand::IdRef(p3), Operand::IdRef(lvl3_merge)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl2_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl2_else,
++                    vec![
++                        Instruction::new(
++                            Op::IAdd,
++                            Some(ushort_ty),
++                            Some(v2_e),
++                            vec![Operand::IdRef(mag), Operand::IdRef(us_c3)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl2_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl2_merge,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(ushort_ty),
++                            Some(p2),
++                            vec![
++                                Operand::IdRef(p3_fwd),
++                                Operand::IdRef(lvl3_cont),
++                                Operand::IdRef(v2_e),
++                                Operand::IdRef(lvl2_else),
++                            ],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl1_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl1_else,
++                    vec![
++                        Instruction::new(
++                            Op::Bitcast,
++                            Some(tb.half_ty),
++                            Some(mh),
++                            vec![Operand::IdRef(mag)],
++                        ),
++                        Instruction::new(
++                            Op::FAdd,
++                            Some(tb.half_ty),
++                            Some(fadd1),
++                            vec![Operand::IdRef(mh), Operand::IdRef(tb.h2)],
++                        ),
++                        Instruction::new(
++                            Op::FAdd,
++                            Some(tb.half_ty),
++                            Some(fadd2),
++                            vec![Operand::IdRef(fadd1), Operand::IdRef(tb.hn2)],
++                        ),
++                        Instruction::new(
++                            Op::Bitcast,
++                            Some(ushort_ty),
++                            Some(v1_e),
++                            vec![Operand::IdRef(fadd2)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(lvl1_merge)]),
++                    ],
++                ),
++                blk(
++                    lvl1_merge,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(ushort_ty),
++                            Some(p1),
++                            vec![
++                                Operand::IdRef(v1_e),
++                                Operand::IdRef(lvl1_else),
++                                Operand::IdRef(p2),
++                                Operand::IdRef(lvl2_merge),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::UConvert,
++                            Some(tb.uint_ty),
++                            Some(out_u32),
++                            vec![Operand::IdRef(p1)],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(ptr), Operand::IdRef(out_u32)],
++                        ),
++                        Instruction::new(Op::Return, None, None, vec![]),
++                    ],
++                ),
++            ]
++        });
++
++        let out = run_pass(module);
++        assert_eq!(count_op(&out, Op::SelectionMerge), 0);
++        assert_eq!(count_op(&out, Op::BranchConditional), 0);
++        assert_eq!(count_op(&out, Op::Phi), 0);
++        assert_eq!(count_op(&out, Op::Select), 3);
++        assert_eq!(out.functions[0].blocks.len(), 1);
++        // Verify NoContraction annotations stayed on the exact hoisted FAdd IDs.
++        let nc_ids: HashSet<Word> = out
++            .annotations
++            .iter()
++            .filter(|a| {
++                a.class.opcode == Op::Decorate
++                    && a.operands.get(1) == Some(&Operand::Decoration(Decoration::NoContraction))
++            })
++            .filter_map(|a| match a.operands.first() {
++                Some(Operand::IdRef(id)) => Some(*id),
++                _ => None,
++            })
++            .collect();
++        assert!(nc_ids.contains(&fadd1), "fadd1 lost NoContraction");
++        assert!(nc_ids.contains(&fadd2), "fadd2 lost NoContraction");
++        assert!(out.execution_modes.iter().any(|m| {
++            m.operands.get(1)
++                == Some(&Operand::ExecutionMode(
++                    spirv::ExecutionMode::DenormPreserve,
++                ))
++        }));
++        validate_if_available(&out, "nested_3level");
++    }
++
++    #[test]
++    fn if_convert_vector_phi_splats_scalar_cond_for_spirv_13() {
++        let mut tb = TestBuilder::new((1, 3), false);
++        let c_v4a = 50;
++        let c_v4b = 51;
++        tb.module.types_global_values.extend([
++            Instruction::new(
++                Op::ConstantComposite,
++                Some(tb.v4float_ty),
++                Some(c_v4a),
++                vec![Operand::IdRef(tb.f1); 4],
++            ),
++            Instruction::new(Op::ConstantNull, Some(tb.v4float_ty), Some(c_v4b), vec![]),
++        ]);
++        let (hdr, then_l, else_l, merge_l) = (100, 101, 102, 103);
++        let (ptr, x, cond, vt, ve, phi_v, lane0, out_u) = (110, 111, 112, 113, 114, 115, 116, 117);
++        let module = tb.finish(|tb| {
++            vec![
++                blk(
++                    hdr,
++                    vec![
++                        Instruction::new(
++                            Op::AccessChain,
++                            Some(tb.ptr_sb_uint),
++                            Some(ptr),
++                            vec![
++                                Operand::IdRef(tb.ssbo_var),
++                                Operand::IdRef(tb.u0),
++                                Operand::IdRef(tb.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Load,
++                            Some(tb.uint_ty),
++                            Some(x),
++                            vec![Operand::IdRef(ptr)],
++                        ),
++                        Instruction::new(
++                            Op::IEqual,
++                            Some(tb.bool_ty),
++                            Some(cond),
++                            vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(merge_l),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(cond),
++                                Operand::IdRef(then_l),
++                                Operand::IdRef(else_l),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    then_l,
++                    vec![
++                        Instruction::new(
++                            Op::FAdd,
++                            Some(tb.v4float_ty),
++                            Some(vt),
++                            vec![Operand::IdRef(c_v4a), Operand::IdRef(c_v4a)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                    ],
++                ),
++                blk(
++                    else_l,
++                    vec![
++                        Instruction::new(
++                            Op::FSub,
++                            Some(tb.v4float_ty),
++                            Some(ve),
++                            vec![Operand::IdRef(c_v4b), Operand::IdRef(c_v4a)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                    ],
++                ),
++                blk(
++                    merge_l,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(tb.v4float_ty),
++                            Some(phi_v),
++                            vec![
++                                Operand::IdRef(vt),
++                                Operand::IdRef(then_l),
++                                Operand::IdRef(ve),
++                                Operand::IdRef(else_l),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::CompositeExtract,
++                            Some(tb.float_ty),
++                            Some(lane0),
++                            vec![Operand::IdRef(phi_v), Operand::LiteralBit32(0)],
++                        ),
++                        Instruction::new(
++                            Op::Bitcast,
++                            Some(tb.uint_ty),
++                            Some(out_u),
++                            vec![Operand::IdRef(lane0)],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(ptr), Operand::IdRef(out_u)],
++                        ),
++                        Instruction::new(Op::Return, None, None, vec![]),
++                    ],
++                ),
++            ]
++        });
++
++        let out = run_pass(module);
++        assert_eq!(count_op(&out, Op::SelectionMerge), 0);
++        assert_eq!(count_op(&out, Op::CompositeConstruct), 1);
++        assert_eq!(count_op(&out, Op::Select), 1);
++        validate_if_available(&out, "vector_phi_spirv13");
++    }
++
++    #[test]
++    fn if_convert_allows_safe_glsl_extinst_and_rejects_unsafe_glsl_extinst() {
++        for (glsl_op, expect_converted) in [
++            (GlslStd450Op::Fma as u32, true),
++            (GlslStd450Op::FClamp as u32, true),
++            (GlslStd450Op::Sqrt as u32, false),
++            (GlslStd450Op::Pow as u32, false),
++        ] {
++            let tb = TestBuilder::new((1, 3), false);
++            let (hdr, then_l, else_l, merge_l) = (100, 101, 102, 103);
++            let (ptr, x, fx, cond, vt, ve, phi_res, out_u) =
++                (110, 111, 112, 113, 114, 115, 116, 117);
++            let ext_ops = match GlslStd450Op::from_u32(glsl_op).unwrap() {
++                GlslStd450Op::Fma | GlslStd450Op::FClamp => vec![
++                    Operand::IdRef(tb.glsl_ext),
++                    Operand::LiteralExtInstInteger(glsl_op),
++                    Operand::IdRef(fx),
++                    Operand::IdRef(tb.f1),
++                    Operand::IdRef(tb.f1),
++                ],
++                GlslStd450Op::Pow => vec![
++                    Operand::IdRef(tb.glsl_ext),
++                    Operand::LiteralExtInstInteger(glsl_op),
++                    Operand::IdRef(fx),
++                    Operand::IdRef(tb.f1),
++                ],
++                _ => vec![
++                    Operand::IdRef(tb.glsl_ext),
++                    Operand::LiteralExtInstInteger(glsl_op),
++                    Operand::IdRef(fx),
++                ],
++            };
++            let module = tb.finish(|tb| {
++                vec![
++                    blk(
++                        hdr,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::Bitcast,
++                                Some(tb.float_ty),
++                                Some(fx),
++                                vec![Operand::IdRef(x)],
++                            ),
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(cond),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(merge_l),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(cond),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        then_l,
++                        vec![
++                            Instruction::new(Op::ExtInst, Some(tb.float_ty), Some(vt), ext_ops),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        else_l,
++                        vec![
++                            Instruction::new(
++                                Op::FAdd,
++                                Some(tb.float_ty),
++                                Some(ve),
++                                vec![Operand::IdRef(fx), Operand::IdRef(tb.f1)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        merge_l,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.float_ty),
++                                Some(phi_res),
++                                vec![
++                                    Operand::IdRef(vt),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(ve),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Bitcast,
++                                Some(tb.uint_ty),
++                                Some(out_u),
++                                vec![Operand::IdRef(phi_res)],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(out_u)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]
++            });
++
++            let out = run_pass(module);
++            if expect_converted {
++                assert_eq!(count_op(&out, Op::SelectionMerge), 0);
++                assert_eq!(count_op(&out, Op::Select), 1);
++            } else {
++                assert_eq!(count_op(&out, Op::SelectionMerge), 1);
++                assert_eq!(count_op(&out, Op::Select), 0);
++            }
++            validate_if_available(&out, &format!("glsl_{glsl_op}"));
++        }
++    }
++
++    #[test]
++    fn if_convert_rejects_trapping_memory_barrier_call_nsw_dont_flatten_and_overcap() {
++        let make_diamond = |then_insts: Vec<Instruction>,
++                            sel_ctrl: SelectionControl,
++                            extra_ann: Option<Instruction>| {
++            let mut tb = TestBuilder::new((1, 3), false);
++            if let Some(ann) = extra_ann {
++                tb.module.annotations.push(ann);
++            }
++            let (hdr, then_l, else_l, merge_l) = (100, 101, 102, 103);
++            let (ptr, x, cond, v_then, v_else, phi_res) = (110, 111, 112, 113, 114, 115);
++            let mut then_body = then_insts;
++            then_body.push(Instruction::new(
++                Op::Branch,
++                None,
++                None,
++                vec![Operand::IdRef(merge_l)],
++            ));
++            tb.finish(|tb| {
++                vec![
++                    blk(
++                        hdr,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(cond),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![Operand::IdRef(merge_l), Operand::SelectionControl(sel_ctrl)],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(cond),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(then_l, then_body),
++                    blk(
++                        else_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_else),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        merge_l,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(phi_res),
++                                vec![
++                                    Operand::IdRef(v_then),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(v_else),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(phi_res)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]
++            })
++        };
++
++        let (uint_ty, u1, ptr, x, v_then) = (5, 10, 110, 111, 113);
++
++        // 1. Division / remainder opcodes (trapping / UB on zero).
++        for div_op in [Op::UDiv, Op::SDiv, Op::UMod, Op::SMod, Op::SRem] {
++            let m = make_diamond(
++                vec![Instruction::new(
++                    div_op,
++                    Some(uint_ty),
++                    Some(v_then),
++                    vec![Operand::IdRef(u1), Operand::IdRef(x)],
++                )],
++                SelectionControl::NONE,
++                None,
++            );
++            let out = run_pass(m);
++            assert_eq!(
++                count_op(&out, Op::SelectionMerge),
++                1,
++                "must reject {div_op:?}"
++            );
++        }
++
++        // 2. Float division / remainder.
++        for fdiv_op in [Op::FDiv, Op::FRem, Op::FMod] {
++            let m = make_diamond(
++                vec![
++                    Instruction::new(Op::Bitcast, Some(6), Some(120), vec![Operand::IdRef(x)]),
++                    Instruction::new(
++                        fdiv_op,
++                        Some(6),
++                        Some(121),
++                        vec![Operand::IdRef(13), Operand::IdRef(120)],
++                    ),
++                    Instruction::new(
++                        Op::Bitcast,
++                        Some(uint_ty),
++                        Some(v_then),
++                        vec![Operand::IdRef(121)],
++                    ),
++                ],
++                SelectionControl::NONE,
++                None,
++            );
++            let out = run_pass(m);
++            assert_eq!(
++                count_op(&out, Op::SelectionMerge),
++                1,
++                "must reject {fdiv_op:?}"
++            );
++        }
++
++        // 3. Memory load in arm.
++        let m_load = make_diamond(
++            vec![Instruction::new(
++                Op::Load,
++                Some(uint_ty),
++                Some(v_then),
++                vec![Operand::IdRef(ptr)],
++            )],
++            SelectionControl::NONE,
++            None,
++        );
++        assert_eq!(count_op(&run_pass(m_load), Op::SelectionMerge), 1);
++
++        // 4. Memory store in arm.
++        let m_store = make_diamond(
++            vec![
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ptr), Operand::IdRef(u1)],
++                ),
++                Instruction::new(
++                    Op::IAdd,
++                    Some(uint_ty),
++                    Some(v_then),
++                    vec![Operand::IdRef(x), Operand::IdRef(u1)],
++                ),
++            ],
++            SelectionControl::NONE,
++            None,
++        );
++        assert_eq!(count_op(&run_pass(m_store), Op::SelectionMerge), 1);
++
++        // 5. Control barrier in arm.
++        let m_barrier = make_diamond(
++            vec![
++                Instruction::new(
++                    Op::ControlBarrier,
++                    None,
++                    None,
++                    vec![Operand::IdRef(u1), Operand::IdRef(u1), Operand::IdRef(9)],
++                ),
++                Instruction::new(
++                    Op::IAdd,
++                    Some(uint_ty),
++                    Some(v_then),
++                    vec![Operand::IdRef(x), Operand::IdRef(u1)],
++                ),
++            ],
++            SelectionControl::NONE,
++            None,
++        );
++        assert_eq!(count_op(&run_pass(m_barrier), Op::SelectionMerge), 1);
++
++        // 6. FunctionCall in arm.
++        let m_call = make_diamond(
++            vec![Instruction::new(
++                Op::FunctionCall,
++                Some(uint_ty),
++                Some(v_then),
++                vec![Operand::IdRef(999)],
++            )],
++            SelectionControl::NONE,
++            None,
++        );
++        assert_eq!(count_op(&run_pass(m_call), Op::SelectionMerge), 1);
++
++        // 7. NoSignedWrap / NoUnsignedWrap decoration on arm arithmetic.
++        for wrap_dec in [Decoration::NoSignedWrap, Decoration::NoUnsignedWrap] {
++            let m_wrap = make_diamond(
++                vec![Instruction::new(
++                    Op::IAdd,
++                    Some(uint_ty),
++                    Some(v_then),
++                    vec![Operand::IdRef(x), Operand::IdRef(u1)],
++                )],
++                SelectionControl::NONE,
++                Some(Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![Operand::IdRef(v_then), Operand::Decoration(wrap_dec)],
++                )),
++            );
++            assert_eq!(count_op(&run_pass(m_wrap), Op::SelectionMerge), 1);
++        }
++
++        // 8. SelectionControl::DONT_FLATTEN respected.
++        let m_df = make_diamond(
++            vec![Instruction::new(
++                Op::IAdd,
++                Some(uint_ty),
++                Some(v_then),
++                vec![Operand::IdRef(x), Operand::IdRef(u1)],
++            )],
++            SelectionControl::DONT_FLATTEN,
++            None,
++        );
++        assert_eq!(count_op(&run_pass(m_df), Op::SelectionMerge), 1);
++
++        // 9. Over per-arm cap (13 ops > MAX_ARM_OPS=12).
++        let mut many_ops = Vec::new();
++        let mut prev = x;
++        for step in 0..13u32 {
++            let dst = if step == 12 { v_then } else { 300 + step };
++            many_ops.push(Instruction::new(
++                Op::IAdd,
++                Some(uint_ty),
++                Some(dst),
++                vec![Operand::IdRef(prev), Operand::IdRef(u1)],
++            ));
++            prev = dst;
++        }
++        let m_cap = make_diamond(many_ops, SelectionControl::NONE, None);
++        assert_eq!(count_op(&run_pass(m_cap), Op::SelectionMerge), 1);
++    }
++
++    #[test]
++    fn if_convert_rejects_escaping_arm_ssa_and_multi_pred_merge() {
++        // Case A: value defined in then_l used directly in merge_l outside OpPhi.
++        {
++            let tb = TestBuilder::new((1, 3), false);
++            let (hdr, then_l, else_l, merge_l) = (100, 101, 102, 103);
++            let (ptr, x, cond, v_then, v_else, phi_res, leak_sum) =
++                (110, 111, 112, 113, 114, 115, 116);
++            let module = tb.finish(|tb| {
++                vec![
++                    blk(
++                        hdr,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(cond),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(merge_l),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(cond),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        then_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_then),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        else_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_else),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u3)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        merge_l,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(phi_res),
++                                vec![
++                                    Operand::IdRef(v_then),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(v_else),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                            // Illegal leaking use of v_then outside OpPhi.
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(leak_sum),
++                                vec![Operand::IdRef(phi_res), Operand::IdRef(v_then)],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(leak_sum)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]
++            });
++            let out = run_pass(module);
++            assert_eq!(count_op(&out, Op::SelectionMerge), 1);
++            assert_eq!(count_op(&out, Op::Select), 0);
++        }
++
++        // Case B: merge_l has a third predecessor from an enclosing branch.
++        {
++            let tb = TestBuilder::new((1, 3), false);
++            let (entry_l, hdr, then_l, else_l, merge_l) = (99, 100, 101, 102, 103);
++            let (ptr, x, c0, c1, v_then, v_else, phi_res) = (110, 111, 112, 113, 114, 115, 116);
++            let module = tb.finish(|tb| {
++                vec![
++                    blk(
++                        entry_l,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::IEqual,
++                                Some(tb.bool_ty),
++                                Some(c0),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(merge_l),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(c0),
++                                    Operand::IdRef(merge_l),
++                                    Operand::IdRef(hdr),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        hdr,
++                        vec![
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(c1),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u7)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(merge_l),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(c1),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        then_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_then),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        else_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_else),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u3)],
++                            ),
++                            Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(merge_l)]),
++                        ],
++                    ),
++                    blk(
++                        merge_l,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(phi_res),
++                                vec![
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(entry_l),
++                                    Operand::IdRef(v_then),
++                                    Operand::IdRef(then_l),
++                                    Operand::IdRef(v_else),
++                                    Operand::IdRef(else_l),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(phi_res)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]
++            });
++            let out = run_pass(module);
++            assert_eq!(count_op(&out, Op::SelectionMerge), 2);
++            assert_eq!(count_op(&out, Op::Select), 0);
++        }
++    }
++
++    #[test]
++    fn if_convert_preserves_loop_header_continue_and_exit_while_flattening_inner_diamond() {
++        let tb = TestBuilder::new((1, 3), false);
++        let (
++            entry_l,
++            loop_hdr,
++            body_hdr,
++            then_l,
++            else_l,
++            body_merge,
++            latch_sel_merge,
++            cont_l,
++            exit_l,
++        ) = (100, 101, 102, 103, 104, 105, 106, 107, 108);
++        let (ptr, init_x, iv, acc, cond, vt, ve, step_val, next_iv, keep_going) =
++            (120, 121, 122, 123, 124, 125, 126, 127, 128, 129);
++
++        let module = tb.finish(|tb| {
++            vec![
++                blk(
++                    entry_l,
++                    vec![
++                        Instruction::new(
++                            Op::AccessChain,
++                            Some(tb.ptr_sb_uint),
++                            Some(ptr),
++                            vec![
++                                Operand::IdRef(tb.ssbo_var),
++                                Operand::IdRef(tb.u0),
++                                Operand::IdRef(tb.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Load,
++                            Some(tb.uint_ty),
++                            Some(init_x),
++                            vec![Operand::IdRef(ptr)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(loop_hdr)]),
++                    ],
++                ),
++                blk(
++                    loop_hdr,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(tb.uint_ty),
++                            Some(iv),
++                            vec![
++                                Operand::IdRef(tb.u0),
++                                Operand::IdRef(entry_l),
++                                Operand::IdRef(next_iv),
++                                Operand::IdRef(cont_l),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Phi,
++                            Some(tb.uint_ty),
++                            Some(acc),
++                            vec![
++                                Operand::IdRef(init_x),
++                                Operand::IdRef(entry_l),
++                                Operand::IdRef(step_val),
++                                Operand::IdRef(cont_l),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::LoopMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(exit_l),
++                                Operand::IdRef(cont_l),
++                                Operand::LoopControl(LoopControl::UNROLL),
++                            ],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(body_hdr)]),
++                    ],
++                ),
++                blk(
++                    body_hdr,
++                    vec![
++                        Instruction::new(
++                            Op::UGreaterThan,
++                            Some(tb.bool_ty),
++                            Some(cond),
++                            vec![Operand::IdRef(acc), Operand::IdRef(tb.u7)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(body_merge),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(cond),
++                                Operand::IdRef(then_l),
++                                Operand::IdRef(else_l),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    then_l,
++                    vec![
++                        Instruction::new(
++                            Op::ISub,
++                            Some(tb.uint_ty),
++                            Some(vt),
++                            vec![Operand::IdRef(acc), Operand::IdRef(tb.u1)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(body_merge)]),
++                    ],
++                ),
++                blk(
++                    else_l,
++                    vec![
++                        Instruction::new(
++                            Op::IAdd,
++                            Some(tb.uint_ty),
++                            Some(ve),
++                            vec![Operand::IdRef(acc), Operand::IdRef(tb.u3)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(body_merge)]),
++                    ],
++                ),
++                blk(
++                    body_merge,
++                    vec![
++                        Instruction::new(
++                            Op::Phi,
++                            Some(tb.uint_ty),
++                            Some(step_val),
++                            vec![
++                                Operand::IdRef(vt),
++                                Operand::IdRef(then_l),
++                                Operand::IdRef(ve),
++                                Operand::IdRef(else_l),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::IAdd,
++                            Some(tb.uint_ty),
++                            Some(next_iv),
++                            vec![Operand::IdRef(iv), Operand::IdRef(tb.u1)],
++                        ),
++                        Instruction::new(
++                            Op::ULessThan,
++                            Some(tb.bool_ty),
++                            Some(keep_going),
++                            vec![Operand::IdRef(next_iv), Operand::IdRef(tb.u7)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(latch_sel_merge),
++                                Operand::SelectionControl(SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(keep_going),
++                                Operand::IdRef(cont_l),
++                                Operand::IdRef(latch_sel_merge),
++                            ],
++                        ),
++                    ],
++                ),
++                blk(
++                    latch_sel_merge,
++                    vec![Instruction::new(
++                        Op::Branch,
++                        None,
++                        None,
++                        vec![Operand::IdRef(exit_l)],
++                    )],
++                ),
++                blk(
++                    cont_l,
++                    vec![Instruction::new(
++                        Op::Branch,
++                        None,
++                        None,
++                        vec![Operand::IdRef(loop_hdr)],
++                    )],
++                ),
++                blk(
++                    exit_l,
++                    vec![
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(ptr), Operand::IdRef(step_val)],
++                        ),
++                        Instruction::new(Op::Return, None, None, vec![]),
++                    ],
++                ),
++            ]
++        });
++
++        let out = run_pass(module);
++        // Inner diamond collapsed, while the loop header (Unroll) and loop-exit selection survive.
++        assert_eq!(count_op(&out, Op::LoopMerge), 1);
++        assert_eq!(count_op(&out, Op::SelectionMerge), 1);
++        assert_eq!(count_op(&out, Op::Select), 1);
++        validate_if_available(&out, "loop_preservation");
++    }
++
++    #[test]
++    fn full_pipeline_flattens_nested_diamond_inside_unrolled_loop_with_fast_math_disable() {
++        let ll = r#"
++target triple = "air64-apple-macosx14.0.0"
++
++define void @k(ptr addrspace(1) %buf, i32 %tid) {
++entry:
++  %idx = zext i32 %tid to i64
++  %ptr = getelementptr inbounds i32, ptr addrspace(1) %buf, i64 %idx
++  %init = load i32, ptr addrspace(1) %ptr, align 4
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
++  %acc = phi i32 [ %init, %entry ], [ %acc.next, %latch ]
++  %u = trunc i32 %acc to i16
++  %mag = and i16 %u, 32767
++  %gt1 = icmp ugt i16 %mag, 9215
++  br i1 %gt1, label %hi, label %lo
++
++hi:
++  %gt2 = icmp ugt i16 %mag, 24319
++  br i1 %gt2, label %sat, label %mid
++
++sat:
++  %gt3 = icmp ugt i16 %mag, 31744
++  %sat_v = select i1 %gt3, i16 32256, i16 24320
++  br label %hi_merge
++
++mid:
++  %m0 = add i16 %u, 63
++  %m1 = lshr i16 %u, 7
++  %m2 = and i16 %m1, 1
++  %m3 = add i16 %m0, %m2
++  %mid_v = and i16 %m3, 32640
++  br label %hi_merge
++
++hi_merge:
++  %hi_v = phi i16 [ %sat_v, %sat ], [ %mid_v, %mid ]
++  br label %join
++
++lo:
++  %mh = bitcast i16 %mag to half
++  %r0 = fadd half %mh, 0xH4000
++  %r1 = fadd half %r0, 0xHC000
++  %lo_v = bitcast half %r1 to i16
++  br label %join
++
++join:
++  %res16 = phi i16 [ %hi_v, %hi_merge ], [ %lo_v, %lo ]
++  %res32 = zext i16 %res16 to i32
++  %acc.next = add i32 %acc, %res32
++  %i.next = add i32 %i, 1
++  %cond = icmp ult i32 %i.next, 4
++  br label %latch
++
++latch:
++  br i1 %cond, label %loop, label %exit, !llvm.loop !10
++
++exit:
++  store i32 %acc.next, ptr addrspace(1) %ptr, align 4
++  ret void
++}
++
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"buf"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++!air.compile_options = !{!5}
++!5 = !{!"air.compile.fast_math_disable"}
++!10 = distinct !{!10, !11}
++!11 = !{!"llvm.loop.unroll.enable"}
++"#;
++        let tmp =
++            std::env::temp_dir().join(format!("metal2vulkan_ifconv_e2e_{}", std::process::id()));
++        let _ = std::fs::create_dir_all(&tmp);
++        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
++            .expect("translate kernel with nested diamond");
++        let asm = crate::disassemble(&spv).expect("disassemble");
++        // All inner selection diamonds flattened; only the single loop-exit OpSelectionMerge
++        // remains.
++        assert_eq!(
++            asm.matches("OpSelectionMerge").count(),
++            1,
++            "expected nested diamonds flattened to OpSelect (leaving only loop-exit selection):\n{asm}"
++        );
++        assert!(
++            asm.matches("OpSelect").count() >= 3,
++            "expected >= 3 OpSelects (inner select + 2 flattened diamonds):\n{asm}"
++        );
++        assert!(
++            asm.contains("OpLoopMerge") && asm.contains("Unroll"),
++            "expected Unroll LoopMerge preserved:\n{asm}"
++        );
++        assert!(
++            asm.matches("NoContraction").count() >= 2,
++            "expected NoContraction preserved on hoisted half fadds:\n{asm}"
++        );
++        assert!(
++            asm.contains("DenormPreserve") && asm.contains("16"),
++            "expected DenormPreserve 16 preserved:\n{asm}"
++        );
++        if std::process::Command::new("spirv-val")
++            .arg("--version")
++            .output()
++            .is_ok()
++        {
++            crate::tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
++        }
++        let _ = std::fs::remove_dir_all(&tmp);
++    }
++
++    #[test]
++    fn if_convert_rewrites_downstream_phis_with_op_line_and_op_noline() {
++        // Test both:
++        //   with_fallthrough = false -> downstream OpPhis reference deleted `%inner_merge`
++        //   with_fallthrough = true  -> downstream OpPhis reference deleted fallthrough `%next`
++        for with_fallthrough in [false, true] {
++            let mut tb = TestBuilder::new((1, 3), false);
++            let file_str = 60;
++            tb.module.debug_string_source.push(Instruction::new(
++                Op::String,
++                None,
++                Some(file_str),
++                vec![Operand::LiteralString("shader.metal".into())],
++            ));
++
++            let (
++                entry_l,
++                inner_hdr,
++                inner_then,
++                inner_else,
++                inner_merge,
++                next_l,
++                other_arm,
++                outer_merge,
++            ) = (100, 101, 102, 103, 104, 105, 106, 107);
++            let (
++                ptr,
++                x,
++                c_outer,
++                c_inner,
++                vt,
++                ve,
++                p_inner,
++                next_val,
++                v_other,
++                p_out1,
++                p_out2,
++                out_sum,
++            ) = (120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131);
++
++            let (merge_target, downstream_pred, downstream_val) = if with_fallthrough {
++                (next_l, next_l, next_val)
++            } else {
++                (outer_merge, inner_merge, p_inner)
++            };
++
++            let module = tb.finish(|tb| {
++                let mut blocks = vec![
++                    blk(
++                        entry_l,
++                        vec![
++                            Instruction::new(
++                                Op::AccessChain,
++                                Some(tb.ptr_sb_uint),
++                                Some(ptr),
++                                vec![
++                                    Operand::IdRef(tb.ssbo_var),
++                                    Operand::IdRef(tb.u0),
++                                    Operand::IdRef(tb.u0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Load,
++                                Some(tb.uint_ty),
++                                Some(x),
++                                vec![Operand::IdRef(ptr)],
++                            ),
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(c_outer),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u0)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(outer_merge),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(c_outer),
++                                    Operand::IdRef(inner_hdr),
++                                    Operand::IdRef(other_arm),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        inner_hdr,
++                        vec![
++                            Instruction::new(
++                                Op::UGreaterThan,
++                                Some(tb.bool_ty),
++                                Some(c_inner),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u7)],
++                            ),
++                            Instruction::new(
++                                Op::SelectionMerge,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(inner_merge),
++                                    Operand::SelectionControl(SelectionControl::NONE),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::BranchConditional,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(c_inner),
++                                    Operand::IdRef(inner_then),
++                                    Operand::IdRef(inner_else),
++                                ],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        inner_then,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(vt),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(
++                                Op::Branch,
++                                None,
++                                None,
++                                vec![Operand::IdRef(inner_merge)],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        inner_else,
++                        vec![
++                            Instruction::new(
++                                Op::IMul,
++                                Some(tb.uint_ty),
++                                Some(ve),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u3)],
++                            ),
++                            Instruction::new(
++                                Op::Branch,
++                                None,
++                                None,
++                                vec![Operand::IdRef(inner_merge)],
++                            ),
++                        ],
++                    ),
++                    blk(
++                        inner_merge,
++                        vec![
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(p_inner),
++                                vec![
++                                    Operand::IdRef(vt),
++                                    Operand::IdRef(inner_then),
++                                    Operand::IdRef(ve),
++                                    Operand::IdRef(inner_else),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Branch,
++                                None,
++                                None,
++                                vec![Operand::IdRef(merge_target)],
++                            ),
++                        ],
++                    ),
++                ];
++                if with_fallthrough {
++                    blocks.push(blk(
++                        next_l,
++                        vec![
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(next_val),
++                                vec![Operand::IdRef(p_inner), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(
++                                Op::Branch,
++                                None,
++                                None,
++                                vec![Operand::IdRef(outer_merge)],
++                            ),
++                        ],
++                    ));
++                }
++                blocks.extend([
++                    // Side-effecting OpStore keeps the outer selection from flattening.
++                    blk(
++                        other_arm,
++                        vec![
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(tb.u1)],
++                            ),
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(v_other),
++                                vec![Operand::IdRef(x), Operand::IdRef(tb.u7)],
++                            ),
++                            Instruction::new(
++                                Op::Branch,
++                                None,
++                                None,
++                                vec![Operand::IdRef(outer_merge)],
++                            ),
++                        ],
++                    ),
++                    // Downstream merge with OpLine BEFORE first OpPhi and OpNoLine BETWEEN OpPhis.
++                    blk(
++                        outer_merge,
++                        vec![
++                            Instruction::new(
++                                Op::Line,
++                                None,
++                                None,
++                                vec![
++                                    Operand::IdRef(file_str),
++                                    Operand::LiteralBit32(10),
++                                    Operand::LiteralBit32(0),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(p_out1),
++                                vec![
++                                    Operand::IdRef(downstream_val),
++                                    Operand::IdRef(downstream_pred),
++                                    Operand::IdRef(v_other),
++                                    Operand::IdRef(other_arm),
++                                ],
++                            ),
++                            Instruction::new(Op::NoLine, None, None, vec![]),
++                            Instruction::new(
++                                Op::Phi,
++                                Some(tb.uint_ty),
++                                Some(p_out2),
++                                vec![
++                                    Operand::IdRef(p_inner),
++                                    Operand::IdRef(downstream_pred),
++                                    Operand::IdRef(tb.u3),
++                                    Operand::IdRef(other_arm),
++                                ],
++                            ),
++                            Instruction::new(
++                                Op::IAdd,
++                                Some(tb.uint_ty),
++                                Some(out_sum),
++                                vec![Operand::IdRef(p_out1), Operand::IdRef(p_out2)],
++                            ),
++                            Instruction::new(
++                                Op::Store,
++                                None,
++                                None,
++                                vec![Operand::IdRef(ptr), Operand::IdRef(out_sum)],
++                            ),
++                            Instruction::new(Op::Return, None, None, vec![]),
++                        ],
++                    ),
++                ]);
++                blocks
++            });
++
++            let out = run_pass(module);
++            // Inner diamond flattened (leaving only the outer store-guarded selection).
++            assert_eq!(count_op(&out, Op::SelectionMerge), 1);
++            assert_eq!(count_op(&out, Op::Select), 1);
++            // Both downstream OpPhis in outer_merge must now reference inner_hdr (never deleted
++            // inner_merge or next_l).
++            let outer_blk = out.functions[0]
++                .blocks
++                .iter()
++                .find(|b| block_label(b) == Some(outer_merge))
++                .expect("outer_merge preserved");
++            let phi_preds: Vec<Word> = outer_blk
++                .instructions
++                .iter()
++                .filter(|i| i.class.opcode == Op::Phi)
++                .flat_map(|i| {
++                    i.operands.chunks(2).filter_map(|pair| match pair {
++                        [_, Operand::IdRef(p)] => Some(*p),
++                        _ => None,
++                    })
++                })
++                .collect();
++            assert_eq!(phi_preds, vec![inner_hdr, other_arm, inner_hdr, other_arm]);
++            validate_if_available(
++                &out,
++                if with_fallthrough {
++                    "opline_fallthrough_phi"
++                } else {
++                    "opline_merge_phi"
++                },
++            );
++        }
++    }
++}
+diff --git a/src/passes/mod.rs b/src/passes/mod.rs
+index 839d37d..5cf8b9d 100644
+--- a/src/passes/mod.rs
++++ b/src/passes/mod.rs
+@@ -890,6 +890,7 @@ mod air_calls;
+ mod cfg_repair;
+ mod emitted_inline;
+ mod finalize;
++mod if_conversion;
+ #[cfg(test)]
+ mod lowering_regression_tests;
+ mod module_cleanup;
+@@ -1655,6 +1656,9 @@ pub(crate) fn transform_with_options_and_sidecar(
+     prune_unreachable_blocks(&mut ctx.module);
+
+     resources::sink_loop_header_texture_array_loads(&mut ctx, entry_idx);
++    // 2j) collapse small side-effect-free structured selection diamonds into branchless OpSelect
++    //     chains before finalize attaches NoContraction / capability closure.
++    if_conversion::if_convert_pure_diamonds(&mut ctx);
+     // 3) finalize: append synthesized globals, drop dead air.* decls, add entry point + exec modes,
+     //    bump the bound.
+     finalize(&mut ctx, entry_idx, &stage)?;
