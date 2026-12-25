@@ -457,7 +457,7 @@ case "$VM_GFX_DEVICE" in
         else
             export PVG_VULKAN_GUEST_IMPORT
         fi
-        export PVG_VULKAN_DISPLAY_REFRESH_HZ="${PVG_VULKAN_DISPLAY_REFRESH_HZ:-15}"
+        export PVG_VULKAN_DISPLAY_REFRESH_HZ="${PVG_VULKAN_DISPLAY_REFRESH_HZ:-1}"
         export PVG_VULKAN_HEADLESS_DISCARD_SCANOUT="${PVG_VULKAN_HEADLESS_DISCARD_SCANOUT:-1}"
         log "Using Vulkan ICD: ${VK_ICD_FILENAMES} (guest_import=${PVG_VULKAN_GUEST_IMPORT}, refresh_hz=${PVG_VULKAN_DISPLAY_REFRESH_HZ}, headless_discard_scanout=${PVG_VULKAN_HEADLESS_DISCARD_SCANOUT})"
         # Accepted Tahoe protocol flags (matching boot_nested_kvm_accepted.sh).

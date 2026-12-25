@@ -767,32 +767,19 @@ fn propagate_derived(
     derived
 }
 
-/// Reflect whether a storage-buffer descriptor can be written by the module.
-///
-/// Pointer provenance follows the SPIR-V operations that can preserve a buffer
-/// pointer (`AccessChain`, `CopyObject`, `Select`, and `Phi`). Stores, copy
-/// destinations, and atomics make the binding writable. Pointer calls/returns
-/// fail closed as unknown; this deliberately avoids inferring mutability from
-/// debug names, guest object ids, or corpus-specific function names.
-///
-/// The root pointer is seeded directly, which is safe here only because the
-/// escape scan below enumerates the opcodes it cares about. `storage_image_access`
-/// cannot seed its root for exactly that reason — see the note there.
-pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess> {
-    let instrs = instructions(words)?;
-    let (root, bound) = match descriptor_root(
-        words,
-        &instrs,
-        wanted_binding,
-        STORAGE_CLASS_STORAGE_BUFFER,
-    )? {
-        Root::One { id, bound } => (id, bound),
-        Root::Ambiguous => return Some(BufferAccess::AmbiguousBinding),
-    };
+/// Number of Metal compute buffer binding slots (`0..31`) cached in a single
+/// O(1) table per translated SPIR-V compute pipeline.
+pub const COMPUTE_BUFFER_BINDING_SLOTS: usize = 31;
 
-    let derived = propagate_derived(
+fn propagate_buffer_pointers(
+    words: &[u32],
+    instrs: &[Instruction],
+    root: usize,
+    bound: usize,
+) -> Vec<bool> {
+    propagate_derived(
         words,
-        &instrs,
+        instrs,
         bound,
         Some(root),
         |opcode, word_count, i, derived| {
@@ -814,15 +801,21 @@ pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess>
                 _ => false,
             }
         },
-    );
+    )
+}
 
+fn classify_buffer_access(
+    words: &[u32],
+    instrs: &[Instruction],
+    derived: &[bool],
+) -> BufferAccess {
     let is_derived = |id: u32| derived.get(id as usize).copied() == Some(true);
     let mut unknown = false;
     for &Instruction {
         opcode,
         word_count,
         at: i,
-    } in &instrs
+    } in instrs
     {
         let writable = match opcode {
             OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED | OP_ATOMIC_STORE
@@ -853,7 +846,7 @@ pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess>
             _ => false,
         };
         if writable {
-            return Some(BufferAccess::Writable);
+            return BufferAccess::Writable;
         }
         if opcode == OP_FUNCTION_CALL
             && word_count >= 5
@@ -868,72 +861,55 @@ pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess>
             unknown = true;
         }
     }
-    Some(if unknown {
+    if unknown {
         BufferAccess::PointerEscape
     } else {
         BufferAccess::ReadOnly
-    })
+    }
 }
 
-/// Prove structurally from the SPIR-V module that `StorageBuffer` descriptor
-/// `wanted_binding` has a fixed-size block type (no `OpTypeRuntimeArray`
-/// anywhere in its type tree, no opaque/pointer members, and no derived pointer
-/// used with `OpPtrAccessChain` / `OpInBoundsPtrAccessChain`, converted to
-/// integer via `OpConvertPtrToU`, or escaped via function call / return).
-///
-/// Must hold before narrowing a compute buffer bind using AIR
-/// `reflected_buffer_extent`, because metal2vulkan lowers indexed structs and
-/// raw pointer arithmetic carrying `air.buffer_size` to `OpTypeRuntimeArray`
-/// or `OpAccessChain` -> `OpPtrAccessChain` SSBOs whose actual extent exceeds
-/// `air.buffer_size`.
-pub fn buffer_is_fixed_size(words: &[u32], wanted_binding: u32) -> bool {
-    let Some(instrs) = instructions(words) else {
-        return false;
-    };
-    let Some(Root::One { id: root, bound }) =
-        descriptor_root(words, &instrs, wanted_binding, STORAGE_CLASS_STORAGE_BUFFER)
-    else {
-        return false;
-    };
+fn collect_buffer_type_defs(
+    words: &[u32],
+    instrs: &[Instruction],
+) -> std::collections::HashMap<u32, Instruction> {
+    let mut type_defs = std::collections::HashMap::new();
+    for &ins in instrs {
+        if matches!(
+            ins.opcode,
+            OP_TYPE_BOOL
+                | OP_TYPE_INT
+                | OP_TYPE_FLOAT
+                | OP_TYPE_VECTOR
+                | OP_TYPE_MATRIX
+                | OP_TYPE_ARRAY
+                | OP_TYPE_RUNTIME_ARRAY
+                | OP_TYPE_STRUCT
+                | OP_TYPE_POINTER
+        ) && ins.word_count >= 2
+        {
+            type_defs.insert(words[ins.at + 1], ins);
+        }
+    }
+    type_defs
+}
+
+fn check_buffer_fixed_size(
+    words: &[u32],
+    instrs: &[Instruction],
+    root: usize,
+    derived: &[bool],
+    type_defs: &std::collections::HashMap<u32, Instruction>,
+) -> bool {
     let Ok(root_u32) = u32::try_from(root) else {
         return false;
     };
-
-    // Propagate every pointer derived from `root` (including through
-    // `OpCopyObject`, `OpSelect`, `OpPhi`, `OpAccessChain`, and generic casts)
-    // and fail closed if ANY derived pointer reaches `OpPtrAccessChain` /
-    // `OpInBoundsPtrAccessChain` / `OpConvertPtrToU` or escapes into a callee
-    // or return value.
-    let derived = propagate_derived(
-        words,
-        &instrs,
-        bound,
-        Some(root),
-        |opcode, word_count, i, derived| {
-            let marked = |id: u32| derived.get(id as usize).copied() == Some(true);
-            match opcode {
-                OP_ACCESS_CHAIN
-                | OP_IN_BOUNDS_ACCESS_CHAIN
-                | OP_PTR_ACCESS_CHAIN
-                | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
-                | OP_PTR_CAST_TO_GENERIC
-                | OP_GENERIC_CAST_TO_PTR
-                | OP_GENERIC_CAST_TO_PTR_EXPLICIT
-                    if word_count >= 4 =>
-                {
-                    marked(words[i + 3])
-                }
-                _ => false,
-            }
-        },
-    );
     let is_derived = |id: u32| derived.get(id as usize).copied() == Some(true);
 
     for &Instruction {
         opcode,
         word_count,
         at: i,
-    } in &instrs
+    } in instrs
     {
         if matches!(
             opcode,
@@ -956,30 +932,12 @@ pub fn buffer_is_fixed_size(words: &[u32], wanted_binding: u32) -> bool {
 
     // Locate `OpVariable %ptr_ty %root StorageBuffer` -> `OpTypePointer %ptr_ty StorageBuffer %pointee`.
     let mut root_ptr_ty = None;
-    let mut type_defs: std::collections::HashMap<u32, Instruction> =
-        std::collections::HashMap::new();
-    for &ins in &instrs {
-        match ins.opcode {
-            OP_VARIABLE if ins.word_count >= 4 && words[ins.at + 2] == root_u32 => {
-                if words[ins.at + 3] != STORAGE_CLASS_STORAGE_BUFFER {
-                    return false;
-                }
-                root_ptr_ty = Some(words[ins.at + 1]);
+    for &ins in instrs {
+        if ins.opcode == OP_VARIABLE && ins.word_count >= 4 && words[ins.at + 2] == root_u32 {
+            if words[ins.at + 3] != STORAGE_CLASS_STORAGE_BUFFER {
+                return false;
             }
-            OP_TYPE_BOOL
-            | OP_TYPE_INT
-            | OP_TYPE_FLOAT
-            | OP_TYPE_VECTOR
-            | OP_TYPE_MATRIX
-            | OP_TYPE_ARRAY
-            | OP_TYPE_RUNTIME_ARRAY
-            | OP_TYPE_STRUCT
-            | OP_TYPE_POINTER
-                if ins.word_count >= 2 =>
-            {
-                type_defs.insert(words[ins.at + 1], ins);
-            }
-            _ => {}
+            root_ptr_ty = Some(words[ins.at + 1]);
         }
     }
     let Some(ptr_ty) = root_ptr_ty else {
@@ -1021,6 +979,154 @@ pub fn buffer_is_fixed_size(words: &[u32], wanted_binding: u32) -> bool {
         }
     }
     true
+}
+
+/// Reflect both [`buffer_access`] and [`buffer_is_fixed_size`] for all compute
+/// buffer binding slots `0..COMPUTE_BUFFER_BINDING_SLOTS` in a single module
+/// decode pass, sharing pointer provenance and type-definition tables across
+/// both checks. Semantically identical to calling [`buffer_access`] and
+/// [`buffer_is_fixed_size`] individually for every binding in `0..31`.
+pub fn compute_buffer_bindings(
+    words: &[u32],
+) -> (
+    [Option<BufferAccess>; COMPUTE_BUFFER_BINDING_SLOTS],
+    [bool; COMPUTE_BUFFER_BINDING_SLOTS],
+) {
+    let mut access = [None; COMPUTE_BUFFER_BINDING_SLOTS];
+    let mut fixed_size = [false; COMPUTE_BUFFER_BINDING_SLOTS];
+    let Some(instrs) = instructions(words) else {
+        return (access, fixed_size);
+    };
+    let Some(&bound_u32) = words.get(3) else {
+        return (access, fixed_size);
+    };
+    let bound = bound_u32 as usize;
+    if bound == 0 {
+        return (access, fixed_size);
+    }
+
+    let mut bindings = vec![None; bound];
+    let mut storage = vec![None; bound];
+    for &Instruction {
+        opcode,
+        word_count,
+        at: i,
+    } in &instrs
+    {
+        match opcode {
+            OP_DECORATE if word_count >= 4 && words[i + 2] == DECORATION_BINDING => {
+                let id = words[i + 1] as usize;
+                if id < bound {
+                    bindings[id] = Some(words[i + 3]);
+                }
+            }
+            OP_VARIABLE if word_count >= 4 => {
+                let id = words[i + 2] as usize;
+                if id < bound {
+                    storage[id] = Some(words[i + 3]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut roots: [Option<Root>; COMPUTE_BUFFER_BINDING_SLOTS] =
+        std::array::from_fn(|_| None);
+    let mut has_any_one = false;
+    for (id, binding) in bindings.iter().enumerate() {
+        if storage[id] != Some(STORAGE_CLASS_STORAGE_BUFFER) {
+            continue;
+        }
+        let Some(b) = *binding else {
+            continue;
+        };
+        let slot = b as usize;
+        if slot >= COMPUTE_BUFFER_BINDING_SLOTS {
+            continue;
+        }
+        roots[slot] = match roots[slot] {
+            None => {
+                has_any_one = true;
+                Some(Root::One { id, bound })
+            }
+            Some(_) => Some(Root::Ambiguous),
+        };
+    }
+
+    let type_defs = if has_any_one {
+        collect_buffer_type_defs(words, &instrs)
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    for slot in 0..COMPUTE_BUFFER_BINDING_SLOTS {
+        match roots[slot] {
+            None => {}
+            Some(Root::Ambiguous) => {
+                access[slot] = Some(BufferAccess::AmbiguousBinding);
+            }
+            Some(Root::One { id, bound }) => {
+                let derived = propagate_buffer_pointers(words, &instrs, id, bound);
+                access[slot] = Some(classify_buffer_access(words, &instrs, &derived));
+                fixed_size[slot] =
+                    check_buffer_fixed_size(words, &instrs, id, &derived, &type_defs);
+            }
+        }
+    }
+    (access, fixed_size)
+}
+
+/// Reflect whether a storage-buffer descriptor can be written by the module.
+///
+/// Pointer provenance follows the SPIR-V operations that can preserve a buffer
+/// pointer (`AccessChain`, `CopyObject`, `Select`, and `Phi`). Stores, copy
+/// destinations, and atomics make the binding writable. Pointer calls/returns
+/// fail closed as unknown; this deliberately avoids inferring mutability from
+/// debug names, guest object ids, or corpus-specific function names.
+///
+/// The root pointer is seeded directly, which is safe here only because the
+/// escape scan below enumerates the opcodes it cares about. `storage_image_access`
+/// cannot seed its root for exactly that reason — see the note there.
+pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess> {
+    let instrs = instructions(words)?;
+    let (root, bound) = match descriptor_root(
+        words,
+        &instrs,
+        wanted_binding,
+        STORAGE_CLASS_STORAGE_BUFFER,
+    )? {
+        Root::One { id, bound } => (id, bound),
+        Root::Ambiguous => return Some(BufferAccess::AmbiguousBinding),
+    };
+
+    let derived = propagate_buffer_pointers(words, &instrs, root, bound);
+    Some(classify_buffer_access(words, &instrs, &derived))
+}
+
+/// Prove structurally from the SPIR-V module that `StorageBuffer` descriptor
+/// `wanted_binding` has a fixed-size block type (no `OpTypeRuntimeArray`
+/// anywhere in its type tree, no opaque/pointer members, and no derived pointer
+/// used with `OpPtrAccessChain` / `OpInBoundsPtrAccessChain`, converted to
+/// integer via `OpConvertPtrToU`, or escaped via function call / return).
+///
+/// Must hold before narrowing a compute buffer bind using AIR
+/// `reflected_buffer_extent`, because metal2vulkan lowers indexed structs and
+/// raw pointer arithmetic carrying `air.buffer_size` to `OpTypeRuntimeArray`
+/// or `OpAccessChain` -> `OpPtrAccessChain` SSBOs whose actual extent exceeds
+/// `air.buffer_size`.
+pub fn buffer_is_fixed_size(words: &[u32], wanted_binding: u32) -> bool {
+    let Some(instrs) = instructions(words) else {
+        return false;
+    };
+    let Some(Root::One { id: root, bound }) =
+        descriptor_root(words, &instrs, wanted_binding, STORAGE_CLASS_STORAGE_BUFFER)
+    else {
+        return false;
+    };
+
+    let derived = propagate_buffer_pointers(words, &instrs, root, bound);
+    let type_defs = collect_buffer_type_defs(words, &instrs);
+    check_buffer_fixed_size(words, &instrs, root, &derived, &type_defs)
 }
 
 /// Reflect whether a storage image consumes its pre-dispatch contents.
@@ -1485,6 +1591,40 @@ fn retype_loads(words: &mut [u32], retyped: &std::collections::BTreeMap<u32, u32
         }
         i += word_count;
     }
+}
+
+/// Validate header framing and global `OpVariable`/`OpLoad` type consistency
+/// for a module that requires no storage-image format specialization.
+///
+/// Semantically identical to `specialize_image_formats(&mut words, &[]).map(|_| ())`
+/// without allocating mutation scratch vectors per dispatch.
+pub fn validate_load_types(words: &[u32]) -> Result<(), ImageFormatSpecializeError> {
+    let bound = *words
+        .get(3)
+        .ok_or(ImageFormatSpecializeError::MalformedModule)? as usize;
+    if words.len() < HEADER_WORDS || bound == 0 {
+        return Err(ImageFormatSpecializeError::MalformedModule);
+    }
+    // Validate full instruction framing first, matching `specialize_image_formats`
+    // so a truncated / zero-length tail always reports `MalformedModule` even
+    // when an earlier instruction had a mismatched `OpLoad`.
+    let mut i = HEADER_WORDS;
+    while i < words.len() {
+        let word_count = (words[i] >> 16) as usize;
+        if word_count == 0 || i + word_count > words.len() {
+            return Err(ImageFormatSpecializeError::MalformedModule);
+        }
+        i += word_count;
+    }
+    verify_load_types(words)
+}
+
+/// Sampled-image bindings statically used by `words`, sorted and deduplicated.
+pub fn used_sampled_image_bindings(words: &[u32]) -> Vec<u32> {
+    sampled_image_bindings(words)
+        .into_iter()
+        .filter(|binding| descriptor_static_use(words, *binding).is_violation())
+        .collect()
 }
 
 /// Refuse a module whose loads and pointees disagree.
@@ -4980,5 +5120,156 @@ mod tests {
         assert!(!buffer_is_fixed_size(&words, 3));
         assert!(!buffer_is_fixed_size(&words, 4));
         assert!(!buffer_is_fixed_size(&words, 99));
+
+        let (cached_access, cached_fixed) = compute_buffer_bindings(&words);
+        for b in 0..COMPUTE_BUFFER_BINDING_SLOTS {
+            assert_eq!(
+                cached_access[b],
+                buffer_access(&words, b as u32),
+                "buffer_access parity mismatch at binding {b}"
+            );
+            assert_eq!(
+                cached_fixed[b],
+                buffer_is_fixed_size(&words, b as u32),
+                "buffer_is_fixed_size parity mismatch at binding {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_buffer_bindings_matches_uncached_across_all_access_variants_and_malformed() {
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 60, 0];
+        // %1 = uint, %2 = struct { %1 }, %3 = runtime_array<%1>, %4 = struct { %3 }
+        words.extend([(4u32 << 16) | OP_TYPE_INT as u32, 1, 32, 0]);
+        words.extend([(3u32 << 16) | OP_TYPE_STRUCT as u32, 2, 1]);
+        words.extend([(3u32 << 16) | OP_TYPE_RUNTIME_ARRAY as u32, 3, 1]);
+        words.extend([(3u32 << 16) | OP_TYPE_STRUCT as u32, 4, 3]);
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            10,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            2,
+        ]);
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            11,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            4,
+        ]);
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            12,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            1,
+        ]);
+
+        // Binding 0: ReadOnly + fixed-size
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 20, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 20, DECORATION_BINDING, 0]);
+        words.extend([(5u32 << 16) | OP_ACCESS_CHAIN as u32, 12, 21, 20, 1]);
+        words.extend([(4u32 << 16) | OP_LOAD as u32, 1, 22, 21]);
+
+        // Binding 2: Writable via OpAccessChain + OpStore (runtime array -> not fixed-size)
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 11, 23, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 23, DECORATION_BINDING, 2]);
+        words.extend([(5u32 << 16) | OP_ACCESS_CHAIN as u32, 12, 24, 23, 1]);
+        words.extend([(3u32 << 16) | OP_STORE as u32, 24, 22]);
+
+        // Binding 5: Writable via OpAtomicIAdd through OpSelect
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 25, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 25, DECORATION_BINDING, 5]);
+        words.extend([(6u32 << 16) | OP_SELECT as u32, 10, 26, 1, 25, 20]);
+        words.extend([(6u32 << 16) | OP_ATOMIC_I_ADD as u32, 1, 27, 26, 1, 0]);
+        // Note: binding 0 also flows through %26 -> both binding 0 and binding 5 become Writable!
+
+        // Binding 9: ReadOnly + fixed-size (clean, unaliased)
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 28, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 28, DECORATION_BINDING, 9]);
+
+        // Binding 15: PointerEscape via OpConvertPtrToU
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 29, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 29, DECORATION_BINDING, 15]);
+        words.extend([(4u32 << 16) | OP_CONVERT_PTR_TO_U as u32, 1, 30, 29]);
+
+        // Binding 30 (highest slot): AmbiguousBinding (two variables at binding 30)
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 31, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 31, DECORATION_BINDING, 30]);
+        words.extend([(4u32 << 16) | OP_VARIABLE as u32, 10, 32, STORAGE_CLASS_STORAGE_BUFFER]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 32, DECORATION_BINDING, 30]);
+
+        let (cached_access, cached_fixed) = compute_buffer_bindings(&words);
+        assert_eq!(cached_access[0], Some(BufferAccess::Writable));
+        assert_eq!(cached_access[1], None);
+        assert_eq!(cached_access[2], Some(BufferAccess::Writable));
+        assert_eq!(cached_access[5], Some(BufferAccess::Writable));
+        assert_eq!(cached_access[9], Some(BufferAccess::ReadOnly));
+        assert!(cached_fixed[9]);
+        assert_eq!(cached_access[15], Some(BufferAccess::PointerEscape));
+        assert!(!cached_fixed[15]);
+        assert_eq!(cached_access[30], Some(BufferAccess::AmbiguousBinding));
+        assert!(!cached_fixed[30]);
+
+        for b in 0..COMPUTE_BUFFER_BINDING_SLOTS {
+            assert_eq!(cached_access[b], buffer_access(&words, b as u32), "slot {b}");
+            assert_eq!(
+                cached_fixed[b],
+                buffer_is_fixed_size(&words, b as u32),
+                "fixed_size slot {b}"
+            );
+        }
+
+        // Malformed / truncated / zero-bound modules must match uncached exactly.
+        for bad in [&[][..], &[0x0723_0203, 0, 0, 0, 0][..], &[0x0723_0203, 0, 0, 10, 0, 0][..]] {
+            let (ba, bf) = compute_buffer_bindings(bad);
+            assert_eq!(ba, [None; COMPUTE_BUFFER_BINDING_SLOTS]);
+            assert_eq!(bf, [false; COMPUTE_BUFFER_BINDING_SLOTS]);
+            assert_eq!(
+                validate_load_types(bad),
+                specialize_image_formats(&mut bad.to_vec(), &[]).map(|_| ())
+            );
+        }
+
+        // Mismatched OpLoad followed by a truncated tail must report
+        // `MalformedModule` (matching `specialize_image_formats(&mut w, &[])`),
+        // whereas valid framing with a mismatched OpLoad reports `LoadTypeMismatch`.
+        let mut load_mismatch = vec![0x0723_0203, 0x0001_0500, 0, 20, 0];
+        load_mismatch.extend([(4u32 << 16) | OP_TYPE_INT as u32, 1, 32, 0]);
+        load_mismatch.extend([(3u32 << 16) | OP_TYPE_FLOAT as u32, 2, 32]);
+        load_mismatch.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            3,
+            STORAGE_CLASS_UNIFORM_CONSTANT,
+            1,
+        ]);
+        load_mismatch.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            3,
+            4,
+            STORAGE_CLASS_UNIFORM_CONSTANT,
+        ]);
+        // OpLoad declares result type %2 (float) from variable %4 whose pointee is %1 (int).
+        load_mismatch.extend([(4u32 << 16) | OP_LOAD as u32, 2, 5, 4]);
+        assert_eq!(
+            validate_load_types(&load_mismatch),
+            Err(ImageFormatSpecializeError::LoadTypeMismatch {
+                pointer: 4,
+                declared: 2,
+            })
+        );
+        assert_eq!(
+            validate_load_types(&load_mismatch),
+            specialize_image_formats(&mut load_mismatch.clone(), &[]).map(|_| ())
+        );
+
+        let mut mismatch_plus_truncated = load_mismatch;
+        mismatch_plus_truncated.push((4u32 << 16) | OP_DECORATE as u32); // truncated: claims 4 words, only 1 present
+        assert_eq!(
+            validate_load_types(&mismatch_plus_truncated),
+            Err(ImageFormatSpecializeError::MalformedModule)
+        );
+        assert_eq!(
+            validate_load_types(&mismatch_plus_truncated),
+            specialize_image_formats(&mut mismatch_plus_truncated.clone(), &[]).map(|_| ())
+        );
     }
 }

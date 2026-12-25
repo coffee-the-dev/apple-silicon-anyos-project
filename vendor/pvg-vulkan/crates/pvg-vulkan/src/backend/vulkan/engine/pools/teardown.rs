@@ -73,7 +73,7 @@ impl ResourcePools {
             if let Some(plan) = entry.full_scatter_plan {
                 release_buffer_slot(device, &mut self.slabs, plan.runs_slot);
             }
-            if let Some((_, plan)) = entry.partial_scatter_plan {
+            for plan in entry.partial_scatter_plans.into_plans() {
                 release_buffer_slot(device, &mut self.slabs, plan.runs_slot);
             }
         }

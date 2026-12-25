@@ -4264,15 +4264,14 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             return ComputeStatus::MetalFailed("compute_vk_translate");
         }
     };
-    let mut spirv = match spirv_words_le(&kernel_shader.spirv) {
-        Ok(w) => w,
-        Err(e) => {
-            crate::observe::Emit::decline("compute_linux_spirv_parse", &e)
-                .field("pipe", acc.pipeline_ref)
-                .fail_once(acc.pipeline_ref as u64);
-            return ComputeStatus::MetalFailed("compute_vk_spirv_parse");
-        }
-    };
+    if let Err(e) = validate_spirv_bytes(&kernel_shader.spirv) {
+        crate::observe::Emit::decline("compute_linux_spirv_parse", &e)
+            .field("pipe", acc.pipeline_ref)
+            .fail_once(acc.pipeline_ref as u64);
+        return ComputeStatus::MetalFailed("compute_vk_spirv_parse");
+    }
+    let base_spirv: &[u32] = &kernel_shader.words;
+    let compute_bindings = kernel_shader.compute_bindings();
 
     let mut used_binds: Vec<(usize, &ComputeBufferBind, bool)> =
         Vec::with_capacity(acc.buffers.len());
@@ -4281,7 +4280,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     let mut buffer_unused_count = 0usize;
     for (src_idx, b) in acc.buffers.iter().enumerate() {
         use crate::runtime::spirv_bind::BufferAccess;
-        match crate::runtime::spirv_bind::buffer_access(&spirv, b.index) {
+        match compute_bindings.buffer_access(b.index, base_spirv) {
             Some(BufferAccess::ReadOnly) => {
                 buffer_readonly_count += 1;
                 used_binds.push((src_idx, b, false));
@@ -4329,7 +4328,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
                 // AND the lowered SPIR-V StorageBuffer block is structurally
                 // fixed-size (no `OpTypeRuntimeArray` / `OpPtrAccessChain`).
                 let mut span = backing.want as u64;
-                if !*writable && crate::runtime::spirv_bind::buffer_is_fixed_size(&spirv, b.index)
+                if !*writable && compute_bindings.buffer_is_fixed_size(b.index, base_spirv)
                 {
                     if let Some(extent) = crate::runtime::spirv_bind::reflected_buffer_extent(
                         &kernel_shader.reflection,
@@ -4652,7 +4651,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             }
         };
         let storage_access = if is_storage {
-            match crate::runtime::spirv_bind::storage_image_access(&spirv, binding) {
+            match crate::runtime::spirv_bind::storage_image_access(base_spirv, binding) {
                 Some(StorageImageAccess::WriteOnly) => Some("write_only"),
                 Some(StorageImageAccess::ReadOnly) => Some("read_only"),
                 Some(StorageImageAccess::ReadWrite) => Some("read_write"),
@@ -4756,7 +4755,8 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             return ComputeStatus::Unsupported("storage_no_selector_specialize");
         };
         let guest_fmt = selector_to_engine_storage(selector);
-        let Some(shader_decl) = crate::runtime::spirv_bind::image_format(&spirv, t.binding) else {
+        let Some(shader_decl) = crate::runtime::spirv_bind::image_format(base_spirv, t.binding)
+        else {
             crate::observe::fail(format!(
                 "compute_linux storage_format fail reason=spirv_format_missing pipe={} bind={} guest={guest_fmt:?} simg={}",
                 acc.pipeline_ref, t.binding, selector as u32
@@ -4789,27 +4789,40 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         .iter()
         .map(|(binding, _, _, specialized)| (*binding, *specialized))
         .collect();
-    if let Err(error) =
-        crate::runtime::spirv_bind::specialize_image_formats(&mut spirv, &specialization_requests)
-    {
-        let error: crate::runtime::spirv_bind::ImageFormatSpecializeError = error;
-        crate::observe::Emit::decline("compute_linux_storage_format", &error)
-            .field("pipe", acc.pipeline_ref)
-            .fail();
-        return ComputeStatus::Unsupported("storage_format_specialize_error");
-    }
-    // A guest BGRA8Unorm storage surface retargets to an `Unknown`-format
-    // storage image (viewed B8G8R8A8_UNORM) so the composite writes land in the
-    // guest's channel order — that write is only legal if the module declares
-    // `StorageImageWriteWithoutFormat`. Inject it once when any binding took the
-    // Unknown path (idempotent; the translator declares only Shader/Float16/…).
-    if storage_formats.iter().any(|(_, _, _, specialized)| {
-        matches!(
-            specialized,
-            crate::runtime::spirv_bind::ImageFormat::Unknown
-        )
-    }) {
-        crate::runtime::spirv_bind::ensure_storage_write_without_format_capability(&mut spirv);
+    let mut specialized_spirv: Option<Vec<u32>> = None;
+    if specialization_requests.is_empty() {
+        if let Err(error) = compute_bindings.load_types_check {
+            crate::observe::Emit::decline("compute_linux_storage_format", &error)
+                .field("pipe", acc.pipeline_ref)
+                .fail();
+            return ComputeStatus::Unsupported("storage_format_specialize_error");
+        }
+    } else {
+        let mut spirv = base_spirv.to_vec();
+        if let Err(error) = crate::runtime::spirv_bind::specialize_image_formats(
+            &mut spirv,
+            &specialization_requests,
+        ) {
+            let error: crate::runtime::spirv_bind::ImageFormatSpecializeError = error;
+            crate::observe::Emit::decline("compute_linux_storage_format", &error)
+                .field("pipe", acc.pipeline_ref)
+                .fail();
+            return ComputeStatus::Unsupported("storage_format_specialize_error");
+        }
+        // A guest BGRA8Unorm storage surface retargets to an `Unknown`-format
+        // storage image (viewed B8G8R8A8_UNORM) so the composite writes land in the
+        // guest's channel order — that write is only legal if the module declares
+        // `StorageImageWriteWithoutFormat`. Inject it once when any binding took the
+        // Unknown path (idempotent; the translator declares only Shader/Float16/…).
+        if storage_formats.iter().any(|(_, _, _, specialized)| {
+            matches!(
+                specialized,
+                crate::runtime::spirv_bind::ImageFormat::Unknown
+            )
+        }) {
+            crate::runtime::spirv_bind::ensure_storage_write_without_format_capability(&mut spirv);
+        }
+        specialized_spirv = Some(spirv);
     }
     // Compute-side analog of the render resident gates: a deferred storage
     // writeback leaves guest-visible bytes GPU-resident-only until a flush
@@ -4954,7 +4967,17 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     // cannot tell them apart any more; `Ambiguous` is two variables on one
     // binding, which is its own defect and is not repaired by picking one.
     let bound: Vec<u32> = sampled_images.iter().map(|img| img.binding).collect();
-    for binding in neutral_sampled_image_bindings(&spirv, &bound) {
+    let neutral_bindings: Vec<u32> = if let Some(spirv) = specialized_spirv.as_deref() {
+        neutral_sampled_image_bindings(spirv, &bound)
+    } else {
+        compute_bindings
+            .used_sampled_image_bindings
+            .iter()
+            .copied()
+            .filter(|binding| !bound.contains(binding))
+            .collect()
+    };
+    for binding in neutral_bindings {
         crate::observe::Emit::decline(
             "compute_linux_sampled",
             &NeutralSampledImage {
@@ -4979,10 +5002,16 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         });
     }
 
+    let sampler_bindings_vec = specialized_spirv
+        .as_deref()
+        .map(crate::runtime::spirv_bind::sampler_bindings);
+    let module_sampler_bindings: &[u32] = sampler_bindings_vec
+        .as_deref()
+        .unwrap_or(&compute_bindings.sampler_bindings);
     let mut samplers = Vec::new();
     for s in &acc.samplers {
         let binding = crate::runtime::spirv_bind::SAMPLER_BINDING_BASE + s.index;
-        if !crate::runtime::spirv_bind::sampler_bindings(&spirv).contains(&binding) {
+        if !module_sampler_bindings.contains(&binding) {
             continue;
         }
         let mut sampler = match crate::runtime::draw::load_vulkan_sampler(
@@ -5006,7 +5035,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         }
         samplers.push(sampler);
     }
-    for binding in crate::runtime::spirv_bind::sampler_bindings(&spirv) {
+    for &binding in module_sampler_bindings {
         if !samplers.iter().any(|sampler| sampler.binding == binding) {
             samplers
                 .push(crate::backend::vulkan::engine::SamplerResource::normalized_default(binding));
@@ -5023,6 +5052,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     let defer_scatter =
         remaining_dispatches > 0 && staged_tex.is_empty() && cpu_staged_bufs.is_empty();
 
+    let spirv = specialized_spirv.unwrap_or_else(|| base_spirv.to_vec());
     let req = ComputeRequest {
         spirv,
         entry: "main".into(),
@@ -5747,7 +5777,7 @@ fn spawn_compute_engine_stall_watchdog(
 }
 
 #[cfg(feature = "backend-vulkan")]
-fn spirv_words_le(bytes: &[u8]) -> Result<Vec<u32>, ComputeSpirvDecline> {
+fn validate_spirv_bytes(bytes: &[u8]) -> Result<(), ComputeSpirvDecline> {
     const HEADER_LEN: usize = 20;
     const WORD_ALIGNMENT: usize = 4;
     if bytes.len() < HEADER_LEN {
@@ -5762,6 +5792,12 @@ fn spirv_words_le(bytes: &[u8]) -> Result<Vec<u32>, ComputeSpirvDecline> {
             alignment: WORD_ALIGNMENT,
         });
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "backend-vulkan"))]
+fn spirv_words_le(bytes: &[u8]) -> Result<Vec<u32>, ComputeSpirvDecline> {
+    validate_spirv_bytes(bytes)?;
     Ok(bytes
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))

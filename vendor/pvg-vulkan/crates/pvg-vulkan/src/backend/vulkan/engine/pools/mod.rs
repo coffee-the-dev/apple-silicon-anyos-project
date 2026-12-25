@@ -194,6 +194,113 @@ pub(crate) struct CachedScatterPlan {
     pub regions: u64,
 }
 
+/// Maximum number of single sub-range scatter plans retained per resident
+/// compute buffer. Sized to hold rotating sub-range waves (`[offset..span)`)
+/// without thrashing on a 1-entry cache.
+pub(crate) const PARTIAL_SCATTER_PLAN_MAX_ENTRIES: usize = 16;
+
+/// Maximum combined `HOST_VISIBLE` buffer bytes retained across all cached
+/// partial scatter plans of one [`ResidentComputeBuffer`] (`20 MiB`). Keeps
+/// plan memory tightly bounded even for multi-gigabyte buffers or 4 KiB guest
+/// pages while holding all 16 rotating sub-range plans for 1+ GiB buffers on
+/// 16 KiB guest pages.
+pub(crate) const PARTIAL_SCATTER_PLAN_MAX_BYTES: u64 = 20 << 20;
+
+/// Bounded LRU cache of single sub-range [`CachedScatterPlan`]s keyed by
+/// `(write_start, write_end)` for one [`ResidentComputeBuffer`].
+///
+/// Entries are ordered from least-recently-used (`0`) to most-recently-used
+/// (`entries.len() - 1`). With at most [`PARTIAL_SCATTER_PLAN_MAX_ENTRIES`]
+/// entries, linear lookup + in-place rotation is allocation-free on hits.
+pub(crate) struct PartialScatterPlanCache {
+    entries: Vec<((u64, u64), CachedScatterPlan)>,
+    total_bytes: u64,
+    max_entries: usize,
+    max_bytes: u64,
+}
+
+impl Default for PartialScatterPlanCache {
+    fn default() -> Self {
+        Self::with_limits(
+            PARTIAL_SCATTER_PLAN_MAX_ENTRIES,
+            PARTIAL_SCATTER_PLAN_MAX_BYTES,
+        )
+    }
+}
+
+impl PartialScatterPlanCache {
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Look up `range` and promote it to most-recently-used on hit.
+    pub(crate) fn get_and_touch(&mut self, range: (u64, u64)) -> Option<&CachedScatterPlan> {
+        let pos = self.entries.iter().position(|(r, _)| *r == range)?;
+        self.entries[pos..].rotate_left(1);
+        self.entries.last().map(|(_, p)| p)
+    }
+
+    /// Insert `plan` for `range` as most-recently-used, returning every
+    /// displaced or evicted [`CachedScatterPlan`] for deferred in-flight-safe
+    /// disposal.
+    ///
+    /// If `plan.runs_slot.size` alone exceeds `max_bytes`, the plan is not
+    /// retained and is returned immediately so the caller still disposes it
+    /// safely after the recording command buffer retires.
+    pub(crate) fn insert(
+        &mut self,
+        range: (u64, u64),
+        plan: CachedScatterPlan,
+    ) -> Vec<CachedScatterPlan> {
+        let mut displaced = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|(r, _)| *r == range) {
+            let (_, old) = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.runs_slot.size);
+            displaced.push(old);
+        }
+        let plan_bytes = plan.runs_slot.size;
+        if plan_bytes > self.max_bytes {
+            displaced.push(plan);
+            return displaced;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self
+                    .total_bytes
+                    .checked_add(plan_bytes)
+                    .is_none_or(|sum| sum > self.max_bytes))
+        {
+            let (_, old) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(old.runs_slot.size);
+            displaced.push(old);
+        }
+        self.total_bytes += plan_bytes;
+        self.entries.push((range, plan));
+        displaced
+    }
+
+    /// Consume the cache and yield every retained [`CachedScatterPlan`] for
+    /// teardown or deferred disposal.
+    pub(crate) fn into_plans(self) -> impl Iterator<Item = CachedScatterPlan> {
+        self.entries.into_iter().map(|(_, plan)| plan)
+    }
+}
+
 /// One resident `DEVICE_LOCAL` compute buffer retained across dispatches in
 /// [`ResourcePools::compute_buffer_cache`].
 pub(crate) struct ResidentComputeBuffer {
@@ -210,8 +317,9 @@ pub(crate) struct ResidentComputeBuffer {
     pub gather_plan: Option<CachedScatterPlan>,
     /// Cached full-window scatter plan (`slot` -> guest RAM).
     pub full_scatter_plan: Option<CachedScatterPlan>,
-    /// Cached single sub-range scatter plan keyed by `(write_start, write_end)`.
-    pub partial_scatter_plan: Option<((u64, u64), CachedScatterPlan)>,
+    /// Bounded LRU cache of single sub-range scatter plans keyed by
+    /// `(write_start, write_end)`.
+    pub partial_scatter_plans: PartialScatterPlanCache,
     /// Sorted, non-overlapping byte intervals `[lo, hi)` within `[0, span)`
     /// written on GPU by deferred-scatter dispatches and not yet scattered to
     /// guest RAM.

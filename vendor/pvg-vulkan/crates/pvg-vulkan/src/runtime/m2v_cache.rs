@@ -243,11 +243,66 @@ pub struct CachedShader {
     /// it answers. Separate from `words` only because `words` predates
     /// [`ShaderVariant`] and half the crate reads it.
     base: OnceLock<Arc<ShaderVariant>>,
+    /// Per-pipeline SPIR-V compute-binding reflections memoized once from
+    /// `words` so compute dispatches look up buffer access, fixed-size bounds,
+    /// static sampled-image usage, sampler bindings, and base load-type
+    /// validation in O(1) instead of re-walking SPIR-V per dispatch.
+    compute_bindings: OnceLock<ComputeSpirvBindings>,
     /// Fragment binding-relocation variants keyed by
     /// `(separate_sampled, buf_collide)` — the relocation is a pure function of
     /// the module and those two flags, so each variant is computed once per
     /// shader lifetime instead of mutating a fresh copy per draw.
     frag_reloc: Mutex<FragmentRelocationCache>,
+}
+
+/// Memoized SPIR-V compute-binding facts derived once from [`CachedShader::words`].
+pub struct ComputeSpirvBindings {
+    /// Storage-buffer write access for Metal buffer indices `0..31`, matching
+    /// [`crate::runtime::spirv_bind::buffer_access`].
+    pub buffer_access:
+        [Option<crate::runtime::spirv_bind::BufferAccess>;
+            crate::runtime::spirv_bind::COMPUTE_BUFFER_BINDING_SLOTS],
+    /// Structurally fixed-size StorageBuffer predicate for Metal buffer indices
+    /// `0..31`, matching [`crate::runtime::spirv_bind::buffer_is_fixed_size`].
+    pub buffer_fixed_size: [bool; crate::runtime::spirv_bind::COMPUTE_BUFFER_BINDING_SLOTS],
+    /// Sampled-image bindings statically used by the module, sorted and
+    /// deduplicated.
+    pub used_sampled_image_bindings: Box<[u32]>,
+    /// Sampler bindings declared by the module (`OpTypeSampler`), sorted and
+    /// deduplicated.
+    pub sampler_bindings: Arc<[u32]>,
+    /// Cached result of validating base SPIR-V header/load-type consistency
+    /// (identical to `specialize_image_formats(&mut words, &[])` when a dispatch
+    /// has no storage images to specialize).
+    pub load_types_check: Result<(), crate::runtime::spirv_bind::ImageFormatSpecializeError>,
+}
+
+impl ComputeSpirvBindings {
+    /// Look up cached [`crate::runtime::spirv_bind::BufferAccess`] for
+    /// `binding` in O(1) for `0..31`, falling back to `spirv_bind::buffer_access`
+    /// for out-of-band indices.
+    pub fn buffer_access(
+        &self,
+        binding: u32,
+        words: &[u32],
+    ) -> Option<crate::runtime::spirv_bind::BufferAccess> {
+        if let Some(&cached) = self.buffer_access.get(binding as usize) {
+            cached
+        } else {
+            crate::runtime::spirv_bind::buffer_access(words, binding)
+        }
+    }
+
+    /// Look up cached [`crate::runtime::spirv_bind::buffer_is_fixed_size`] for
+    /// `binding` in O(1) for `0..31`, falling back to `spirv_bind::buffer_is_fixed_size`
+    /// for out-of-band indices.
+    pub fn buffer_is_fixed_size(&self, binding: u32, words: &[u32]) -> bool {
+        if let Some(&cached) = self.buffer_fixed_size.get(binding as usize) {
+            cached
+        } else {
+            crate::runtime::spirv_bind::buffer_is_fixed_size(words, binding)
+        }
+    }
 }
 
 /// One binding numbering of a translated module, beside the answers derived
@@ -350,8 +405,29 @@ impl CachedShader {
             reflection,
             words: Arc::new(words),
             base: OnceLock::new(),
+            compute_bindings: OnceLock::new(),
             frag_reloc: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Compute-binding SPIR-V reflections memoized once per compiled shader.
+    pub fn compute_bindings(&self) -> &ComputeSpirvBindings {
+        self.compute_bindings.get_or_init(|| {
+            let (buffer_access, buffer_fixed_size) =
+                crate::runtime::spirv_bind::compute_buffer_bindings(&self.words);
+            let used_sampled_image_bindings =
+                crate::runtime::spirv_bind::used_sampled_image_bindings(&self.words)
+                    .into_boxed_slice();
+            let sampler_bindings = Arc::clone(&self.variant(false, false).sampler_bindings);
+            let load_types_check = crate::runtime::spirv_bind::validate_load_types(&self.words);
+            ComputeSpirvBindings {
+                buffer_access,
+                buffer_fixed_size,
+                used_sampled_image_bindings,
+                sampler_bindings,
+                load_types_check,
+            }
+        })
     }
 
     /// This module in the binding numbering the two stage-collision flags name,
@@ -2010,5 +2086,151 @@ mod tests {
         slugs.dedup();
         assert_eq!(before, 10, "the m2v cache decline census moved");
         assert_eq!(before, slugs.len(), "duplicate m2v cache decline");
+    }
+
+    #[test]
+    fn cached_shader_compute_bindings_are_memoized_and_match_uncached_spirv_bind() {
+        use crate::runtime::spirv_bind::{
+            self, BufferAccess, COMPUTE_BUFFER_BINDING_SLOTS,
+        };
+
+        const OP_TYPE_INT: u32 = 21;
+        const OP_TYPE_FLOAT: u32 = 22;
+        const OP_TYPE_IMAGE: u32 = 25;
+        const OP_TYPE_SAMPLER: u32 = 26;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_VARIABLE: u32 = 59;
+        const OP_LOAD: u32 = 61;
+        const OP_ACCESS_CHAIN: u32 = 65;
+        const OP_STORE: u32 = 62;
+        const OP_DECORATE: u32 = 71;
+        const OP_CONVERT_PTR_TO_U: u32 = 117;
+        const DECORATION_BINDING: u32 = 33;
+        const UNIFORM_CONSTANT: u32 = 0;
+        const STORAGE_BUFFER: u32 = 12;
+
+        // Build a synthetic kernel module with ReadOnly fixed-size (binding 0),
+        // Writable runtime-array (binding 3), PointerEscape (binding 7),
+        // AmbiguousBinding (binding 12), one statically used sampled image,
+        // one declared-unused sampled image, and one sampler (in translator
+        // numbering so CachedShader::new band-widening is exercised too).
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 60, 0];
+        words.extend([(4 << 16) | OP_TYPE_INT, 1, 32, 0]);
+        words.extend([(3 << 16) | OP_TYPE_FLOAT, 5, 32]);
+        words.extend([(3 << 16) | OP_TYPE_STRUCT, 2, 1]);
+        words.extend([(3 << 16) | OP_TYPE_RUNTIME_ARRAY, 3, 1]);
+        words.extend([(3 << 16) | OP_TYPE_STRUCT, 4, 3]);
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 10, STORAGE_BUFFER, 2]);
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 11, STORAGE_BUFFER, 4]);
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 12, STORAGE_BUFFER, 1]);
+        // Sampled 2D image type (%30) + UniformConstant ptr (%31), sampler (%32) + ptr (%33)
+        words.extend([(9 << 16) | OP_TYPE_IMAGE, 30, 5, 1, 0, 0, 0, 1, 0]);
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 31, UNIFORM_CONSTANT, 30]);
+        words.extend([(2 << 16) | OP_TYPE_SAMPLER, 32]);
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 33, UNIFORM_CONSTANT, 32]);
+
+        // Binding 0: ReadOnly + fixed-size
+        words.extend([(4 << 16) | OP_VARIABLE, 10, 20, STORAGE_BUFFER]);
+        words.extend([(4 << 16) | OP_DECORATE, 20, DECORATION_BINDING, 0]);
+
+        // Binding 3: Writable + runtime-array
+        words.extend([(4 << 16) | OP_VARIABLE, 11, 21, STORAGE_BUFFER]);
+        words.extend([(4 << 16) | OP_DECORATE, 21, DECORATION_BINDING, 3]);
+        words.extend([(5 << 16) | OP_ACCESS_CHAIN, 12, 22, 21, 1]);
+        words.extend([(3 << 16) | OP_STORE, 22, 1]);
+
+        // Binding 7: PointerEscape
+        words.extend([(4 << 16) | OP_VARIABLE, 10, 23, STORAGE_BUFFER]);
+        words.extend([(4 << 16) | OP_DECORATE, 23, DECORATION_BINDING, 7]);
+        words.extend([(4 << 16) | OP_CONVERT_PTR_TO_U, 1, 24, 23]);
+
+        // Binding 12: AmbiguousBinding
+        words.extend([(4 << 16) | OP_VARIABLE, 10, 25, STORAGE_BUFFER]);
+        words.extend([(4 << 16) | OP_DECORATE, 25, DECORATION_BINDING, 12]);
+        words.extend([(4 << 16) | OP_VARIABLE, 10, 26, STORAGE_BUFFER]);
+        words.extend([(4 << 16) | OP_DECORATE, 26, DECORATION_BINDING, 12]);
+
+        // Sampled image at binding 32+2=34 (used via OpLoad) & 32+5=37 (unused)
+        words.extend([(4 << 16) | OP_VARIABLE, 31, 34, UNIFORM_CONSTANT]);
+        words.extend([
+            (4 << 16) | OP_DECORATE,
+            34,
+            DECORATION_BINDING,
+            spirv_bind::M2V_TEXTURE_BINDING_BASE + 2,
+        ]);
+        words.extend([(4 << 16) | OP_VARIABLE, 31, 35, UNIFORM_CONSTANT]);
+        words.extend([
+            (4 << 16) | OP_DECORATE,
+            35,
+            DECORATION_BINDING,
+            spirv_bind::M2V_TEXTURE_BINDING_BASE + 5,
+        ]);
+        words.extend([(4 << 16) | OP_LOAD, 30, 36, 34]);
+
+        // Sampler at translator binding 64+1 -> widened to 160+1=161
+        words.extend([(4 << 16) | OP_VARIABLE, 33, 37, UNIFORM_CONSTANT]);
+        words.extend([
+            (4 << 16) | OP_DECORATE,
+            37,
+            DECORATION_BINDING,
+            spirv_bind::M2V_SAMPLER_BINDING_BASE + 1,
+        ]);
+
+        let spirv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let shader = synth_shader(Stage::Kernel, spirv);
+
+        let first = shader.compute_bindings();
+        let second = shader.compute_bindings();
+        assert!(
+            std::ptr::eq(first, second),
+            "compute_bindings() must be memoized once per CachedShader"
+        );
+
+        assert_eq!(first.buffer_access[0], Some(BufferAccess::ReadOnly));
+        assert!(first.buffer_fixed_size[0]);
+        assert_eq!(first.buffer_access[3], Some(BufferAccess::Writable));
+        assert!(!first.buffer_fixed_size[3]);
+        assert_eq!(first.buffer_access[7], Some(BufferAccess::PointerEscape));
+        assert_eq!(
+            first.buffer_access[12],
+            Some(BufferAccess::AmbiguousBinding)
+        );
+        assert_eq!(first.buffer_access[1], None);
+        assert_eq!(
+            &*first.used_sampled_image_bindings,
+            &[spirv_bind::TEXTURE_BINDING_BASE + 2]
+        );
+        assert_eq!(
+            &*first.sampler_bindings,
+            &[spirv_bind::SAMPLER_BINDING_BASE + 1]
+        );
+        assert_eq!(first.load_types_check, Ok(()));
+
+        for binding in 0..(COMPUTE_BUFFER_BINDING_SLOTS as u32 + 4) {
+            assert_eq!(
+                first.buffer_access(binding, &shader.words),
+                spirv_bind::buffer_access(&shader.words, binding),
+                "cached vs uncached buffer_access parity at binding {binding}"
+            );
+            assert_eq!(
+                first.buffer_is_fixed_size(binding, &shader.words),
+                spirv_bind::buffer_is_fixed_size(&shader.words, binding),
+                "cached vs uncached buffer_is_fixed_size parity at binding {binding}"
+            );
+        }
+        assert_eq!(
+            &*first.sampler_bindings,
+            &spirv_bind::sampler_bindings(&shader.words)[..]
+        );
+        assert_eq!(
+            &*first.used_sampled_image_bindings,
+            &spirv_bind::used_sampled_image_bindings(&shader.words)[..]
+        );
+        assert_eq!(
+            first.load_types_check,
+            spirv_bind::specialize_image_formats(&mut (*shader.words).clone(), &[]).map(|_| ())
+        );
     }
 }
