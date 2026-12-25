@@ -100,8 +100,7 @@ LABEL org.opencontainers.image.source="https://github.com/coffee-the-dev/apple-s
       org.opencontainers.image.description="Headless ARM64 QEMU/KVM vmapple runner for ephemeral macOS 26 CI VMs (no Apple binaries)" \
       org.opencontainers.image.licenses="GPL-2.0-or-later"
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       binutils \
@@ -109,12 +108,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       curl \
       dosfstools \
       fdisk \
+      libegl1 \
       libfdt1 \
       libglib2.0-0t64 \
       libnettle8t64 \
       libpixman-1-0 \
       libslirp0 \
       libvulkan1 \
+      libx11-6 \
+      libxext6 \
       llvm \
       mesa-vulkan-drivers \
       mtools \
@@ -123,6 +125,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       qemu-system-data \
       spirv-tools \
       util-linux \
+      vulkan-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # Ensure unversioned llvm-dis is on PATH for metal2vulkan shader translation.
@@ -151,9 +154,19 @@ RUN <<'EOF'
 set -euo pipefail
 python3 - <<'PY'
 import os, re, subprocess
-bins = ["/opt/qemu/bin/qemu-system-aarch64", "/opt/qemu/bin/qemu-img", "/opt/qemu/bin/qemu-nbd"]
+bins = [
+    "/opt/qemu/bin/qemu-system-aarch64",
+    "/opt/qemu/bin/qemu-img",
+    "/opt/qemu/bin/qemu-nbd",
+    "/usr/bin/vulkaninfo",
+]
+extra_libs = [
+    "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
+    "/usr/lib/aarch64-linux-gnu/libX11.so.6",
+    "/usr/lib/aarch64-linux-gnu/libXext.so.6",
+]
 checked = set()
-for b in bins:
+for b in bins + extra_libs:
     ldd = subprocess.check_output(["ldd", b], text=True)
     assert "not found" not in ldd, f"Missing lib for {b}:\n{ldd}"
     targets = [b] + re.findall(r"=>\s+(/\S+)", ldd)

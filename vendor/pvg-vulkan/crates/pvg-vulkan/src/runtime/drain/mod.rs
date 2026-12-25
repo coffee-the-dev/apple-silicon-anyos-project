@@ -5200,6 +5200,20 @@ pub fn drain_child_fifo<H: HostMemory + HostOps>(
                     // outer pending-drain loop.
                     break;
                 }
+                if state.translation_deferred_mask & bit != 0 {
+                    // A channel deferred on async AIR translation can have its
+                    // head packet rewritten in-place by the guest GPU watchdog
+                    // (e.g. opcode patched 0x43 -> 0x1e CmdNOP) or otherwise
+                    // complete through a non-ExecIndirect arm. Clear its
+                    // deferred bit whenever its head packet completes so
+                    // sibling channels and the root FIFO are never permanently
+                    // stranded behind a stale translation hold.
+                    state.translation_deferred_mask &= !bit;
+                    crate::observe::off(format!(
+                        "exec_translation_ready ch={channel_id} reason=head_packet_completed opcode={:#x} pending_mask={:#x}",
+                        packet.opcode, state.translation_deferred_mask
+                    ));
+                }
                 head = packet.next_head;
                 let head_started = std::time::Instant::now();
                 let head_write = gpa_map::write_u32(

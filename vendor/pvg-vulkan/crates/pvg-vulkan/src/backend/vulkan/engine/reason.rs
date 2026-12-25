@@ -53,6 +53,15 @@ pub enum DrawReason {
     /// A resident target bound as a sampled image must be a plain 2D image;
     /// arrayed and volume residents have no bind path.
     ResidentSampledNot2d { binding: u32 },
+    /// A graphics stage (vertex or fragment) SPIR-V module statically uses a
+    /// `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` binding (`OpTypeImage Sampled=2`),
+    /// which the graphics draw engine cannot bind (only `STORAGE_BUFFER`,
+    /// `SAMPLED_IMAGE`, `SAMPLER`, and `INPUT_ATTACHMENT` are bound on the
+    /// render path). Submitting such a draw leaves the storage-image slot
+    /// unbound or mismatched as `SAMPLED_IMAGE`, which is Vulkan undefined
+    /// behavior and causes Mesa lavapipe's aarch64 LLVM JIT to call `pc=0x0`
+    /// (`SIGSEGV`).
+    GraphicsStorageImageUnsupported { binding: u32 },
     /// The draw rasterizes into more viewport/scissor slots than the host can
     /// declare in a pipeline.
     ///
@@ -198,6 +207,7 @@ impl crate::observe::Decline for DrawReason {
             Self::SpirvInvalid => "spirv_module_invalid",
             Self::DriverCallQuarantined => "driver_call_quarantined",
             Self::ResidentSampledNot2d { .. } => "resident_sampled_not_2d",
+            Self::GraphicsStorageImageUnsupported { .. } => "graphics_storage_image_unsupported",
             Self::GuestRunSampledNot2d { .. } => "guest_run_sampled_not_2d",
             Self::SecondaryAttachmentCap { .. } => "secondary_attachment_cap",
             Self::ViewportSlotsUnsupported { .. } => "viewport_slots_unsupported",
@@ -251,7 +261,9 @@ impl std::fmt::Display for DrawReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "reason={}", self.slug())?;
         match self {
-            Self::ResidentSampledNot2d { binding } | Self::GuestRunSampledNot2d { binding } => {
+            Self::ResidentSampledNot2d { binding }
+            | Self::GraphicsStorageImageUnsupported { binding }
+            | Self::GuestRunSampledNot2d { binding } => {
                 write!(f, " binding={binding}")
             }
             Self::SecondaryAttachmentCap { requested, cap } => {
@@ -366,6 +378,7 @@ mod tests {
 
     const ALL: &[DrawReason] = &[
         DrawReason::ResidentSampledNot2d { binding: 0 },
+        DrawReason::GraphicsStorageImageUnsupported { binding: 0 },
         DrawReason::GuestRunSampledNot2d { binding: 0 },
         DrawReason::SecondaryAttachmentCap {
             requested: 0,

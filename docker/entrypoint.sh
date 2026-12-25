@@ -51,7 +51,6 @@ export TMPDIR="$SCRATCH_DIR/tmp"
 export HOME="$SCRATCH_DIR/home"
 export XDG_CACHE_HOME="$SCRATCH_DIR/cache"
 export PVG_VULKAN_LOG_DIR="$SCRATCH_DIR/pvg-logs"
-export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
 
 # Put unversioned llvm-dis on PATH if needed by metal2vulkan.
 if ! command -v llvm-dis >/dev/null 2>&1; then
@@ -242,8 +241,21 @@ esac
 
 case "$VM_GFX_DEVICE" in
     pvg-vulkan-mmio)
-        [[ -f "$VK_ICD_FILENAMES" ]] || die "lavapipe ICD missing: $VK_ICD_FILENAMES"
-        export LP_NUM_THREADS="$PVG_LAVAPIPE_THREADS"
+        if [[ -n "${VK_ICD_FILENAMES:-}" ]]; then
+            [[ -f "$VK_ICD_FILENAMES" ]] || die "configured Vulkan ICD missing: $VK_ICD_FILENAMES"
+            export VK_ICD_FILENAMES
+        elif [[ "${PVG_FORCE_LAVAPIPE:-0}" != "1" \
+                && -f /etc/vulkan/icd.d/nvidia_icd.json \
+                && -r /dev/nvidia0 && -w /dev/nvidia0 ]]; then
+            export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
+        else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+            [[ -f "$VK_ICD_FILENAMES" ]] || die "lavapipe ICD missing: $VK_ICD_FILENAMES"
+        fi
+        if [[ "$VK_ICD_FILENAMES" == *lvp_icd.json ]]; then
+            export LP_NUM_THREADS="$PVG_LAVAPIPE_THREADS"
+        fi
+        log "Using Vulkan ICD: ${VK_ICD_FILENAMES} (guest_import=${PVG_VULKAN_GUEST_IMPORT:-off})"
         # Accepted Tahoe protocol flags (matching boot_nested_kvm_accepted.sh).
         export PVG_VULKAN_TAHOE_PROTOCOL_ECHO="${PVG_VULKAN_TAHOE_PROTOCOL_ECHO:-1}"
         export PVG_VULKAN_TAHOE_EAGER_DEVICE="${PVG_VULKAN_TAHOE_EAGER_DEVICE:-1}"

@@ -1536,6 +1536,24 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
             ));
         }
     }
+    // The graphics draw engine builds descriptor sets only for STORAGE_BUFFER,
+    // SAMPLED_IMAGE, SAMPLER, and INPUT_ATTACHMENT — it has no STORAGE_IMAGE
+    // binding rail. Submitting a vertex/fragment shader that statically uses a
+    // storage image leaves that descriptor missing or typed as SAMPLED_IMAGE
+    // (Vulkan UB; crashes Mesa lavapipe's LLVM JIT at pc=0x0). Decline by name
+    // before touching any Vulkan state.
+    for spirv in [&req.vert_spirv, &req.frag_spirv] {
+        if let Some(binding) = crate::runtime::spirv_bind::storage_image_bindings(spirv)
+            .into_iter()
+            .find(|&b| {
+                crate::runtime::spirv_bind::descriptor_static_use(spirv, b).is_violation()
+            })
+        {
+            return Err(DrawError::Unsupported(
+                super::reason::DrawReason::GraphicsStorageImageUnsupported { binding },
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -5616,5 +5634,65 @@ mod depth_load_tests {
             content_ready: false,
         };
         assert!(!transient.honours_load(true));
+    }
+
+    #[test]
+    fn validate_v1_rejects_used_storage_image_in_fragment_spirv() {
+        // Minimal SPIR-V fragment module with a statically-used storage image at binding 32.
+        let mut frag = vec![
+            0x0723_0203,       // magic
+            0x0001_0600,       // version
+            0,                 // generator
+            32,                // bound
+            0,                 // schema
+            (2u32 << 16) | 17, // OpCapability Shader
+            1,
+            (3u32 << 16) | 14, // OpMemoryModel Logical GLSL450
+            0,
+            1,
+            (4u32 << 16) | 71, // OpDecorate %12 Binding 32
+            12,
+            33,
+            32,
+            (9u32 << 16) | 25, // OpTypeImage %10 %2 2D 0 0 0 Sampled=2 Format=Unknown
+            10,
+            2,
+            1,
+            0,
+            0,
+            0,
+            2,
+            0,
+            (4u32 << 16) | 32, // OpTypePointer %11 UniformConstant %10
+            11,
+            0,
+            10,
+            (4u32 << 16) | 59, // OpVariable %11 %12 UniformConstant
+            11,
+            12,
+            0,
+            (4u32 << 16) | 61, // OpLoad %10 %13 %12 (static use)
+            10,
+            13,
+            12,
+        ];
+        let mut req = DrawRequest {
+            width: 8,
+            height: 8,
+            vert_spirv: std::sync::Arc::new(vec![0]),
+            frag_spirv: std::sync::Arc::new(frag.clone()),
+            ..DrawRequest::default()
+        };
+        assert_eq!(
+            validate_v1(&req),
+            Err(DrawError::Unsupported(
+                super::super::reason::DrawReason::GraphicsStorageImageUnsupported { binding: 32 }
+            ))
+        );
+        // Dropping the static use (OpLoad) makes the storage image DeclaredUnused,
+        // which Vulkan permits omitting from the layout.
+        frag.truncate(frag.len() - 4);
+        req.frag_spirv = std::sync::Arc::new(frag);
+        assert!(validate_v1(&req).is_ok());
     }
 }
