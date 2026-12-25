@@ -67,9 +67,24 @@ pub const COMPUTE_RESIDENT_MAX_ENTRIES: usize = 64;
 
 /// Upper bound on dirty pages patched incrementally into an existing resident
 /// `DEVICE_LOCAL` compute buffer (4,096 pages = 64 MiB at 16 KiB guest pages).
-/// Above this cap (or `> 25%` of the buffer's pages), the witness falls back
+/// Above this cap (or `> 50%` of the buffer's pages), the witness falls back
 /// to a full refresh using the cached pre-staged `gather_plan`.
 pub const COMPUTE_PARTIAL_PATCH_MAX_PAGES: usize = 4096;
+
+/// Compute the maximum number of dirty guest pages eligible for incremental
+/// patching on a resident buffer with `page_count` pages: up to half the buffer
+/// (`page_count / 2`), bounded by [`COMPUTE_PARTIAL_PATCH_MAX_PAGES`] (`4096`
+/// pages = `64 MiB` at 16 KiB guest pages).
+///
+/// Using `50%` instead of `25%` matches [`extract_dirty_patch_runs`]'s byte
+/// threshold so medium resident buffers (`10–20 MiB`, `640–1,280` 16 KiB pages)
+/// patch cleanly up to `320–640` dirty pages (`5–10 MiB`) without thrashing
+/// full re-gathers, while large buffers (`>= 128 MiB`, e.g. `1 GiB`) stay
+/// strictly capped at `4,096` pages (`64 MiB`).
+#[inline]
+pub fn partial_patch_max_pages(page_count: usize) -> usize {
+    (page_count / 2).min(COMPUTE_PARTIAL_PATCH_MAX_PAGES)
+}
 
 /// Already-observed resident decision for one `resident_id` in the current
 /// dispatch. Protects in-use entries from eviction and ensures two disjoint
@@ -237,7 +252,7 @@ impl Entry {
 /// [`GuestWindowRun`]s, and virtually aliased physical pages (every window
 /// occurrence of a dirty GPA is included). Returns `None` (failing closed to a
 /// full gather) if no bytes match, if slicing any run fails, or if the total
-/// patched byte count reaches half the resident buffer's span.
+/// patched byte count exceeds half the resident buffer's span.
 fn extract_dirty_patch_runs(entry: &Entry, dirty_gpas: &[u64]) -> Option<Vec<GuestWindowRun>> {
     if dirty_gpas.is_empty() {
         return None;
@@ -326,7 +341,7 @@ fn extract_dirty_patch_runs(entry: &Entry, dirty_gpas: &[u64]) -> Option<Vec<Gue
             }
         }
     }
-    if covered_bytes == 0 || covered_bytes.saturating_mul(2) >= span {
+    if covered_bytes == 0 || u128::from(covered_bytes) * 2 > u128::from(span) {
         return None;
     }
     Some(patch_runs)
@@ -485,7 +500,7 @@ impl ComputeBufferWitness {
             let same_segment = p.segment_id != 0 && e.last_segment_id == p.segment_id;
             let prev_gen = e.generation;
             let prev_guest_gen = e.guest_gen;
-            let max_patch = (e.gpas.len() / 4).min(COMPUTE_PARTIAL_PATCH_MAX_PAGES);
+            let max_patch = partial_patch_max_pages(e.gpas.len());
 
             let host_dirty = match host_writes.written_pages_since(e.pages_epoch, &e.gpas, max_patch)
             {
@@ -1944,10 +1959,12 @@ mod tests {
         assert_eq!(o3.base_generation, 0);
         assert!(o3.patch_runs.is_none());
 
-        // Dirtying >25% of pages (3 of 8 pages) must fail closed to full gather.
+        // Dirtying >50% of pages (5 of 8 pages) must fail closed to full gather.
         host.guest_wrote_page(10 * PAGE_SIZE);
         host.guest_wrote_page(12 * PAGE_SIZE);
         host.guest_wrote_page(13 * PAGE_SIZE);
+        host.guest_wrote_page(14 * PAGE_SIZE);
+        host.guest_wrote_page(15 * PAGE_SIZE);
         let o4 = w
             .observe_window(
                 &mut host,
@@ -1972,6 +1989,284 @@ mod tests {
         assert!(!o4.vouched);
         assert_eq!(o4.base_generation, 0);
         assert!(o4.patch_runs.is_none());
+    }
+
+    #[test]
+    fn max_patch_raises_cap_for_10_to_20_mib_buffers_while_capping_1_gib_at_4096_pages() {
+        // Pure limit curve checks:
+        assert_eq!(partial_patch_max_pages(0), 0);
+        assert_eq!(partial_patch_max_pages(1), 0);
+        assert_eq!(partial_patch_max_pages(640), 320); // 10 MiB (640 x 16 KiB) -> 5 MiB cap
+        assert_eq!(partial_patch_max_pages(1280), 640); // 20 MiB (1,280 x 16 KiB) -> 10 MiB cap
+        assert_eq!(partial_patch_max_pages(8192), COMPUTE_PARTIAL_PATCH_MAX_PAGES); // 128 MiB -> 64 MiB cap
+        assert_eq!(
+            partial_patch_max_pages(65_536),
+            COMPUTE_PARTIAL_PATCH_MAX_PAGES
+        ); // 1 GiB -> strictly bounded at 4,096 pages (64 MiB)
+
+        // End-to-end 10 MiB buffer (640 x 16 KiB pages):
+        // 200 dirty pages (3.125 MiB, previously exceeded the old 160-page / 25% cap)
+        // and 320 dirty pages (5 MiB = 50%) MUST patch incrementally;
+        // 321 dirty pages (> 50%) MUST fall back cleanly to full gather.
+        let mut w = ComputeBufferWitness::default();
+        let mut host = FakeHost::new();
+        let hw = HostWrites::default();
+        let pages_10m: Vec<u64> = (0..640u64).map(|i| 100 + i * 2).collect();
+        let span_10m = (pages_10m.len() as u64) * PAGE_SIZE;
+        let (gpas_10m, src_10m) = make_gpas_and_source(&pages_10m);
+
+        let o1 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 10,
+                    base_gva: 0x1_0000_0000,
+                    start_offset: 0,
+                    end: span_10m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_10m,
+                    source: &src_10m,
+                    segment_id: 1,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("enroll 10 MiB");
+
+        for &p in &pages_10m[..200] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o2 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 10,
+                    base_gva: 0x1_0000_0000,
+                    start_offset: 0,
+                    end: span_10m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_10m,
+                    source: &src_10m,
+                    segment_id: 2,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("200-page patch on 10 MiB buffer");
+        assert!(!o2.vouched);
+        assert_eq!(o2.base_generation, o1.generation);
+        assert_eq!(
+            o2.patch_runs.as_ref().expect("200-page patch runs").len(),
+            200
+        );
+
+        for &p in &pages_10m[..320] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o3 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 10,
+                    base_gva: 0x1_0000_0000,
+                    start_offset: 0,
+                    end: span_10m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_10m,
+                    source: &src_10m,
+                    segment_id: 3,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("320-page (50%) patch on 10 MiB buffer");
+        assert!(!o3.vouched);
+        assert_eq!(o3.base_generation, o2.generation);
+        assert_eq!(
+            o3.patch_runs.as_ref().expect("320-page patch runs").len(),
+            320
+        );
+
+        for &p in &pages_10m[..321] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o4 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 10,
+                    base_gva: 0x1_0000_0000,
+                    start_offset: 0,
+                    end: span_10m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_10m,
+                    source: &src_10m,
+                    segment_id: 4,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("321-page (>50%) fallback on 10 MiB buffer");
+        assert!(!o4.vouched);
+        assert_eq!(o4.base_generation, 0);
+        assert!(o4.patch_runs.is_none());
+
+        // End-to-end 20 MiB buffer (1,280 x 16 KiB pages): 500 dirty pages patches.
+        let pages_20m: Vec<u64> = (0..1280u64).map(|i| 5000 + i * 2).collect();
+        let span_20m = (pages_20m.len() as u64) * PAGE_SIZE;
+        let (gpas_20m, src_20m) = make_gpas_and_source(&pages_20m);
+        let o5 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 20,
+                    base_gva: 0x2_0000_0000,
+                    start_offset: 0,
+                    end: span_20m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_20m,
+                    source: &src_20m,
+                    segment_id: 5,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("enroll 20 MiB");
+        for &p in &pages_20m[..500] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o6 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 20,
+                    base_gva: 0x2_0000_0000,
+                    start_offset: 0,
+                    end: span_20m,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_20m,
+                    source: &src_20m,
+                    segment_id: 6,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("500-page patch on 20 MiB buffer");
+        assert!(!o6.vouched);
+        assert_eq!(o6.base_generation, o5.generation);
+        assert_eq!(
+            o6.patch_runs.as_ref().expect("500-page patch runs").len(),
+            500
+        );
+
+        // End-to-end 1 GiB buffer (65,536 x 16 KiB pages):
+        // 4,096 dirty pages patches; 4,097 dirty pages falls back to full gather.
+        let pages_1g: Vec<u64> = (0..65_536u64).map(|i| 20_000 + i * 2).collect();
+        let span_1g = (pages_1g.len() as u64) * PAGE_SIZE;
+        let (gpas_1g, src_1g) = make_gpas_and_source(&pages_1g);
+        let o7 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 30,
+                    base_gva: 0x3_0000_0000,
+                    start_offset: 0,
+                    end: span_1g,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_1g,
+                    source: &src_1g,
+                    segment_id: 7,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("enroll 1 GiB");
+        for &p in &pages_1g[..COMPUTE_PARTIAL_PATCH_MAX_PAGES] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o8 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 30,
+                    base_gva: 0x3_0000_0000,
+                    start_offset: 0,
+                    end: span_1g,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_1g,
+                    source: &src_1g,
+                    segment_id: 8,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("4096-page patch on 1 GiB buffer");
+        assert!(!o8.vouched);
+        assert_eq!(o8.base_generation, o7.generation);
+        assert_eq!(
+            o8.patch_runs.as_ref().expect("4096-page patch runs").len(),
+            COMPUTE_PARTIAL_PATCH_MAX_PAGES
+        );
+
+        for &p in &pages_1g[..=COMPUTE_PARTIAL_PATCH_MAX_PAGES] {
+            host.guest_wrote_page(p * PAGE_SIZE);
+        }
+        let o9 = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 30,
+                    base_gva: 0x3_0000_0000,
+                    start_offset: 0,
+                    end: span_1g,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas_1g,
+                    source: &src_1g,
+                    segment_id: 9,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("4097-page fallback on 1 GiB buffer");
+        assert!(!o9.vouched);
+        assert_eq!(o9.base_generation, 0);
+        assert!(o9.patch_runs.is_none());
     }
 
     #[test]

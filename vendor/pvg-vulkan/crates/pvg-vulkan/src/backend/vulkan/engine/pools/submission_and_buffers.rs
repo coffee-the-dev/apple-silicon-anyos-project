@@ -461,7 +461,7 @@ impl ResourcePools {
         if let Some(plan) = entry.full_scatter_plan {
             self.dispose_cached_scatter_plan(device, plan);
         }
-        if let Some((_, plan)) = entry.partial_scatter_plan {
+        for plan in entry.partial_scatter_plans.into_plans() {
             self.dispose_cached_scatter_plan(device, plan);
         }
     }
@@ -484,7 +484,7 @@ impl ResourcePools {
         if let Some(plan) = entry.full_scatter_plan {
             self.defer_dispose_cached_scatter_plan(plan);
         }
-        if let Some((_, plan)) = entry.partial_scatter_plan {
+        for plan in entry.partial_scatter_plans.into_plans() {
             self.defer_dispose_cached_scatter_plan(plan);
         }
     }
@@ -5984,7 +5984,7 @@ mod gather_slots_do_not_alias {
                     pages: std::sync::Arc::new(Vec::new()),
                     gather_plan: None,
                     full_scatter_plan: None,
-                    partial_scatter_plan: None,
+                    partial_scatter_plans: super::PartialScatterPlanCache::default(),
                     dirty_ranges: Vec::new(),
                     last_touch_ms: 0,
                 },
@@ -6016,7 +6016,7 @@ mod gather_slots_do_not_alias {
                 pages: std::sync::Arc::new(Vec::new()),
                 gather_plan: None,
                 full_scatter_plan: None,
-                partial_scatter_plan: None,
+                partial_scatter_plans: super::PartialScatterPlanCache::default(),
                 dirty_ranges: Vec::new(),
                 last_touch_ms: 0,
             },
@@ -6027,6 +6027,142 @@ mod gather_slots_do_not_alias {
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].size, 32 * MIB);
         assert_eq!(pools.gather_free.get(&(16 * MIB)).map(Vec::len), Some(1));
+    }
+
+    fn plan(raw: u64, size: u64) -> super::CachedScatterPlan {
+        super::CachedScatterPlan {
+            runs_slot: slot(raw, size),
+            dispatches: Vec::new(),
+            regions: 1,
+        }
+    }
+
+    #[test]
+    fn partial_scatter_plan_lru_caches_16_rotating_ranges_and_evicts_true_lru() {
+        const MIB: u64 = 1 << 20;
+        let mut cache = super::PartialScatterPlanCache::default();
+        assert_eq!(super::PARTIAL_SCATTER_PLAN_MAX_ENTRIES, 16);
+
+        // Insert 16 distinct rotating sub-ranges of 1 MiB each (total 16 MiB <= 20 MiB cap).
+        for i in 0..16u64 {
+            let range = (i * 4096, 16 * 4096);
+            let displaced = cache.insert(range, plan(100 + i, MIB));
+            assert!(
+                displaced.is_empty(),
+                "first 16 plans within 20 MiB cap must not evict (i={i})"
+            );
+        }
+        assert_eq!(cache.len(), 16);
+        assert_eq!(cache.total_bytes(), 16 * MIB);
+
+        // Touching the oldest entry (i=0) promotes it to MRU so i=1 becomes the LRU victim.
+        let hit0 = cache
+            .get_and_touch((0, 16 * 4096))
+            .expect("range 0 must hit");
+        assert_eq!(hit0.runs_slot.buffer, vk::Buffer::from_raw(100));
+
+        // Every one of the 16 rotating ranges hits without allocating or evicting.
+        for i in [0u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            let hit = cache
+                .get_and_touch((i * 4096, 16 * 4096))
+                .expect("cached range must hit");
+            assert_eq!(hit.runs_slot.buffer, vk::Buffer::from_raw(100 + i));
+        }
+
+        // Inserting a 17th range evicts ONLY range 1 (untouched true LRU).
+        let displaced = cache.insert((16 * 4096, 32 * 4096), plan(116, MIB));
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].runs_slot.buffer, vk::Buffer::from_raw(101));
+        assert_eq!(cache.len(), 16);
+        assert_eq!(cache.total_bytes(), 16 * MIB);
+        assert!(cache.get_and_touch((4096, 16 * 4096)).is_none());
+        assert!(cache.get_and_touch((0, 16 * 4096)).is_some());
+        assert!(cache.get_and_touch((16 * 4096, 32 * 4096)).is_some());
+
+        // Re-inserting an existing range replaces its prior plan, updates byte
+        // accounting, and returns the displaced plan for deferred disposal.
+        let replaced = cache.insert((0, 16 * 4096), plan(199, 2 * MIB));
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].runs_slot.buffer, vk::Buffer::from_raw(100));
+        assert_eq!(cache.len(), 16);
+        assert_eq!(cache.total_bytes(), 17 * MIB);
+        assert_eq!(
+            cache
+                .get_and_touch((0, 16 * 4096))
+                .expect("replaced range")
+                .runs_slot
+                .buffer,
+            vk::Buffer::from_raw(199)
+        );
+    }
+
+    #[test]
+    fn partial_scatter_plan_lru_bounds_total_bytes_and_defers_inflight_disposals() {
+        const MIB: u64 = 1 << 20;
+        let mut pools = ResourcePools::new();
+        let mut cache = super::PartialScatterPlanCache::default();
+
+        // Fill with 10 × 2 MiB plans = 20 MiB (exact byte cap).
+        for i in 0..10u64 {
+            let displaced = cache.insert((i * 1024, (i + 1) * 1024), plan(200 + i, 2 * MIB));
+            assert!(displaced.is_empty());
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.total_bytes(), super::PARTIAL_SCATTER_PLAN_MAX_BYTES);
+
+        // Inserting one more 2 MiB plan must evict LRU plan 200 to stay <= 20 MiB.
+        let displaced = cache.insert((10 * 1024, 11 * 1024), plan(210, 2 * MIB));
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].runs_slot.buffer, vk::Buffer::from_raw(200));
+        assert_eq!(cache.total_bytes(), super::PARTIAL_SCATTER_PLAN_MAX_BYTES);
+        for old in displaced {
+            pools.defer_dispose_cached_scatter_plan(old);
+        }
+        assert_eq!(
+            pools.cur_entry_disposals.len(),
+            1,
+            "evicted plan must be parked in cur_entry_disposals, not freed while CB records"
+        );
+
+        // An oversized single plan (> 20 MiB) is not retained and is returned
+        // immediately so the caller still defers its disposal safely.
+        let oversized = cache.insert((99 * 1024, 100 * 1024), plan(299, 24 * MIB));
+        assert_eq!(oversized.len(), 1);
+        assert_eq!(oversized[0].runs_slot.buffer, vk::Buffer::from_raw(299));
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.total_bytes(), super::PARTIAL_SCATTER_PLAN_MAX_BYTES);
+        for old in oversized {
+            pools.defer_dispose_cached_scatter_plan(old);
+        }
+        assert_eq!(pools.cur_entry_disposals.len(), 2);
+
+        // Replacing/dropping a ResidentComputeBuffer defers disposal of its
+        // resident slot, gather_plan, full_scatter_plan, AND all cached partial plans.
+        let resident = super::ResidentComputeBuffer {
+            slot: slot(300, 64 * MIB),
+            span: 64 * MIB,
+            generation: 1,
+            pages: std::sync::Arc::new(Vec::new()),
+            gather_plan: Some(plan(301, MIB)),
+            full_scatter_plan: Some(plan(302, MIB)),
+            partial_scatter_plans: cache,
+            dirty_ranges: Vec::new(),
+            last_touch_ms: 0,
+        };
+        pools.defer_dispose_resident_compute_buffer(resident);
+        // 2 prior displaced + 1 resident slot + 1 gather + 1 full_scatter + 10 partial = 15
+        assert_eq!(pools.cur_entry_disposals.len(), 15);
+
+        // Even with `max_bytes == u64::MAX`, `total_bytes + plan_bytes` overflow
+        // must evict LRU entries instead of saturating and corrupting byte accounting.
+        let mut huge_cap = super::PartialScatterPlanCache::with_limits(4, u64::MAX);
+        assert!(huge_cap.insert((0, 64), plan(400, u64::MAX - 10)).is_empty());
+        assert_eq!(huge_cap.total_bytes(), u64::MAX - 10);
+        let evicted = huge_cap.insert((64, 128), plan(401, 20));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].runs_slot.buffer, vk::Buffer::from_raw(400));
+        assert_eq!(huge_cap.len(), 1);
+        assert_eq!(huge_cap.total_bytes(), 20);
     }
 }
 

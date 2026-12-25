@@ -19,7 +19,8 @@ use super::guest_scatter::{
 use super::guest_scatter::{build_gather_run_tables_bounded, build_run_tables_bounded};
 use super::pools::{
     merge_dirty_range, BufferSlot, CachedScatterDispatch, CachedScatterPlan,
-    ResidentComputeBuffer, ResourcePools, StorageImageKey, StorageImageSlot,
+    PartialScatterPlanCache, ResidentComputeBuffer, ResourcePools, StorageImageKey,
+    StorageImageSlot,
 };
 use super::types::{
     BufferContent, ComputeBufferOutput, ComputeBufferResidency, ComputeBufferResource,
@@ -446,15 +447,14 @@ unsafe fn plan_resident_scatter_ranges(
         }
     }
 
-    // Fast path 2: repeated single sub-range scatter hitting cached `partial_scatter_plan`.
+    // Fast path 2: repeated single sub-range scatter hitting cached `partial_scatter_plans` LRU.
     if can_use_pipe && ranges.len() == 1 {
         let target_range = ranges[0];
         if let Some((runs_buf, dispatches)) = pools
             .compute_buffer_cache
-            .get(&resident_id)
-            .and_then(|e| e.partial_scatter_plan.as_ref())
-            .filter(|(r, _)| *r == target_range)
-            .map(|(_, p)| (p.runs_slot.buffer, p.dispatches.clone()))
+            .get_mut(&resident_id)
+            .and_then(|e| e.partial_scatter_plans.get_and_touch(target_range))
+            .map(|p| (p.runs_slot.buffer, p.dispatches.clone()))
         {
             let sp = scatter_pipe.expect("checked above");
             emit_cached_dispatches(
@@ -510,21 +510,18 @@ unsafe fn plan_resident_scatter_ranges(
                     false,
                     scatter_dispatches,
                 )?;
-                let replaced_plan = if let Some(entry) =
+                let displaced_plans = if let Some(entry) =
                     pools.compute_buffer_cache.get_mut(&resident_id)
                 {
                     if ranges == [(0, span)] {
-                        entry.full_scatter_plan.replace(plan)
+                        entry.full_scatter_plan.replace(plan).into_iter().collect()
                     } else {
-                        entry
-                            .partial_scatter_plan
-                            .replace((ranges[0], plan))
-                            .map(|(_, old)| old)
+                        entry.partial_scatter_plans.insert(ranges[0], plan)
                     }
                 } else {
-                    Some(plan)
+                    vec![plan]
                 };
-                if let Some(old) = replaced_plan {
+                for old in displaced_plans {
                     pools.defer_dispose_cached_scatter_plan(old);
                 }
             } else {
@@ -1064,8 +1061,16 @@ pub(crate) fn derive_prewarm_compute_layout(spirv: &[u32]) -> Option<LayoutKey> 
     let mut bindings = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for idx in 0..MAX_COMPUTE_BUFFER_SLOTS {
-        match spirv_bind::buffer_access(spirv, idx) {
+    const _: () = assert!(
+        spirv_bind::COMPUTE_BUFFER_BINDING_SLOTS >= MAX_COMPUTE_BUFFER_SLOTS as usize
+    );
+    let (buffer_access, _) = spirv_bind::compute_buffer_bindings(spirv);
+    for (idx, access) in buffer_access.into_iter().enumerate() {
+        let idx = idx as u32;
+        if idx >= MAX_COMPUTE_BUFFER_SLOTS {
+            break;
+        }
+        match access {
             Some(BufferAccess::ReadOnly | BufferAccess::Writable) => {
                 if !seen.insert(idx) {
                     return None;
@@ -1638,7 +1643,7 @@ pub(crate) unsafe fn execute_compute_inner(
                                                 pages: std::sync::Arc::clone(&pages_arc),
                                                 gather_plan: None,
                                                 full_scatter_plan: None,
-                                                partial_scatter_plan: None,
+                                                partial_scatter_plans: PartialScatterPlanCache::default(),
                                                 dirty_ranges: Vec::new(),
                                                 last_touch_ms: now_ms,
                                             },
