@@ -4320,6 +4320,11 @@ fn apply_map_family<H: HostMemory + HostOps>(
                     crate::runtime::render_writeback::SettleSite::ChildStamp,
                 );
                 for &object_id in &cmd.object_ids {
+                    crate::runtime::compute_exec::materialize_private_buffers_for_ref(
+                        state,
+                        cmd.task_id,
+                        object_id,
+                    );
                     note_large_synchronized_texture(state, host, cmd.task_id, object_id);
                 }
                 let oid = cmd.object_ids.first().copied().unwrap_or(0);

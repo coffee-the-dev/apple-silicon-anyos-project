@@ -1091,25 +1091,16 @@ pub(crate) fn prewarm_compute_pipeline_from_info<M: HostMemory + HostOps>(
 
 /// Read `len` bytes from a type-1 buffer at `offset` (product + session helpers).
 pub(crate) fn read_buffer_window<M: HostMemory + HostOps>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     buffer_ref: u32,
     offset: u64,
     len: usize,
 ) -> Result<Vec<u8>, ComputeStatus> {
-    // `ref == 0` is the crate-wide unbound sentinel, not object-list index 0 —
-    // every sibling loader guards it and `objects::resolve_descriptor`'s doc says
-    // so. Kept as its own refusal rather than folded into the rungs: "the guest
-    // bound no buffer" and "the guest named a buffer that is not there" are
-    // different statements, and only the second is a resolution failure.
     if buffer_ref == 0 {
         return Err(ComputeStatus::MissingBuffer("compute_buf_win_ref_unbound"));
     }
-    // Every other refusal gets its own name too. This used to call a local
-    // `Option`-returning helper and label all four `compute_buf_win_no_backing` —
-    // the *last* of the four, and so wrong about a ref that names nothing, a ref
-    // holding some other object, and a descriptor that would not read or decode.
     let (base, size) =
         objects::resolve_buffer_span(state, host, task_id, buffer_ref).map_err(|refusal| {
             ComputeStatus::MissingBuffer(match refusal {
@@ -1132,9 +1123,59 @@ pub(crate) fn read_buffer_window<M: HostMemory + HostOps>(
     let gva = base
         .checked_add(offset)
         .ok_or(ComputeStatus::MissingBuffer("compute_buf_win_gva_overflow"))?;
+    materialize_private_buffers_overlapping(state, task_id, base, size);
     crate::runtime::render_writeback::settle_guest_writes(
         crate::runtime::render_writeback::SettleSite::BufferGuestRead,
     );
+    let mut bytes = vec![0u8; len];
+    gva_mem::read_task_gva_by_id(
+        host,
+        &state.tasks,
+        task_id,
+        gva,
+        &mut bytes,
+        state.page_shift,
+    )
+    .map_err(|_| ComputeStatus::GuestIo("compute_buf_win_read"))?;
+    Ok(bytes)
+}
+
+/// Metal-only read-only twin of [`read_buffer_window`] for `&DeviceState`
+/// callers under `backend-metal` (where Vulkan Private residency is inactive).
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+pub(crate) fn read_buffer_window_metal<M: HostMemory + HostOps>(
+    state: &DeviceState,
+    host: &M,
+    task_id: u32,
+    buffer_ref: u32,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, ComputeStatus> {
+    if buffer_ref == 0 {
+        return Err(ComputeStatus::MissingBuffer("compute_buf_win_ref_unbound"));
+    }
+    let (base, size) =
+        objects::resolve_buffer_span(state, host, task_id, buffer_ref).map_err(|refusal| {
+            ComputeStatus::MissingBuffer(match refusal {
+                objects::BufferSpanRefusal::Rung(rung) => {
+                    crate::observe::ladder_slugs!("compute_buf_win")(rung)
+                }
+                objects::BufferSpanRefusal::Decode => {
+                    crate::observe::ladder_slug!("compute_buf_win", desc_decode)
+                }
+                objects::BufferSpanRefusal::NoBacking => "compute_buf_win_no_backing",
+            })
+        })?;
+    if offset
+        .checked_add(len as u64)
+        .map(|e| e > size)
+        .unwrap_or(true)
+    {
+        return Err(ComputeStatus::MissingBuffer("compute_buf_win_oob"));
+    }
+    let gva = base
+        .checked_add(offset)
+        .ok_or(ComputeStatus::MissingBuffer("compute_buf_win_gva_overflow"))?;
     let mut bytes = vec![0u8; len];
     gva_mem::read_task_gva_by_id(
         host,
@@ -1170,6 +1211,261 @@ struct ResolvedComputeBufferBacking {
     size: u64,
     gva: u64,
     want: usize,
+    is_private: bool,
+}
+
+/// Drain lifecycle-retired resident compute buffers (discarding Private
+/// entries without spilling to freed/remapped guest pages).
+pub(crate) fn drain_retired_compute_buffers(state: &mut DeviceState) {
+    #[cfg(feature = "backend-vulkan")]
+    if !state.retired_compute_buffers.is_empty() {
+        let ids = std::mem::take(&mut state.retired_compute_buffers);
+        crate::backend::vulkan::engine::evict_compute_buffers(&ids);
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = state;
+}
+
+/// Notify `state.host_writes` for every Private resident ID in `spilled_ids`
+/// whose GPAs are known in `id_gpas` (preventing stale `gather_witness` /
+/// `gva_store_witness` / Shared `ComputeBufferWitness` vouches on guest pages
+/// written by a Private spill or materialize).
+#[cfg(feature = "backend-vulkan")]
+fn note_spilled_private_host_writes(
+    state: &mut DeviceState,
+    spilled_ids: &[u64],
+    id_gpas: &[(u64, std::sync::Arc<Vec<u64>>)],
+) {
+    if spilled_ids.is_empty() {
+        return;
+    }
+    let mut slices: Vec<&[u64]> = Vec::new();
+    for &rid in spilled_ids {
+        for (id, gpas) in id_gpas {
+            if *id == rid && !gpas.is_empty() {
+                slices.push(gpas.as_slice());
+            }
+        }
+    }
+    if !slices.is_empty() {
+        state.note_host_wrote_page_slices(&slices);
+    }
+}
+
+/// Evict `evicted_ids` from the Vulkan compute buffer cache (spilling any dirty
+/// Private slots to guest RAM) and notify `state.host_writes` for every Private
+/// slot whose guest backing was written.
+#[cfg(feature = "backend-vulkan")]
+fn evict_compute_buffers_spill_and_note(
+    state: &mut DeviceState,
+    evicted_ids: &[u64],
+    evicted_private_gpas: &[(u64, std::sync::Arc<Vec<u64>>)],
+) {
+    if evicted_ids.is_empty() {
+        return;
+    }
+    let spilled = crate::backend::vulkan::engine::evict_compute_buffers_spill(evicted_ids);
+    note_spilled_private_host_writes(state, &spilled, evicted_private_gpas);
+}
+
+#[cfg(feature = "backend-vulkan")]
+fn materialize_private_entries(
+    state: &mut DeviceState,
+    entries: Vec<(u64, std::sync::Arc<Vec<u64>>)>,
+    decline_site: &'static str,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let ids: Vec<u64> = entries.iter().map(|(id, _)| *id).collect();
+    let (spilled, res) = crate::backend::vulkan::engine::materialize_private_compute_buffers(&ids);
+    note_spilled_private_host_writes(state, &spilled, &entries);
+    if let Err(e) = res {
+        crate::observe::Emit::decline(decline_site, &e).fail_once(0);
+    }
+}
+
+/// Materialize any live `MTLStorageModePrivate` resident compute buffer in
+/// `task_id` overlapping `[gva, gva + len)` into its guest transfer window
+/// without evicting its `DEVICE_LOCAL` slot, notifying `state.host_writes`
+/// whenever dirty Private bytes are spilled to guest RAM. O(1) no-op when no
+/// Private residents exist.
+pub(crate) fn materialize_private_buffers_overlapping(
+    state: &mut DeviceState,
+    task_id: u32,
+    gva: u64,
+    len: u64,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        if !state.compute_buffer_witness.has_private_entries() || len == 0 {
+            return;
+        }
+        let entries = state
+            .compute_buffer_witness
+            .private_residents_overlapping_with_gpas(task_id, gva, len);
+        materialize_private_entries(state, entries, "compute_private_materialize");
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = (state, task_id, gva, len);
+}
+
+/// Materialize any live `MTLStorageModePrivate` resident compute buffer bound
+/// to `(task_id, buffer_ref)` into its guest transfer window without evicting
+/// its `DEVICE_LOCAL` slot, notifying `state.host_writes` whenever dirty
+/// Private bytes are spilled to guest RAM. O(1) no-op when no Private
+/// residents exist.
+pub(crate) fn materialize_private_buffers_for_ref(
+    state: &mut DeviceState,
+    task_id: u32,
+    buffer_ref: u32,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        if !state.compute_buffer_witness.has_private_entries() || buffer_ref == 0 {
+            return;
+        }
+        let entries = state
+            .compute_buffer_witness
+            .private_residents_for_ref_with_gpas(task_id, buffer_ref);
+        materialize_private_entries(state, entries, "compute_private_materialize_ref");
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = (state, task_id, buffer_ref);
+}
+
+/// Materialize any live `MTLStorageModePrivate` resident compute buffer in
+/// `task_id` matching `buffer_ref` OR overlapping `[gva, gva + len)` without
+/// evicting its `DEVICE_LOCAL` slot, notifying `state.host_writes` whenever
+/// dirty Private bytes are spilled to guest RAM.
+#[cfg(feature = "backend-vulkan")]
+pub(crate) fn materialize_private_buffers_for_ref_or_overlapping(
+    state: &mut DeviceState,
+    task_id: u32,
+    buffer_ref: u32,
+    gva: u64,
+    len: u64,
+) {
+    if !state.compute_buffer_witness.has_private_entries() || (buffer_ref == 0 && len == 0) {
+        return;
+    }
+    let entries = state
+        .compute_buffer_witness
+        .private_residents_matching_with_gpas(task_id, buffer_ref, gva, len);
+    materialize_private_entries(state, entries, "compute_private_materialize_match");
+}
+
+/// Demote any live `MTLStorageModePrivate` resident compute buffer (populated
+/// or unpopulated) matching `(task_id, buffer_ref)` or overlapping
+/// `[base_gva, base_gva + size)` out of Private residency (optionally spilling
+/// its `DEVICE_LOCAL` bytes to guest RAM first and notifying `state.host_writes`)
+/// and mark it guest-backed so the next compute enrollment reloads it.
+///
+/// Only touches witness state when a Private entry actually matches (safe to
+/// call from paths that may handle either Shared or Private buffers).
+pub(crate) fn demote_live_private_buffers_to_guest(
+    state: &mut DeviceState,
+    task_id: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    size: u64,
+    spill_before_evict: bool,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    demote_live_private_buffers_to_guest_except(
+        state,
+        task_id,
+        buffer_ref,
+        base_gva,
+        size,
+        spill_before_evict,
+        &[],
+    );
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = (state, task_id, buffer_ref, base_gva, size, spill_before_evict);
+}
+
+#[cfg(feature = "backend-vulkan")]
+fn demote_live_private_buffers_to_guest_except(
+    state: &mut DeviceState,
+    task_id: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    size: u64,
+    spill_before_evict: bool,
+    pinned: &[crate::runtime::compute_buffer_witness::PinnedResident],
+) {
+    drain_retired_compute_buffers(state);
+    if !state.compute_buffer_witness.has_private_entries() {
+        return;
+    }
+    if !state
+        .compute_buffer_witness
+        .has_any_private_matching(task_id, buffer_ref, base_gva, size)
+    {
+        return;
+    }
+    let demoted = state
+        .compute_buffer_witness
+        .demote_private_overlapping_except(task_id, buffer_ref, base_gva, size, pinned);
+    if !demoted.is_empty() {
+        let ids: Vec<u64> = demoted.iter().map(|(id, _)| *id).collect();
+        if spill_before_evict {
+            evict_compute_buffers_spill_and_note(state, &ids, &demoted);
+        } else {
+            crate::backend::vulkan::engine::evict_compute_buffers(&ids);
+        }
+    }
+}
+
+/// Record that a `MTLStorageModePrivate` buffer's guest transfer window was
+/// written directly (e.g. by a pre-enroll blit or guest-backed fallback) so
+/// its next compute enrollment gathers from guest RAM once instead of
+/// zero-filling.
+pub(crate) fn note_private_buffer_guest_written(
+    state: &mut DeviceState,
+    task_id: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    size: u64,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        state
+            .compute_buffer_witness
+            .note_private_guest_written(task_id, buffer_ref, base_gva, size);
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = (state, task_id, buffer_ref, base_gva, size);
+}
+
+/// If `(task_id, buffer_ref)` decodes to a `MTLStorageModePrivate` buffer,
+/// record its guest transfer window as written so any subsequent compute
+/// enrollment gathers from guest RAM instead of zero-filling.
+pub(crate) fn note_if_private_buffer_guest_written<M: HostMemory>(
+    state: &mut DeviceState,
+    host: &M,
+    task_id: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    size: u64,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        if let Ok((_entry, desc_bytes)) =
+            objects::resolve_descriptor(state, host, task_id, buffer_ref, &[OBJECT_TYPE_BUFFER])
+        {
+            if let Ok(desc) =
+                crate::runtime::decode::resource::decode_buffer_descriptor(&desc_bytes)
+            {
+                if desc.is_private() {
+                    note_private_buffer_guest_written(state, task_id, buffer_ref, base_gva, size);
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = (state, host, task_id, buffer_ref, base_gva, size);
 }
 
 fn resolve_compute_buffer_backing<M: HostMemory + HostOps>(
@@ -1252,24 +1548,51 @@ fn resolve_compute_buffer_backing<M: HostMemory + HostOps>(
         size,
         gva,
         want,
+        is_private: desc.is_private(),
     })
 }
 
 pub(crate) fn stage_buffer<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &M,
+    task_id: u32,
+    bind: &ComputeBufferBind,
+) -> Result<StagedBuffer, ComputeStatus> {
+    let backing = resolve_compute_buffer_backing(state, host, task_id, bind)?;
+    materialize_private_buffers_overlapping(state, task_id, backing.base_gva, backing.size);
+    crate::runtime::render_writeback::settle_guest_writes(
+        crate::runtime::render_writeback::SettleSite::BufferGuestRead,
+    );
+    stage_buffer_bytes(state, host, task_id, bind, backing)
+}
+
+/// Metal-only read-only twin of [`stage_buffer`] for `&DeviceState` callers
+/// under `backend-metal` (where Vulkan Private residency is inactive).
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+pub(crate) fn stage_buffer_metal<M: HostMemory + HostOps>(
     state: &DeviceState,
     host: &M,
     task_id: u32,
     bind: &ComputeBufferBind,
+) -> Result<StagedBuffer, ComputeStatus> {
+    let backing = resolve_compute_buffer_backing(state, host, task_id, bind)?;
+    stage_buffer_bytes(state, host, task_id, bind, backing)
+}
+
+fn stage_buffer_bytes<M: HostMemory + HostOps>(
+    state: &DeviceState,
+    host: &M,
+    task_id: u32,
+    bind: &ComputeBufferBind,
+    backing: ResolvedComputeBufferBacking,
 ) -> Result<StagedBuffer, ComputeStatus> {
     let ResolvedComputeBufferBacking {
         base_gva,
         size,
         gva,
         want,
-    } = resolve_compute_buffer_backing(state, host, task_id, bind)?;
-    crate::runtime::render_writeback::settle_guest_writes(
-        crate::runtime::render_writeback::SettleSite::BufferGuestRead,
-    );
+        is_private: _,
+    } = backing;
     let mut bytes = vec![0u8; want];
     if let Err(e) = gva_mem::read_task_gva_by_id(
         host,
@@ -1320,6 +1643,7 @@ struct ResolvedComputeBind {
     offset: u64,
     span: u64,
     writable: bool,
+    is_private: bool,
     source_index: usize,
 }
 
@@ -1334,7 +1658,46 @@ struct CoalescedBufferWindow {
     alloc_size: u64,
     start_offset: u64,
     span: u64,
+    is_private: bool,
     members: Vec<ResolvedComputeBind>,
+}
+
+/// Determine whether a coalesced compute buffer window is eligible for
+/// `MTLStorageModePrivate` pure `DEVICE_LOCAL` residency in the current
+/// dispatch.
+///
+/// Rejects the window if ANY binding in `resolved_binds` sharing its
+/// `buffer_ref` or overlapping its GVA span `[base_gva, base_gva + alloc_size)`:
+/// - is non-Private,
+/// - has a different `(base_gva, alloc_size)` (partial GVA overlap between two
+///   distinct buffers must NOT let one enroll in Rail 0 while the other falls
+///   back to guest RAM or evicts the pinned slot mid-dispatch), or
+/// - uses an unaligned `offset`.
+#[cfg(feature = "backend-vulkan")]
+fn is_private_window_eligible(
+    win: &CoalescedBufferWindow,
+    resolved_binds: &[ResolvedComputeBind],
+    offset_align: u64,
+    max_storage_range: u64,
+) -> bool {
+    let win_end = win.base_gva.saturating_add(win.alloc_size);
+    win.is_private
+        && win.alloc_size > 0
+        && win.alloc_size
+            <= crate::runtime::compute_buffer_witness::COMPUTE_RESIDENT_MAX_ENTRY_BYTES
+        && win.alloc_size <= max_storage_range
+        && resolved_binds
+            .iter()
+            .filter(|b| {
+                let b_end = b.base_gva.saturating_add(b.alloc_size);
+                b.buffer_ref == win.buffer_ref || (b.base_gva < win_end && win.base_gva < b_end)
+            })
+            .all(|b| {
+                b.is_private
+                    && b.base_gva == win.base_gva
+                    && b.alloc_size == win.alloc_size
+                    && b.offset.is_multiple_of(offset_align)
+            })
 }
 
 /// Merge overlapping bindings of the same guest `buffer_ref` into one backing
@@ -1393,6 +1756,7 @@ fn coalesce_compute_buffer_windows(
                     alloc_size: member.alloc_size,
                     start_offset: member.offset,
                     span: member.span,
+                    is_private: member.is_private,
                     members: vec![member],
                 });
             }
@@ -4348,6 +4712,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
                     offset: b.offset,
                     span,
                     writable: *writable,
+                    is_private: backing.is_private,
                     source_index: *src_idx,
                 });
             }
@@ -4384,6 +4749,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     let mut writable_resident_entries: Vec<(u64, std::sync::Arc<Vec<u64>>)> = Vec::new();
     let mut pinned_residents: Vec<crate::runtime::compute_buffer_witness::PinnedResident> =
         Vec::new();
+    let mut private_resident_ids: Vec<u64> = Vec::new();
     let mut needs_pre_dispatch_flush = false;
     let mut unknown_written_pages = false;
     let page_shift = state.page_shift;
@@ -4397,6 +4763,151 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         harvest_ok,
     );
     for win in coalesced_windows {
+        if is_private_window_eligible(&win, &resolved_binds, offset_align, max_storage_range) {
+            if let Some(full_resolved) = crate::runtime::draw::resolve_bound_buffer_runs(
+                state,
+                host,
+                task_id,
+                win.buffer_ref,
+                win.base_gva,
+                0,
+                win.alloc_size,
+                None,
+            ) {
+                if let Some(outcome) = state.compute_buffer_witness.observe_private_buffer(
+                    crate::runtime::compute_buffer_witness::ObservePrivateParams {
+                        task_id,
+                        buffer_ref: win.buffer_ref,
+                        base_gva: win.base_gva,
+                        alloc_size: win.alloc_size,
+                        page_shift,
+                        gpas: &full_resolved.gpas,
+                        source: &full_resolved.source,
+                        segment_id,
+                        pinned: &pinned_residents,
+                    },
+                ) {
+                    if !outcome.evicted_ids.is_empty() {
+                        if dirty_epoch_base.is_some() {
+                            if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+                                crate::observe::Emit::decline("compute_evict_dirty_flush", &e)
+                                    .fail_once(0);
+                            }
+                            *dirty_epoch_base = None;
+                        }
+                        evict_compute_buffers_spill_and_note(
+                            state,
+                            &outcome.evicted_ids,
+                            &outcome.evicted_private_gpas,
+                        );
+                    }
+                    for tok in outcome.retired_tokens {
+                        host.untrack_guest_writes(tok);
+                    }
+                    if !pinned_residents
+                        .iter()
+                        .any(|pin| pin.resident_id == outcome.resident_id)
+                    {
+                        pinned_residents.push(
+                            crate::runtime::compute_buffer_witness::PinnedResident {
+                                resident_id: outcome.resident_id,
+                                generation: outcome.generation,
+                                base_generation: outcome.base_generation,
+                                vouched: outcome.vouched,
+                                patch_runs: outcome.patch_runs.clone(),
+                            },
+                        );
+                    }
+                    // Reloading from guest RAM after a pre-enroll blit or spill
+                    // must observe any deferred intra-segment Shared writes first.
+                    if matches!(
+                        outcome.private_init,
+                        Some(vk_engine::PrivateBufferInit::GatherFromGuest)
+                    ) {
+                        if let Some(base_epoch) = *dirty_epoch_base {
+                            if state
+                                .host_writes
+                                .wrote_any_since(base_epoch, &outcome.resident_gpas)
+                                .wrote()
+                            {
+                                needs_pre_dispatch_flush = true;
+                            }
+                        }
+                    }
+                    if !private_resident_ids.contains(&outcome.resident_id) {
+                        private_resident_ids.push(outcome.resident_id);
+                    }
+                    let residency = ComputeBufferResidency {
+                        resident_id: outcome.resident_id,
+                        generation: outcome.generation,
+                        base_generation: outcome.base_generation,
+                        vouched: outcome.vouched,
+                        patch_runs: outcome.patch_runs,
+                        private_init: outcome.private_init,
+                    };
+                    for member in &win.members {
+                        storage_buffers.push(
+                            ComputeBufferResource::from_guest_runs(
+                                member.binding,
+                                outcome.resident_source.clone(),
+                                member.offset,
+                                member.span,
+                                member.writable,
+                            )
+                            .with_residency(residency.clone()),
+                        );
+                    }
+                    // Private resident writes stay purely DEVICE_LOCAL: ZERO
+                    // `HostWrites` HashMap inserts and ZERO guest-RAM scatter!
+                    continue;
+                }
+            }
+            // Private buffer could not enroll (e.g. pinned budget full or
+            // guest backing unmappable): spill & demote any non-pinned Private
+            // resident so the legacy fallback below reads coherent guest RAM
+            // without ever evicting a slot already pinned in this dispatch.
+            demote_live_private_buffers_to_guest_except(
+                state,
+                task_id,
+                win.buffer_ref,
+                win.base_gva,
+                win.alloc_size,
+                true,
+                &pinned_residents,
+            );
+            if win.members.iter().any(|m| m.writable) {
+                note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    win.buffer_ref,
+                    win.base_gva,
+                    win.alloc_size,
+                );
+            }
+        } else if win.is_private {
+            // Ineligible Private buffer (e.g. unaligned offset, partial GVA
+            // overlap, or > 2 GiB): materialize & demote any non-pinned live
+            // Private resident to guest RAM before taking the legacy fallback.
+            demote_live_private_buffers_to_guest_except(
+                state,
+                task_id,
+                win.buffer_ref,
+                win.base_gva,
+                win.alloc_size,
+                true,
+                &pinned_residents,
+            );
+            if win.members.iter().any(|m| m.writable) {
+                note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    win.buffer_ref,
+                    win.base_gva,
+                    win.alloc_size,
+                );
+            }
+        }
+
         let cap = (win.start_offset.saturating_add(win.span) < win.alloc_size).then_some(win.span);
         if let Some(resolved) = crate::runtime::draw::resolve_bound_buffer_runs(
             state,
@@ -4438,11 +4949,12 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             let is_single_run = resolved.source.pages.as_deref().is_some_and(|p| {
                 p.len() == 1 && p[0].window_offset == 0 && p[0].guest.requested() == win.span
             });
-            let observe = if resolved
-                .source
-                .pages
-                .as_deref()
-                .is_some_and(|p| !p.is_empty())
+            let observe = if !win.is_private
+                && resolved
+                    .source
+                    .pages
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty())
             {
                 state.compute_buffer_witness.observe_window(
                     host,
@@ -4476,7 +4988,11 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
                         }
                         *dirty_epoch_base = None;
                     }
-                    vk_engine::evict_compute_buffers(&outcome.evicted_ids);
+                    evict_compute_buffers_spill_and_note(
+                        state,
+                        &outcome.evicted_ids,
+                        &outcome.evicted_private_gpas,
+                    );
                 }
                 for tok in outcome.retired_tokens {
                     host.untrack_guest_writes(tok);
@@ -4510,6 +5026,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
                     base_generation: outcome.base_generation,
                     vouched: outcome.vouched,
                     patch_runs: outcome.patch_runs,
+                    private_init: None,
                 };
                 for member in &win.members {
                     storage_buffers.push(
@@ -5058,10 +5575,14 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     // disjoint UI/sampled textures keep their `gather_witness` and
     // `gva_store_witness` vouches intact.
     let epoch_before = state.host_writes.epoch();
-    let has_writable_guest_runs = req
-        .storage_buffers
-        .iter()
-        .any(|b| b.writable && matches!(b.content, vk_engine::BufferContent::GuestRuns(_)));
+    // Private resident buffers stay purely `DEVICE_LOCAL` and never scatter to
+    // guest RAM on dispatch, so exclude them from `HostWrites` invalidation and
+    // intra-segment dirty-epoch tracking.
+    let has_writable_guest_runs = req.storage_buffers.iter().any(|b| {
+        b.writable
+            && matches!(b.content, vk_engine::BufferContent::GuestRuns(_))
+            && b.residency.as_ref().is_none_or(|r| r.private_init.is_none())
+    });
     if has_writable_guest_runs {
         if unknown_written_pages || written_guest_page_ranges.is_empty() {
             state.note_host_wrote_guest_ram();
@@ -5101,6 +5622,12 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             storage_count
         ));
         return ComputeStatus::MetalFailed("compute_vk_readback_count");
+    }
+    // Commit Private resident population only after `execute_compute_request`
+    // succeeded so an aborted/failed pre-submit dispatch never loses a pending
+    // `GatherFromGuest` reload.
+    for rid in private_resident_ids {
+        state.compute_buffer_witness.note_private_populated(rid);
     }
     // Track deferred dirty window across dispatches in this segment.
     if defer_scatter && has_writable_guest_runs {

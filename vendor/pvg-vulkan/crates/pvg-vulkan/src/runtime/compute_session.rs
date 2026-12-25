@@ -159,7 +159,7 @@ impl ComputeSession {
                 let end = offset.checked_add(4).ok_or(ComputeStatus::MissingBuffer(
                     "compute_control_cond_offset_overflow",
                 ))?;
-                let bytes = compute_exec::read_buffer_window(
+                let bytes = compute_exec::read_buffer_window_metal(
                     state,
                     host,
                     task_id,

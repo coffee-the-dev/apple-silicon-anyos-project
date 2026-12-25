@@ -593,7 +593,7 @@ fn index_load_failures_report_the_specific_reason() {
     // The Vulkan indexed-draw path collapsed eleven distinct load failures into
     // one `index_buffer_miss`; each now names the failing check so a boot log
     // says *which* one fired.
-    let state = DeviceState::new(DeviceId(1), PAGE_SHIFT_X86);
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_X86);
     let host = FakeHost::new();
 
     // Unsupported MTLIndexType (only 0=u16 / 1=u32 exist).
@@ -605,7 +605,7 @@ fn index_load_failures_report_the_specific_reason() {
         index_buffer_offset: 0,
     };
     assert_eq!(
-        load_index_bytes_reason(&state, &host, 4, &bad_type),
+        load_index_bytes_reason(&mut state, &host, 4, &bad_type),
         Err(IndexLoadReason::TypeUnsupported)
     );
 
@@ -619,7 +619,7 @@ fn index_load_failures_report_the_specific_reason() {
         index_buffer_offset: 0,
     };
     assert_eq!(
-        load_index_bytes_reason(&state, &host, 4, &unresolved),
+        load_index_bytes_reason(&mut state, &host, 4, &unresolved),
         Err(IndexLoadReason::EntryMissing)
     );
 }
@@ -6275,7 +6275,7 @@ fn load_buffer_texture_rgba_reads_only_texture_span_from_large_buffer() {
             swizzle: None,
         },
     };
-    let (w, h, rgba) = load_buffer_texture_rgba(&state, &host, 1, tex_ref, &bt)
+    let (w, h, rgba) = load_buffer_texture_rgba(&mut state, &host, 1, tex_ref, &bt)
         .expect("bounded span read must succeed without touching unmapped buffer tail");
     assert_eq!((w, h), (2, 2));
     assert_eq!(&rgba[..4], &[0x30, 0x20, 0x10, 0xff]);

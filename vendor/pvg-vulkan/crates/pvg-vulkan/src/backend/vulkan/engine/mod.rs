@@ -62,6 +62,7 @@ pub use types::viewport_slot_count;
 pub use types::{
     BlendFactor, BlendOp, BlendStateResource, BufferContent, ColorWriteMask,
     ComputeBufferResidency, ComputeBufferResource, ComputeOutput, ComputeRequest,
+    PrivateBufferInit,
     ComputeResidentSampleBind, ComputeSampledImageResource, ComputeStorageImageResource,
     ComputeStorageResidency, CullMode, DepthClipMode, DepthState,
     DrawError, DrawOutput, DrawRequest, FillMode, GuestRun, GuestRunSource, IndexType,
@@ -1201,9 +1202,13 @@ pub fn flush_dirty_compute_buffers() -> Result<(), DrawError> {
     unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
 }
 
-/// Evict retired resident compute buffer IDs from the Vulkan engine cache.
-/// Any evicted buffer that still holds unscattered GPU writes is flushed to
-/// guest RAM first so eviction can never drop guest-visible writes.
+/// Evict lifecycle-retired resident compute buffer IDs from the Vulkan engine
+/// cache (`DeleteResource`, `DeleteTask`, `UnmapMemory`, `MapMemory2`,
+/// `ReplacePhysical`, `SetObjectList`, device reset).
+///
+/// Any evicted Shared buffer that still holds unscattered GPU writes is flushed
+/// to guest RAM first. `MTLStorageModePrivate` entries are **discarded without
+/// spilling** because their guest pages may already be freed or remapped.
 pub fn evict_compute_buffers(ids: &[u64]) {
     if ids.is_empty() {
         return;
@@ -1218,13 +1223,13 @@ pub fn evict_compute_buffers(ids: &[u64]) {
     let Some(ctx) = owner.ctx.as_ref() else {
         return;
     };
-    let any_dirty = ids.iter().any(|id| {
+    let any_dirty_shared = ids.iter().any(|id| {
         pools
             .compute_buffer_cache
             .get(id)
-            .is_some_and(|e| !e.dirty_ranges.is_empty())
+            .is_some_and(|e| !e.is_private && !e.dirty_ranges.is_empty())
     });
-    if any_dirty {
+    if any_dirty_shared {
         if let Err(e) =
             unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
         {
@@ -1238,6 +1243,268 @@ pub fn evict_compute_buffers(ids: &[u64]) {
                 .saturating_sub(entry.span);
             unsafe { pools.dispose_resident_compute_buffer(&ctx.device, entry) };
         }
+    }
+}
+
+/// Evict live resident compute buffer IDs displaced by residency cap pressure
+/// (LRU byte/entry budget or overlap replacement).
+///
+/// Any dirty Shared buffer is flushed first AND any dirty `MTLStorageModePrivate`
+/// buffer is **spilled to its guest transfer window** before its `DEVICE_LOCAL`
+/// slot is disposed, guaranteeing zero silent data loss on cap eviction.
+/// Returns the Private resident IDs whose guest transfer windows were written
+/// (or attempted, fail-closed on error) so the runtime can notify `HostWrites`.
+pub fn evict_compute_buffers_spill(ids: &[u64]) -> Vec<u64> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Vec::new();
+    };
+    let any_dirty_shared = ids.iter().any(|id| {
+        pools
+            .compute_buffer_cache
+            .get(id)
+            .is_some_and(|e| !e.is_private && !e.dirty_ranges.is_empty())
+    });
+    if any_dirty_shared {
+        if let Err(e) =
+            unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
+        {
+            crate::observe::Emit::decline("vk_compute_buffer_evict_flush", &e).fail_once(0);
+        }
+    }
+    let (spilled, spill_res) = unsafe {
+        exec_compute::materialize_private_compute_buffers_inner(ctx, pools, counters, ids)
+    };
+    if let Err(e) = spill_res {
+        crate::observe::Emit::decline("vk_compute_buffer_evict_spill", &e).fail_once(0);
+    }
+    for &id in ids {
+        if let Some(entry) = pools.compute_buffer_cache.remove(&id) {
+            pools.compute_buffer_cache_bytes = pools
+                .compute_buffer_cache_bytes
+                .saturating_sub(entry.span);
+            unsafe { pools.dispose_resident_compute_buffer(&ctx.device, entry) };
+        }
+    }
+    spilled
+}
+
+/// Materialize dirty `MTLStorageModePrivate` resident compute buffers into
+/// their guest transfer windows without evicting their `DEVICE_LOCAL` slots
+/// (for non-compute read-only consumers such as render passes, indirect args,
+/// `copyFromBuffer:toTexture:`, or `SynchronizeResources`).
+///
+/// Returns `(attempted_spilled_ids, result)` so the runtime can notify
+/// `HostWrites` whenever dirty Private bytes were written to guest RAM.
+pub fn materialize_private_compute_buffers(ids: &[u64]) -> (Vec<u64>, Result<(), DrawError>) {
+    if ids.is_empty() {
+        return (Vec::new(), Ok(()));
+    }
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return (Vec::new(), Ok(()));
+    };
+    unsafe { exec_compute::materialize_private_compute_buffers_inner(ctx, pools, counters, ids) }
+}
+
+/// Fill `[offset .. offset + len)` of a live Private `DEVICE_LOCAL` compute
+/// buffer with repeating byte `value` directly on GPU.
+pub fn blit_fill_compute_buffer(
+    resident_id: u64,
+    offset: u64,
+    len: u64,
+    value: u8,
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_fill_compute_buffer_inner(
+            ctx,
+            pools,
+            counters,
+            resident_id,
+            offset,
+            len,
+            value,
+        )
+    }
+}
+
+/// Fill `[offset .. offset + len)` of a live Private `DEVICE_LOCAL` compute
+/// buffer with repeating 32-bit pattern `pattern` directly on GPU.
+pub fn blit_fill_compute_buffer_pattern4(
+    resident_id: u64,
+    offset: u64,
+    len: u64,
+    pattern: u32,
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_fill_compute_buffer_pattern4_inner(
+            ctx,
+            pools,
+            counters,
+            resident_id,
+            offset,
+            len,
+            pattern,
+        )
+    }
+}
+
+/// GPU-to-GPU copy between two live Private `DEVICE_LOCAL` compute buffers.
+pub fn blit_copy_compute_buffer_to_buffer(
+    src_id: u64,
+    src_offset: u64,
+    dst_id: u64,
+    dst_offset: u64,
+    size: u64,
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_copy_compute_buffer_to_buffer_inner(
+            ctx, pools, counters, src_id, src_offset, dst_id, dst_offset, size,
+        )
+    }
+}
+
+/// Upload `size` bytes from guest RAM (`src`) into a live Private `DEVICE_LOCAL`
+/// compute buffer (`Shared -> Private` blit).
+pub fn blit_upload_to_compute_buffer_runs(
+    dst_id: u64,
+    dst_offset: u64,
+    size: u64,
+    src: &GuestRunSource,
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_upload_to_compute_buffer_runs_inner(
+            ctx, pools, counters, dst_id, dst_offset, size, src,
+        )
+    }
+}
+
+/// Upload raw CPU bytes into a live Private `DEVICE_LOCAL` compute buffer
+/// (`Shared -> Private` fallback when guest-run mapping is unavailable).
+pub fn blit_upload_to_compute_buffer_bytes(
+    dst_id: u64,
+    dst_offset: u64,
+    bytes: &[u8],
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_upload_to_compute_buffer_bytes_inner(
+            ctx, pools, counters, dst_id, dst_offset, bytes,
+        )
+    }
+}
+
+/// Download `size` bytes from a live Private `DEVICE_LOCAL` compute buffer into
+/// guest RAM (`dst`) with CPU visibility (`Private -> Shared` blit).
+pub fn blit_download_from_compute_buffer_runs(
+    src_id: u64,
+    src_offset: u64,
+    size: u64,
+    dst: &GuestRunSource,
+) -> Result<bool, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(false);
+    };
+    unsafe {
+        exec_compute::blit_download_from_compute_buffer_runs_inner(
+            ctx, pools, counters, src_id, src_offset, size, dst,
+        )
+    }
+}
+
+/// Download `size` bytes from a live Private `DEVICE_LOCAL` compute buffer into
+/// a `Vec<u8>` (`Private -> Shared` fallback when guest-run mapping is
+/// unavailable).
+pub fn blit_download_from_compute_buffer_bytes(
+    src_id: u64,
+    src_offset: u64,
+    size: u64,
+) -> Result<Option<Vec<u8>>, DrawError> {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return Ok(None);
+    };
+    unsafe {
+        exec_compute::blit_download_from_compute_buffer_bytes_inner(
+            ctx, pools, counters, src_id, src_offset, size,
+        )
     }
 }
 

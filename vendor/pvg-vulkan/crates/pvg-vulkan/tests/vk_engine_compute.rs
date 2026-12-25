@@ -2081,3 +2081,272 @@ fn compute_inc_ssbo_guest_runs_scatters_into_scattered_backing_without_vec_readb
         assert_eq!(got, 11.0 + (n / 2 + i) as f32, "slab_b[{i}]");
     }
 }
+
+/// End-to-end GPU test of `MTLStorageModePrivate` pure `DEVICE_LOCAL` compute
+/// buffer residency:
+/// 1. Cold `ZeroFill` + multi-dispatch compute (0 gathers, 0 scatters, guest
+///    backing untouched while resident, values preserved across dispatches).
+/// 2. GPU `blit_fill_compute_buffer` (aligned + unaligned) &
+///    `blit_fill_compute_buffer_pattern4` -> compute increment.
+/// 3. `Shared -> Private` upload, `Private -> Private` copy, and
+///    `Private -> Shared` CPU-visible readback.
+/// 4. Cap-pressure `evict_compute_buffers_spill` -> exact bytes spilled to
+///    guest backing -> re-enroll with `GatherFromGuest` -> compute verify ->
+///    lifecycle `evict_compute_buffers` discard without touching guest RAM.
+#[test]
+fn private_compute_buffer_multi_dispatch_blit_and_spill_roundtrip() {
+    let _g = engine_test_session();
+    let Some(words) = inc_comp_spirv() else {
+        return;
+    };
+
+    let n = 64usize;
+    let total_bytes = (n * 4) as u64;
+    // Pre-poison guest RAM with 0xCC so any unintended scatter or gather is caught immediately!
+    let mut backing_a = vec![0xCCu8; total_bytes as usize];
+    let mut backing_b = vec![0xDDu8; total_bytes as usize];
+    let src_a = engine::GuestRunSource {
+        runs: std::sync::Arc::new(vec![engine::GuestRun {
+            host_ptr: backing_a.as_mut_ptr() as usize,
+            len: total_bytes,
+        }]),
+        total_len: total_bytes,
+        row_length_texels: 0,
+        pages: None,
+    };
+    let src_b = engine::GuestRunSource {
+        runs: std::sync::Arc::new(vec![engine::GuestRun {
+            host_ptr: backing_b.as_mut_ptr() as usize,
+            len: total_bytes,
+        }]),
+        total_len: total_bytes,
+        row_length_texels: 0,
+        pages: None,
+    };
+
+    // 1. Cold enroll with `ZeroFill`: 0.0 -> +1.0 -> +1.0 = 2.0 in DEVICE_LOCAL,
+    //    while guest backing stays 0xCC (ZERO gather, ZERO scatter!).
+    let res_cold = engine::ComputeBufferResidency {
+        resident_id: 7001,
+        generation: 1,
+        base_generation: 0,
+        vouched: false,
+        patch_runs: None,
+        private_init: Some(engine::PrivateBufferInit::ZeroFill),
+    };
+    let req1 = ComputeRequest {
+        spirv: words.clone(),
+        entry: "main".into(),
+        grid: [1, 1, 1],
+        storage_buffers: vec![ComputeBufferResource::from_guest_runs(
+            0,
+            src_a.clone(),
+            0,
+            total_bytes,
+            true,
+        )
+        .with_residency(res_cold)],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+        defer_scatter: false,
+    };
+    let Some(out1) = engine_or_skip("private_cold_zero_fill", &req1) else {
+        return;
+    };
+    assert!(out1.buffers.is_empty());
+    assert_eq!(out1.buffers_landed_in_guest, vec![0]);
+    assert!(
+        !engine::guest_writes_outstanding(),
+        "private-only dispatch must not arm COMPUTE_DIRTY_DEBT"
+    );
+
+    let res_hit = engine::ComputeBufferResidency {
+        resident_id: 7001,
+        generation: 1,
+        base_generation: 1,
+        vouched: true,
+        patch_runs: None,
+        private_init: Some(engine::PrivateBufferInit::ZeroFill),
+    };
+    let req2 = ComputeRequest {
+        spirv: words.clone(),
+        entry: "main".into(),
+        grid: [1, 1, 1],
+        storage_buffers: vec![ComputeBufferResource::from_guest_runs(
+            0,
+            src_a.clone(),
+            0,
+            total_bytes,
+            true,
+        )
+        .with_residency(res_hit.clone())],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+        defer_scatter: false,
+    };
+    let out2 = engine::execute_compute_request(&req2).expect("second private dispatch");
+    assert_eq!(out2.buffers_landed_in_guest, vec![0]);
+
+    // Verify Private -> Shared readback sees 2.0f32 everywhere AND backing_a was never scattered to!
+    let rb = engine::blit_download_from_compute_buffer_bytes(7001, 0, total_bytes)
+        .expect("download")
+        .expect("resident 7001 present");
+    for (i, chunk) in rb.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert_eq!(v, 2.0, "after two inc dispatches on ZeroFill private buf[{i}]");
+    }
+    assert!(
+        backing_a.iter().all(|&b| b == 0xCC),
+        "private compute dispatches must never scatter to guest RAM"
+    );
+
+    // 2. Blit `fillBufferPattern4` (10.0f32) -> compute inc -> readback 11.0f32;
+    //    also test unaligned byte fill on tail bytes.
+    let ten_bits = 10.0f32.to_bits();
+    assert!(
+        engine::blit_fill_compute_buffer_pattern4(7001, 0, total_bytes, ten_bits)
+            .expect("pattern4 fill")
+    );
+    let _ = engine::execute_compute_request(&req2).expect("inc after pattern4 fill");
+    let rb2 = engine::blit_download_from_compute_buffer_bytes(7001, 0, total_bytes)
+        .expect("download after fill")
+        .expect("present");
+    for (i, chunk) in rb2.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert_eq!(v, 11.0, "after pattern4(10.0) + inc[{i}]");
+    }
+    assert!(engine::blit_fill_compute_buffer(7001, 1, 6, 0xAB).expect("unaligned byte fill"));
+    let unaligned_rb = engine::blit_download_from_compute_buffer_bytes(7001, 0, 8)
+        .expect("download unaligned")
+        .expect("present");
+    assert_eq!(&unaligned_rb[1..7], &[0xAB; 6]);
+
+    // 3. Shared -> Private upload into 7001, enroll Private 7002, Private -> Private copy,
+    //    and Private -> Shared readback into a host-visible Shared buffer.
+    let shared_src: Vec<u8> = (0..n).flat_map(|i| (100.0f32 + i as f32).to_le_bytes()).collect();
+    assert!(
+        engine::blit_upload_to_compute_buffer_bytes(7001, 0, &shared_src)
+            .expect("shared -> private")
+    );
+    let req_b = ComputeRequest {
+        spirv: words.clone(),
+        entry: "main".into(),
+        grid: [1, 1, 1],
+        storage_buffers: vec![ComputeBufferResource::from_guest_runs(
+            0,
+            src_b.clone(),
+            0,
+            total_bytes,
+            true,
+        )
+        .with_residency(engine::ComputeBufferResidency {
+            resident_id: 7002,
+            generation: 1,
+            base_generation: 0,
+            vouched: false,
+            patch_runs: None,
+            private_init: Some(engine::PrivateBufferInit::ZeroFill),
+        })],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+        defer_scatter: false,
+    };
+    let _ = engine::execute_compute_request(&req_b).expect("enroll 7002");
+    assert!(
+        engine::blit_copy_compute_buffer_to_buffer(7001, 0, 7002, 0, total_bytes)
+            .expect("private -> private copy")
+    );
+    let mut shared_dst = vec![0u8; total_bytes as usize];
+    let dst_runs = engine::GuestRunSource {
+        runs: std::sync::Arc::new(vec![engine::GuestRun {
+            host_ptr: shared_dst.as_mut_ptr() as usize,
+            len: total_bytes,
+        }]),
+        total_len: total_bytes,
+        row_length_texels: 0,
+        pages: None,
+    };
+    assert!(
+        engine::blit_download_from_compute_buffer_runs(7002, 0, total_bytes, &dst_runs)
+            .expect("private -> shared runs")
+    );
+    assert_eq!(shared_dst, shared_src);
+
+    // 3b. Overlapping self-copy within 7001 (`dst > src` then `dst < src`) must
+    // obey memmove semantics without violating VUID-vkCmdCopyBuffer-pRegions-00117.
+    assert!(
+        engine::blit_copy_compute_buffer_to_buffer(7001, 0, 7001, 16, 32)
+            .expect("overlapping self-copy forward shift")
+    );
+    let mut expected_self = shared_src.clone();
+    expected_self.copy_within(0..32, 16);
+    let rb_self = engine::blit_download_from_compute_buffer_bytes(7001, 0, total_bytes)
+        .expect("download self-copy")
+        .expect("present");
+    assert_eq!(rb_self, expected_self);
+    assert!(
+        engine::blit_copy_compute_buffer_to_buffer(7001, 16, 7001, 0, 32)
+            .expect("overlapping self-copy backward shift")
+    );
+    expected_self.copy_within(16..48, 0);
+    let rb_self2 = engine::blit_download_from_compute_buffer_bytes(7001, 0, total_bytes)
+        .expect("download self-copy 2")
+        .expect("present");
+    assert_eq!(rb_self2, expected_self);
+
+    // 4. Cap-pressure spill eviction of 7002 -> backing_b receives exact bytes!
+    let spilled = engine::evict_compute_buffers_spill(&[7002]);
+    assert_eq!(spilled, vec![7002]);
+    assert_eq!(
+        backing_b, shared_src,
+        "evict_compute_buffers_spill must spill Private DEVICE_LOCAL data to guest backing"
+    );
+
+    // Re-enroll 7002 under new resident_id 7003 with `GatherFromGuest` + inc -> 101.0 + i!
+    let req_reload = ComputeRequest {
+        spirv: words,
+        entry: "main".into(),
+        grid: [1, 1, 1],
+        storage_buffers: vec![ComputeBufferResource::from_guest_runs(
+            0,
+            src_b,
+            0,
+            total_bytes,
+            true,
+        )
+        .with_residency(engine::ComputeBufferResidency {
+            resident_id: 7003,
+            generation: 1,
+            base_generation: 0,
+            vouched: false,
+            patch_runs: None,
+            private_init: Some(engine::PrivateBufferInit::GatherFromGuest),
+        })],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+        defer_scatter: false,
+    };
+    let _ = engine::execute_compute_request(&req_reload).expect("reload 7003");
+    let rb3 = engine::blit_download_from_compute_buffer_bytes(7003, 0, total_bytes)
+        .expect("download 7003")
+        .expect("present");
+    for (i, chunk) in rb3.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert_eq!(v, 101.0 + i as f32, "reloaded + inc[{i}]");
+    }
+
+    // Lifecycle discard of 7001 and 7003 MUST NOT touch backing_a (still 0xCC) or overwrite backing_b!
+    engine::evict_compute_buffers(&[7001, 7003]);
+    assert!(
+        backing_a.iter().all(|&b| b == 0xCC),
+        "lifecycle evict_compute_buffers must discard Private slots without spilling to guest RAM"
+    );
+    assert_eq!(
+        backing_b, shared_src,
+        "lifecycle evict_compute_buffers must not overwrite guest RAM after reload"
+    );
+}

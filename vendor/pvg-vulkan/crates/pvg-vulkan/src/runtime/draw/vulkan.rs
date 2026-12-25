@@ -4457,6 +4457,17 @@ fn load_buffer_content<M: HostMemory + HostOps>(
     // announces every such move. This is the whole point of the registry — see
     // `crate::runtime::bound_buffers`.
     if allow_zero_copy {
+        if state.compute_buffer_witness.has_private_entries() {
+            if let Some((bound_gva, bound_span)) = state
+                .bound_buffers
+                .get(task_id, buffer_ref, offset, gather_cap)
+                .map(|b| (b.gva, b.span))
+            {
+                crate::runtime::compute_exec::materialize_private_buffers_for_ref_or_overlapping(
+                    state, task_id, buffer_ref, bound_gva, bound_span,
+                );
+            }
+        }
         if let Some(bound) = state
             .bound_buffers
             .get(task_id, buffer_ref, offset, gather_cap)

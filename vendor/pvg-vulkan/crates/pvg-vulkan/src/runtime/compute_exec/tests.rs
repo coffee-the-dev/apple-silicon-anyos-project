@@ -781,7 +781,7 @@ fn the_buffer_paths_refuse_under_their_own_names() {
 
     // `ref=0` is the unbound sentinel, and the window path now says that rather
     // than reporting the outcome of a resolution it never attempted.
-    let window = read_buffer_window(&state, &host, 1, 0, 0, 4);
+    let window = read_buffer_window(&mut state, &host, 1, 0, 0, 4);
     assert_eq!(
         window.err().and_then(|e| e.refusal()),
         Some("compute_buf_win_ref_unbound")
@@ -789,7 +789,7 @@ fn the_buffer_paths_refuse_under_their_own_names() {
 
     // A bound-looking ref naming an empty list slot refuses on the first rung,
     // under this rail's own role — distinct from both of the above.
-    let unresolvable = read_buffer_window(&state, &host, 1, 7, 0, 4);
+    let unresolvable = read_buffer_window(&mut state, &host, 1, 7, 0, 4);
     assert_eq!(
         unresolvable.err().and_then(|e| e.refusal()),
         Some(crate::observe::ladder_slug!(
@@ -805,7 +805,7 @@ fn the_buffer_paths_refuse_under_their_own_names() {
         attribute_stride: 0,
         has_attribute_stride: false,
     };
-    let staged = stage_buffer(&state, &host, 1, &bind);
+    let staged = stage_buffer(&mut state, &host, 1, &bind);
     assert_eq!(
         staged.err().and_then(|e| e.refusal()),
         Some(crate::observe::ladder_slug!(
@@ -2640,6 +2640,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 0,
             span: 400 * MIB,
             writable: false,
+            is_private: false,
             source_index: 0,
         },
         ResolvedComputeBind {
@@ -2650,6 +2651,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 100 * MIB,
             span: 300 * MIB,
             writable: true,
+            is_private: false,
             source_index: 1,
         },
         // Unaligned offset inside the same buffer must stay standalone so its
@@ -2662,6 +2664,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 100 * MIB + 12,
             span: 256,
             writable: false,
+            is_private: false,
             source_index: 2,
         },
         // Distinct buffer ref stays in its own window.
@@ -2673,6 +2676,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 0,
             span: 64 * MIB,
             writable: true,
+            is_private: false,
             source_index: 3,
         },
     ];
@@ -2698,6 +2702,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 0,
             span: 4096,
             writable: false,
+            is_private: false,
             source_index: 0,
         },
         ResolvedComputeBind {
@@ -2708,6 +2713,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 200 * MIB,
             span: 200 * MIB,
             writable: true,
+            is_private: false,
             source_index: 1,
         },
     ];
@@ -2726,6 +2732,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 0,
             span: 400 * MIB,
             writable: true,
+            is_private: false,
             source_index: 0,
         },
         ResolvedComputeBind {
@@ -2736,6 +2743,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 12,
             span: 64,
             writable: false,
+            is_private: false,
             source_index: 1,
         },
         ResolvedComputeBind {
@@ -2746,6 +2754,7 @@ fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoin
             offset: 100 * MIB,
             span: 300 * MIB,
             writable: true,
+            is_private: false,
             source_index: 2,
         },
     ];
@@ -3114,6 +3123,7 @@ fn compute_segment_sync_harvest_amortizes_per_segment_catches_active_ring_writes
         alloc_size: start_offset.saturating_add(span),
         start_offset,
         span,
+        is_private: false,
         members: Vec::new(),
     };
     let main_win = [make_win(0x1000_0000, 0, 8 * PAGE_SIZE)];
@@ -3381,4 +3391,285 @@ fn compute_segment_sync_harvest_amortizes_per_segment_catches_active_ring_writes
     assert!(!o3.vouched);
     assert_eq!(o3.base_generation, 0);
     assert!(o3.patch_runs.is_none());
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn sync_harvest_skips_kvm_harvest_when_only_private_buffers_are_resident() {
+    use crate::runtime::compute_buffer_witness::{ComputeBufferWitness, ObservePrivateParams};
+    use crate::runtime::compute_session::ComputeSegment;
+    use crate::runtime::guest_ram::{GuestRamImport, GuestRamRegion, GuestRef};
+    use crate::runtime::guest_ram_map::GuestWindowRun;
+    use std::sync::Arc;
+
+    const PAGE_SHIFT: u32 = 14;
+    const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+
+    let mut witness = ComputeBufferWitness::default();
+    let mut host = FakeHost::new();
+    let gpas: Arc<Vec<u64>> = Arc::new((20u64..28).map(|p| p * PAGE_SIZE).collect());
+    let import = Arc::new(
+        GuestRamImport::new(
+            GuestRamRegion {
+                gpa_base: 0,
+                host_va: 0x7f00_0000_0000,
+                len: 64 * PAGE_SIZE,
+            },
+            1,
+        )
+        .expect("import"),
+    );
+    let pages: Vec<GuestWindowRun> = gpas
+        .iter()
+        .enumerate()
+        .map(|(i, &gpa)| GuestWindowRun {
+            window_offset: (i as u64) * PAGE_SIZE,
+            guest: GuestRef::new(Arc::clone(&import), import.slice(gpa, PAGE_SIZE).unwrap())
+                .unwrap(),
+        })
+        .collect();
+    let src = crate::backend::vulkan::engine::GuestRunSource {
+        runs: Arc::new(Vec::new()),
+        total_len: 8 * PAGE_SIZE,
+        row_length_texels: 0,
+        pages: Some(Arc::new(pages)),
+    };
+
+    let o1 = witness
+        .observe_private_buffer(ObservePrivateParams {
+            task_id: 1,
+            buffer_ref: 9,
+            base_gva: 0x3000_0000,
+            alloc_size: 8 * PAGE_SIZE,
+            page_shift: PAGE_SHIFT,
+            gpas: &gpas,
+            source: &src,
+            segment_id: 1,
+            pinned: &[],
+        })
+        .expect("enroll private");
+    witness.note_private_populated(o1.resident_id);
+    assert_eq!(host.tracked_guest_write_sets(), 0);
+
+    let priv_win = [CoalescedBufferWindow {
+        buffer_ref: 9,
+        base_gva: 0x3000_0000,
+        alloc_size: 8 * PAGE_SIZE,
+        start_offset: 2 * PAGE_SIZE,
+        span: 6 * PAGE_SIZE,
+        is_private: true,
+        members: Vec::new(),
+    }];
+
+    for seg_id in [2u64, 3, 4, 0] {
+        let mut seg = ComputeSegment {
+            segment_id: seg_id,
+            ..ComputeSegment::default()
+        };
+        sync_harvest_compute_segment(
+            &witness,
+            &mut host,
+            1,
+            &priv_win,
+            seg.segment_id,
+            &mut seg.harvested_for_segment,
+            &mut seg.harvest_ok,
+        );
+        assert_eq!(
+            host.guest_write_harvest_calls, 0,
+            "private-only compute segment {seg_id} must perform 0 KVM dirty harvests"
+        );
+    }
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn resolve_compute_buffer_backing_and_coalescing_preserve_private_storage_mode() {
+    use crate::contract::endian::st64;
+    use crate::model::{DeviceId, PAGE_SHIFT_ARM64E};
+    use crate::runtime::decode::resource::{
+        LINEAR_DESC_HANDLE, LINEAR_DESC_MIN_LEN, LINEAR_DESC_SIZE, OBJECT_LIST_ENTRY_LEN,
+        OBJECT_TYPE_BUFFER,
+    };
+
+    let mut host = FakeHost::new();
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    gva_mem::define_task_pages_arm64e(&mut host, &mut state, 4, 8);
+    assert!(state.set_object_list(1, 0, 16));
+
+    // Shared buffer at ref=1 (flags = 0), Private buffer at ref=2 (flags = 1).
+    for (obj_ref, handle, flags) in [(1u32, 2u32, 0u64), (2u32, 3u32, 1u64)] {
+        let mut desc = vec![0u8; LINEAR_DESC_MIN_LEN];
+        st64(&mut desc[LINEAR_DESC_SIZE..], 0x4000);
+        st64(&mut desc[LINEAR_DESC_HANDLE..], (handle as u64) | (flags << 32));
+        let desc_gva = 0x100u64 + (obj_ref as u64) * 0x20;
+        gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], desc_gva, &desc);
+        let mut entry = [0u8; OBJECT_LIST_ENTRY_LEN];
+        crate::contract::endian::st32(
+            &mut entry[0..4],
+            (OBJECT_TYPE_BUFFER as u32) | ((LINEAR_DESC_MIN_LEN as u32) << 8),
+        );
+        st64(&mut entry[4..12], desc_gva);
+        let entry_gva = (obj_ref as u64) * (OBJECT_LIST_ENTRY_LEN as u64);
+        gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], entry_gva, &entry);
+    }
+
+    let shared_b = resolve_compute_buffer_backing(
+        &state,
+        &host,
+        1,
+        &ComputeBufferBind {
+            index: 0,
+            buffer_ref: 1,
+            offset: 0,
+            attribute_stride: 0,
+            has_attribute_stride: false,
+        },
+    )
+    .expect("shared backing");
+    assert!(!shared_b.is_private);
+
+    let private_b = resolve_compute_buffer_backing(
+        &state,
+        &host,
+        1,
+        &ComputeBufferBind {
+            index: 1,
+            buffer_ref: 2,
+            offset: 256,
+            attribute_stride: 0,
+            has_attribute_stride: false,
+        },
+    )
+    .expect("private backing");
+    assert!(private_b.is_private);
+
+    let windows = coalesce_compute_buffer_windows(
+        &[
+            ResolvedComputeBind {
+                binding: 0,
+                buffer_ref: 1,
+                base_gva: shared_b.base_gva,
+                alloc_size: shared_b.size,
+                offset: 0,
+                span: shared_b.want as u64,
+                writable: false,
+                is_private: shared_b.is_private,
+                source_index: 0,
+            },
+            ResolvedComputeBind {
+                binding: 1,
+                buffer_ref: 2,
+                base_gva: private_b.base_gva,
+                alloc_size: private_b.size,
+                offset: 256,
+                span: private_b.want as u64,
+                writable: true,
+                is_private: private_b.is_private,
+                source_index: 1,
+            },
+        ],
+        256,
+        u32::MAX as u64,
+    );
+    assert_eq!(windows.len(), 2);
+    assert!(!windows[0].is_private);
+    assert!(windows[1].is_private);
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn private_window_eligibility_rejects_partial_gva_overlap_and_spills_notify_host_writes() {
+    use std::sync::Arc;
+
+    // Two distinct aligned Private allocations whose GVA spans partially overlap:
+    // `ref=7` covers `[0x10000 .. 0x30000)` and `ref=8` covers `[0x20000 .. 0x40000)`.
+    // BOTH must be rejected from Rail 0 so neither enrolls while the other demotes
+    // or falls back to guest RAM.
+    let bind_a = ResolvedComputeBind {
+        binding: 0,
+        buffer_ref: 7,
+        base_gva: 0x10000,
+        alloc_size: 0x20000,
+        offset: 0,
+        span: 0x20000,
+        writable: true,
+        is_private: true,
+        source_index: 0,
+    };
+    let bind_b = ResolvedComputeBind {
+        binding: 1,
+        buffer_ref: 8,
+        base_gva: 0x20000,
+        alloc_size: 0x20000,
+        offset: 0,
+        span: 0x20000,
+        writable: false,
+        is_private: true,
+        source_index: 1,
+    };
+    let partial_binds = [bind_a.clone(), bind_b.clone()];
+    let partial_windows = coalesce_compute_buffer_windows(&partial_binds, 256, u32::MAX as u64);
+    assert_eq!(partial_windows.len(), 2);
+    assert!(
+        !is_private_window_eligible(&partial_windows[0], &partial_binds, 256, u32::MAX as u64),
+        "partial GVA overlap must disqualify window 0 from Rail 0"
+    );
+    assert!(
+        !is_private_window_eligible(&partial_windows[1], &partial_binds, 256, u32::MAX as u64),
+        "partial GVA overlap must disqualify window 1 from Rail 0"
+    );
+
+    // Exact same Private allocation bound at two aligned offsets MUST stay eligible.
+    let bind_same_0 = bind_a.clone();
+    let bind_same_1 = ResolvedComputeBind {
+        binding: 1,
+        buffer_ref: 7,
+        base_gva: 0x10000,
+        alloc_size: 0x20000,
+        offset: 0x4000,
+        span: 0x10000,
+        writable: false,
+        is_private: true,
+        source_index: 1,
+    };
+    let same_binds = [bind_same_0, bind_same_1];
+    let same_windows = coalesce_compute_buffer_windows(&same_binds, 256, u32::MAX as u64);
+    assert!(same_windows
+        .iter()
+        .all(|w| is_private_window_eligible(w, &same_binds, 256, u32::MAX as u64)));
+
+    // Verify `note_spilled_private_host_writes` advances `state.host_writes` for
+    // the exact spilled GPAs (preventing stale `gather_witness` vouches on
+    // buffer-backed textures after a Private compute write + materialize/spill)
+    // and is a no-op when `spilled_ids` is empty.
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let gpas_a = Arc::new(vec![0x100_0000u64, 0x100_4000]);
+    let gpas_b = Arc::new(vec![0x200_0000u64, 0x200_4000]);
+    let epoch0 = state.host_writes.epoch();
+    note_spilled_private_host_writes(&mut state, &[], &[(1, Arc::clone(&gpas_a))]);
+    assert_eq!(
+        state.host_writes.epoch(),
+        epoch0,
+        "empty spilled list must not churn HostWrites"
+    );
+    note_spilled_private_host_writes(
+        &mut state,
+        &[1],
+        &[(1, Arc::clone(&gpas_a)), (2, Arc::clone(&gpas_b))],
+    );
+    assert!(
+        state
+            .host_writes
+            .wrote_any_since(epoch0, &gpas_a)
+            .wrote(),
+        "spilled Private resident GPAs must be recorded in HostWrites"
+    );
+    assert!(
+        !state
+            .host_writes
+            .wrote_any_since(epoch0, &gpas_b)
+            .wrote(),
+        "non-spilled Private resident GPAs must not be spuriously marked"
+    );
 }

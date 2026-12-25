@@ -24,7 +24,7 @@ use super::pools::{
 use super::types::{
     BufferContent, ComputeBufferOutput, ComputeBufferResidency, ComputeBufferResource,
     ComputeOutput, ComputeRequest, ComputeResidentSampleBind, ComputeSampledImageResource,
-    ComputeStorageResidency, DrawError, GuestRun,
+    ComputeStorageResidency, DrawError, GuestRun, GuestRunSource, PrivateBufferInit,
 };
 use super::vk_call::{VkCall, VkOp};
 
@@ -413,7 +413,11 @@ unsafe fn plan_resident_scatter_ranges(
     let Some((slot_buf, span, pages)) = pools
         .compute_buffer_cache
         .get(&resident_id)
-        .map(|e| (e.slot.buffer, e.span, std::sync::Arc::clone(&e.pages)))
+        .and_then(|e| {
+            e.pages
+                .as_ref()
+                .map(|p| (e.slot.buffer, e.span, std::sync::Arc::clone(p)))
+        })
     else {
         return Ok(());
     };
@@ -747,6 +751,1226 @@ pub(super) unsafe fn flush_dirty_compute_buffers_inner(
         super::clear_compute_dirty_debt();
     }
     Ok(())
+}
+
+/// Chunk size for non-`host_pointer` Private buffer spill / blit staging (8 MiB,
+/// strictly below `OVERSIZED_SLOT_THRESHOLD` so readback/staging slots stay
+/// slab-allocated and never trigger oversized free-pool churn).
+const PRIVATE_TRANSFER_CHUNK_BYTES: u64 = 8 << 20;
+
+/// Record, submit, and optionally retire a single compute-queue transfer/scatter
+/// command buffer using `cb` and `fence` obtained from `pools.begin_entry`.
+unsafe fn record_and_submit_compute_transfer<F>(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    note_guest_read: bool,
+    retire: bool,
+    record: F,
+) -> Result<(), DrawError>
+where
+    F: FnOnce(&ash::Device, vk::CommandBuffer),
+{
+    pools.begin_slot_recording(
+        ctx,
+        cb,
+        super::gpu_span::Kind::Compute,
+        VkOp::ComputeExecResetCb,
+        VkOp::ComputeExecBeginCb,
+    )?;
+    record(&ctx.device, cb);
+    pools.gpu_span_seal_current(ctx, cb);
+    ctx.device
+        .end_command_buffer(cb)
+        .map_err(|e| DrawError::VkCall(VkCall::new(VkOp::ComputeExecEndCb, e)))?;
+    let cbs = [cb];
+    let si = vk::SubmitInfo::default().command_buffers(&cbs);
+    match ctx.device.queue_submit(ctx.queue(), &[si], fence) {
+        Ok(()) => {}
+        Err(e) if e == vk::Result::ERROR_DEVICE_LOST => {
+            return Err(DrawError::DeviceLost(DeviceLostDecline::Driver {
+                op: DeviceLostOp::ComputeSubmit,
+                result: e,
+            }));
+        }
+        Err(e) => return Err(DrawError::VkCall(VkCall::new(VkOp::ComputeExecSubmit, e))),
+    }
+    if note_guest_read {
+        pools.note_guest_read_recorded();
+    }
+    let sealed = pools.seal_entry(Vec::new(), Vec::new());
+    pools.finish_entry_async(&ctx.device, sealed);
+    if retire {
+        pools.retire_all(ctx, counters)?;
+    }
+    Ok(())
+}
+
+/// Emit standard GPU `TRANSFER_WRITE` → `COMPUTE_SHADER | TRANSFER` release barrier.
+unsafe fn barrier_transfer_to_gpu(device: &ash::Device, cb: vk::CommandBuffer) {
+    let post = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+        )];
+    device.cmd_pipeline_barrier(
+        cb,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+        vk::DependencyFlags::empty(),
+        &post,
+        &[],
+        &[],
+    );
+}
+
+/// Copy `[src_offset .. src_offset + chunk)` from `src_buf` into a slab
+/// readback slot, submit, and retire so the caller can read the mapped bytes.
+unsafe fn copy_device_chunk_to_readback(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    src_buf: vk::Buffer,
+    src_offset: u64,
+    chunk: u64,
+) -> Result<BufferSlot, DrawError> {
+    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+    let readback = pools.acquire_readback_extra(ctx, chunk, counters)?;
+    record_and_submit_compute_transfer(ctx, pools, counters, cb, fence, false, true, |dev, cb| {
+        let pre = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &pre,
+            &[],
+            &[],
+        );
+        let copy = [vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(0)
+            .size(chunk)];
+        dev.cmd_copy_buffer(cb, src_buf, readback.buffer, &copy);
+        let post = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &post,
+            &[],
+            &[],
+        );
+    })?;
+    Ok(readback)
+}
+
+/// Copy `[0 .. chunk)` from a populated staging slot into `dst_buf` at
+/// `dst_offset`, submit, and retire.
+unsafe fn copy_staging_chunk_to_device(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    st_buf: vk::Buffer,
+    dst_buf: vk::Buffer,
+    dst_offset: u64,
+    chunk: u64,
+) -> Result<(), DrawError> {
+    record_and_submit_compute_transfer(ctx, pools, counters, cb, fence, false, true, |dev, cb| {
+        let pre = [vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::HOST_WRITE
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::HOST
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &pre,
+            &[],
+            &[],
+        );
+        let copy = [vk::BufferCopy::default()
+            .src_offset(0)
+            .dst_offset(dst_offset)
+            .size(chunk)];
+        dev.cmd_copy_buffer(cb, st_buf, dst_buf, &copy);
+        barrier_transfer_to_gpu(dev, cb);
+    })
+}
+
+/// Whether a compute dispatch wrote any Shared guest-RAM-backed buffer
+/// (requiring synchronous retire when `!defer_resident_scatter` or arming
+/// `COMPUTE_DIRTY_DEBT` when `defer_resident_scatter`).
+///
+/// Private-only writable dispatches stay purely `DEVICE_LOCAL` and return
+/// `false`; every Shared writable rail (host staging, Rail 1 direct, Rail 2
+/// resident, and Rail 2 non-resident transient GPU scatter) returns `true`.
+pub(crate) fn compute_dispatch_has_shared_writable(
+    has_host_writable_buffers: bool,
+    has_guest_direct_writable: bool,
+    has_transient_guest_writable: bool,
+    has_writable_resident_groups: bool,
+    has_scatter_dispatches: bool,
+    has_scatter_copies: bool,
+) -> bool {
+    has_host_writable_buffers
+        || has_guest_direct_writable
+        || has_transient_guest_writable
+        || has_writable_resident_groups
+        || has_scatter_dispatches
+        || has_scatter_copies
+}
+
+/// Split an arbitrary byte range `[offset .. offset + len)` into:
+/// - `head`: 0..3 unaligned leading bytes before 4-byte alignment
+/// - `body`: 4-byte aligned `(start, len)` eligible for `vkCmdFillBuffer`
+/// - `tail`: 0..3 unaligned trailing bytes after 4-byte alignment
+pub(crate) fn split_fill_buffer_range(
+    offset: u64,
+    len: u64,
+) -> (Option<(u64, usize)>, Option<(u64, u64)>, Option<(u64, usize)>) {
+    let Some(end) = offset.checked_add(len) else {
+        return (None, None, None);
+    };
+    if len == 0 {
+        return (None, None, None);
+    }
+    let aligned_start = (offset.saturating_add(3) & !3).min(end);
+    let aligned_end = end & !3;
+    if aligned_end <= aligned_start {
+        let head = (aligned_start > offset).then_some((offset, (aligned_start - offset) as usize));
+        let tail = (end > aligned_start).then_some((aligned_start, (end - aligned_start) as usize));
+        return (head, None, tail);
+    }
+    let head = (aligned_start > offset).then_some((offset, (aligned_start - offset) as usize));
+    let body = Some((aligned_start, aligned_end - aligned_start));
+    let tail = (end > aligned_end).then_some((aligned_end, (end - aligned_end) as usize));
+    (head, body, tail)
+}
+
+/// Spill any dirty `MTLStorageModePrivate` resident compute buffers named in
+/// `ids` from `DEVICE_LOCAL` VRAM back to their guest transfer windows and
+/// retire the queue so guest RAM is coherent on return.
+///
+/// Returns `(attempted_spilled_ids, result)`: `attempted_spilled_ids` lists
+/// every dirty Private resident whose guest backing was written (or attempted,
+/// fail-closed on partial error) so the runtime can notify `HostWrites`, and
+/// is empty when no dirty Private slot needed spilling.
+///
+/// Leaves the resident slots intact with `private_dirty_in_device = false` so
+/// read-only consumers (e.g. render pass, `copyFromBuffer:toTexture:`, or
+/// indirect args read) do not force eviction. Callers performing cap-pressure
+/// eviction dispose the slots immediately after this succeeds.
+pub(super) unsafe fn materialize_private_compute_buffers_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    ids: &[u64],
+) -> (Vec<u64>, Result<(), DrawError>) {
+    let mut gpu_scatter_ids: Vec<(u64, u64)> = Vec::new();
+    let mut cpu_spill_ids: Vec<(u64, vk::Buffer, u64, std::sync::Arc<Vec<GuestRun>>)> = Vec::new();
+    for &rid in ids {
+        if gpu_scatter_ids.iter().any(|(id, _)| *id == rid)
+            || cpu_spill_ids.iter().any(|(id, _, _, _)| *id == rid)
+        {
+            continue;
+        }
+        let Some(entry) = pools.compute_buffer_cache.get(&rid) else {
+            continue;
+        };
+        if !entry.is_private
+            || entry.generation == 0
+            || !entry.private_dirty_in_device
+            || entry.span == 0
+        {
+            continue;
+        }
+        if ctx.caps.host_pointer.is_available()
+            && entry.pages.as_deref().is_some_and(|p| !p.is_empty())
+        {
+            gpu_scatter_ids.push((rid, entry.span));
+        } else if !entry.runs.is_empty() {
+            cpu_spill_ids.push((
+                rid,
+                entry.slot.buffer,
+                entry.span,
+                std::sync::Arc::clone(&entry.runs),
+            ));
+        }
+    }
+    if gpu_scatter_ids.is_empty() && cpu_spill_ids.is_empty() {
+        return (Vec::new(), Ok(()));
+    }
+
+    let attempted_ids: Vec<u64> = gpu_scatter_ids
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(cpu_spill_ids.iter().map(|(id, _, _, _)| *id))
+        .collect();
+    let res = (|| -> Result<(), DrawError> {
+    pools.ensure_init(ctx, counters)?;
+
+    // Path A: imported guest RAM available -> scatter directly from DEVICE_LOCAL
+    // to guest RAM in one CB using the existing vectorized scatter pipeline.
+    if !gpu_scatter_ids.is_empty() {
+        let (cb, fence) = pools.begin_entry(ctx, counters)?;
+        let scatter_pipe = if super::compute_scatter_enabled() {
+            unsafe { pools.scatter_pipeline(ctx) }
+        } else {
+            None
+        };
+        let mut scatter_dispatches: Vec<PlannedComputeDispatch> = Vec::new();
+        let mut planned_scatter_tables: Vec<(vk::Buffer, vk::Buffer, u64, RunTable)> = Vec::new();
+        let mut scatter_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+
+        for &(rid, span) in &gpu_scatter_ids {
+            plan_resident_scatter_ranges(
+                ctx,
+                pools,
+                counters,
+                scatter_pipe,
+                rid,
+                &[(0, span)],
+                &mut scatter_dispatches,
+                &mut planned_scatter_tables,
+                &mut scatter_copies,
+            )?;
+        }
+
+        if !planned_scatter_tables.is_empty() {
+            let pipeline = scatter_pipe.expect("scatter pipeline required when tables were planned");
+            let words: Vec<&[u32]> = planned_scatter_tables
+                .iter()
+                .map(|(_, _, _, t)| &t.words[..])
+                .collect();
+            let (runs_slot, places) = super::stage_run_tables(ctx, pools, counters, &words)?;
+            for ((slot_buf, guest_buf, slot_len, table), place) in
+                planned_scatter_tables.iter().zip(&places)
+            {
+                let set =
+                    pools.alloc_scatter_descriptor_set(&ctx.device, pipeline.dsl, counters)?;
+                ScatterPipeline::write_set(
+                    &ctx.device,
+                    set,
+                    (*slot_buf, 0, *slot_len),
+                    (*guest_buf, table.bind_offset, table.bind_range),
+                    (runs_slot.buffer, place.bind_offset, place.bind_range),
+                );
+                scatter_dispatches.push(PlannedComputeDispatch {
+                    set,
+                    run_count: table.run_count,
+                    unit_bytes: table.unit_bytes,
+                });
+            }
+        }
+
+        if !scatter_dispatches.is_empty() {
+            counters.guest_write_dispatches.fetch_add(
+                scatter_dispatches.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if !scatter_copies.is_empty() {
+            let regions: u64 = scatter_copies
+                .iter()
+                .map(|(_, _, copies)| copies.len() as u64)
+                .sum();
+            counters
+                .guest_write_regions
+                .fetch_add(regions, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        unsafe {
+            pools.begin_slot_recording(
+                ctx,
+                cb,
+                super::gpu_span::Kind::Compute,
+                VkOp::ComputeExecResetCb,
+                VkOp::ComputeExecBeginCb,
+            )?
+        };
+        let has_scatter_dispatches = !scatter_dispatches.is_empty();
+        let has_scatter_copies = !scatter_copies.is_empty();
+        if has_scatter_dispatches || has_scatter_copies {
+            let mut src_stage =
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+            let mut src_access =
+                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+            let mut dst_stage = vk::PipelineStageFlags::empty();
+            let mut dst_access = vk::AccessFlags::empty();
+            if has_scatter_dispatches {
+                src_stage |= vk::PipelineStageFlags::HOST;
+                src_access |= vk::AccessFlags::HOST_WRITE;
+                dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+                dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+            }
+            if has_scatter_copies {
+                dst_stage |= vk::PipelineStageFlags::TRANSFER;
+                dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+            }
+            let pre_scatter = [vk::MemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &pre_scatter,
+                &[],
+                &[],
+            );
+            if has_scatter_dispatches {
+                if let Some(sp) = scatter_pipe {
+                    let mut bound_unit = None;
+                    for dispatch in &scatter_dispatches {
+                        if bound_unit != Some(dispatch.unit_bytes) {
+                            sp.bind_for_unit(&ctx.device, cb, dispatch.unit_bytes);
+                            bound_unit = Some(dispatch.unit_bytes);
+                        }
+                        sp.dispatch(&ctx.device, cb, dispatch.set, dispatch.run_count);
+                    }
+                }
+            }
+            for (src_buf, dst_buf, copies) in &scatter_copies {
+                ctx.device
+                    .cmd_copy_buffer(cb, *src_buf, *dst_buf, copies);
+            }
+            let mut rel_stage = vk::PipelineStageFlags::empty();
+            let mut rel_access = vk::AccessFlags::empty();
+            if has_scatter_dispatches {
+                rel_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+                rel_access |= vk::AccessFlags::SHADER_WRITE;
+            }
+            if has_scatter_copies {
+                rel_stage |= vk::PipelineStageFlags::TRANSFER;
+                rel_access |= vk::AccessFlags::TRANSFER_WRITE;
+            }
+            let release = [vk::MemoryBarrier::default()
+                .src_access_mask(rel_access)
+                .dst_access_mask(
+                    vk::AccessFlags::HOST_READ
+                        | vk::AccessFlags::MEMORY_READ
+                        | vk::AccessFlags::MEMORY_WRITE,
+                )];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                rel_stage,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &release,
+                &[],
+                &[],
+            );
+        }
+        unsafe { pools.gpu_span_seal_current(ctx, cb) };
+        ctx.device
+            .end_command_buffer(cb)
+            .map_err(|e| DrawError::VkCall(VkCall::new(VkOp::ComputeExecEndCb, e)))?;
+        let queue = ctx.queue();
+        let cbs = [cb];
+        let si = vk::SubmitInfo::default().command_buffers(&cbs);
+        match ctx.device.queue_submit(queue, &[si], fence) {
+            Ok(()) => {}
+            Err(e) if e == vk::Result::ERROR_DEVICE_LOST => {
+                return Err(DrawError::DeviceLost(DeviceLostDecline::Driver {
+                    op: DeviceLostOp::ComputeSubmit,
+                    result: e,
+                }));
+            }
+            Err(e) => return Err(DrawError::VkCall(VkCall::new(VkOp::ComputeExecSubmit, e))),
+        }
+        let sealed = pools.seal_entry(Vec::new(), Vec::new());
+        pools.finish_entry_async(&ctx.device, sealed);
+        pools.retire_all(ctx, counters)?;
+        for (rid, _) in gpu_scatter_ids {
+            if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+                entry.private_dirty_in_device = false;
+            }
+        }
+    }
+
+    // Path B: no guest-RAM import (e.g. MoltenVK / synthetic hosts) -> chunked
+    // DEVICE_LOCAL -> readback slot -> host-VA guest runs.
+    for (rid, src_buf, span, runs) in cpu_spill_ids {
+        let mut off = 0u64;
+        while off < span {
+            let chunk = (span - off).min(PRIVATE_TRANSFER_CHUNK_BYTES);
+            let readback = copy_device_chunk_to_readback(ctx, pools, counters, src_buf, off, chunk)?;
+            crate::backend::vulkan::engine::pools::scatter_slot_to_runs(
+                ctx,
+                &readback,
+                &runs,
+                span,
+                0,
+                off,
+                off + chunk,
+                VkOp::ComputeExecMapStorageReadback,
+                VkOp::ComputeExecInvalidateStorageReadback,
+            )?;
+            counters.note_readback(chunk);
+            off += chunk;
+        }
+        if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+            entry.private_dirty_in_device = false;
+        }
+    }
+
+    Ok(())
+    })();
+    (attempted_ids, res)
+}
+
+/// Fill `[offset .. offset + len)` of a live Private `DEVICE_LOCAL` compute
+/// buffer with repeating byte `value`, staying purely on GPU with zero guest
+/// RAM traffic. Returns `Ok(false)` if `resident_id` is absent or out of bounds.
+pub(super) unsafe fn blit_fill_compute_buffer_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    resident_id: u64,
+    offset: u64,
+    len: u64,
+    value: u8,
+) -> Result<bool, DrawError> {
+    if len == 0 {
+        return Ok(true);
+    }
+    let Some((dst_buf, span)) = pools
+        .compute_buffer_cache
+        .get(&resident_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    if offset.checked_add(len).is_none_or(|end| end > span) {
+        return Ok(false);
+    }
+    pools.ensure_init(ctx, counters)?;
+    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+    let (head, body, tail) = split_fill_buffer_range(offset, len);
+    let edge_bytes = head.map_or(0, |(_, n)| n) + tail.map_or(0, |(_, n)| n);
+    let edge_slot = if edge_bytes > 0 {
+        let s = pools.acquire_staging(
+            ctx,
+            edge_bytes as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            counters,
+        )?;
+        let data = vec![value; edge_bytes];
+        pools.write_staging(ctx, &s, &data)?;
+        Some(s)
+    } else {
+        None
+    };
+
+    record_and_submit_compute_transfer(ctx, pools, counters, cb, fence, false, false, |dev, cb| {
+        let mut pre_src_stage =
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let mut pre_src_access = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        let mut pre_dst_access = vk::AccessFlags::TRANSFER_WRITE;
+        if edge_slot.is_some() {
+            pre_src_stage |= vk::PipelineStageFlags::HOST;
+            pre_src_access |= vk::AccessFlags::HOST_WRITE;
+            pre_dst_access |= vk::AccessFlags::TRANSFER_READ;
+        }
+        let pre = [vk::MemoryBarrier::default()
+            .src_access_mask(pre_src_access)
+            .dst_access_mask(pre_dst_access)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            pre_src_stage,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &pre,
+            &[],
+            &[],
+        );
+        if let Some(st) = &edge_slot {
+            let mut copies = Vec::with_capacity(2);
+            let mut src_cursor = 0u64;
+            if let Some((h_off, h_len)) = head {
+                copies.push(
+                    vk::BufferCopy::default()
+                        .src_offset(src_cursor)
+                        .dst_offset(h_off)
+                        .size(h_len as u64),
+                );
+                src_cursor += h_len as u64;
+            }
+            if let Some((t_off, t_len)) = tail {
+                copies.push(
+                    vk::BufferCopy::default()
+                        .src_offset(src_cursor)
+                        .dst_offset(t_off)
+                        .size(t_len as u64),
+                );
+            }
+            dev.cmd_copy_buffer(cb, st.buffer, dst_buf, &copies);
+        }
+        if let Some((b_off, b_len)) = body {
+            let word = u32::from_ne_bytes([value; 4]);
+            dev.cmd_fill_buffer(cb, dst_buf, b_off, b_len, word);
+        }
+        barrier_transfer_to_gpu(dev, cb);
+    })?;
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&resident_id) {
+        entry.private_dirty_in_device = true;
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// Fill `[offset .. offset + len)` (`offset % 4 == 0`) of a live Private
+/// `DEVICE_LOCAL` compute buffer with repeating 32-bit little-endian `pattern`.
+pub(super) unsafe fn blit_fill_compute_buffer_pattern4_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    resident_id: u64,
+    offset: u64,
+    len: u64,
+    pattern: u32,
+) -> Result<bool, DrawError> {
+    if len == 0 {
+        return Ok(true);
+    }
+    if !offset.is_multiple_of(4) {
+        return Ok(false);
+    }
+    let Some((dst_buf, span)) = pools
+        .compute_buffer_cache
+        .get(&resident_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    if offset.checked_add(len).is_none_or(|end| end > span) {
+        return Ok(false);
+    }
+    pools.ensure_init(ctx, counters)?;
+    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+    let body_len = len & !3;
+    let tail_len = (len - body_len) as usize;
+    let pat_bytes = pattern.to_le_bytes();
+    let tail_slot = if tail_len > 0 {
+        let s = pools.acquire_staging(
+            ctx,
+            tail_len as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            counters,
+        )?;
+        pools.write_staging(ctx, &s, &pat_bytes[..tail_len])?;
+        Some(s)
+    } else {
+        None
+    };
+
+    record_and_submit_compute_transfer(ctx, pools, counters, cb, fence, false, false, |dev, cb| {
+        let mut pre_src_stage =
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let mut pre_src_access = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        let mut pre_dst_access = vk::AccessFlags::TRANSFER_WRITE;
+        if tail_slot.is_some() {
+            pre_src_stage |= vk::PipelineStageFlags::HOST;
+            pre_src_access |= vk::AccessFlags::HOST_WRITE;
+            pre_dst_access |= vk::AccessFlags::TRANSFER_READ;
+        }
+        let pre = [vk::MemoryBarrier::default()
+            .src_access_mask(pre_src_access)
+            .dst_access_mask(pre_dst_access)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            pre_src_stage,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &pre,
+            &[],
+            &[],
+        );
+        if body_len > 0 {
+            let word = u32::from_ne_bytes(pat_bytes);
+            dev.cmd_fill_buffer(cb, dst_buf, offset, body_len, word);
+        }
+        if let Some(st) = &tail_slot {
+            let copy = [vk::BufferCopy::default()
+                .src_offset(0)
+                .dst_offset(offset + body_len)
+                .size(tail_len as u64)];
+            dev.cmd_copy_buffer(cb, st.buffer, dst_buf, &copy);
+        }
+        barrier_transfer_to_gpu(dev, cb);
+    })?;
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&resident_id) {
+        entry.private_dirty_in_device = true;
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// GPU-to-GPU copy between two live Private `DEVICE_LOCAL` compute buffers
+/// (or ranges within the same Private buffer, handling overlapping self-copies
+/// with memmove-exact chunked GPU bounce so `VUID-vkCmdCopyBuffer-pRegions-00117`
+/// is never violated). Zero guest RAM I/O.
+pub(super) unsafe fn blit_copy_compute_buffer_to_buffer_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    src_id: u64,
+    src_offset: u64,
+    dst_id: u64,
+    dst_offset: u64,
+    size: u64,
+) -> Result<bool, DrawError> {
+    if size == 0 {
+        return Ok(true);
+    }
+    let Some((src_buf, src_span)) = pools
+        .compute_buffer_cache
+        .get(&src_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    let Some((dst_buf, dst_span)) = pools
+        .compute_buffer_cache
+        .get(&dst_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    let (Some(src_end), Some(dst_end)) = (src_offset.checked_add(size), dst_offset.checked_add(size))
+    else {
+        return Ok(false);
+    };
+    if src_end > src_span || dst_end > dst_span {
+        return Ok(false);
+    }
+    if src_id == dst_id && src_offset == dst_offset {
+        let now_ms = pools.idle_clock_ms();
+        if let Some(entry) = pools.compute_buffer_cache.get_mut(&src_id) {
+            entry.last_touch_ms = now_ms;
+        }
+        return Ok(true);
+    }
+    pools.ensure_init(ctx, counters)?;
+    let overlapping_self = src_id == dst_id && src_offset < dst_end && dst_offset < src_end;
+    if overlapping_self {
+        // Memmove-exact GPU bounce via a temporary slab-allocated `DEVICE_LOCAL`
+        // slot (`<= 8 MiB`), traversing chunks in reverse when `dst_offset > src_offset`
+        // and forward when `dst_offset < src_offset`.
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = remaining.min(PRIVATE_TRANSFER_CHUNK_BYTES);
+            let rel_off = if dst_offset > src_offset {
+                remaining - chunk
+            } else {
+                size - remaining
+            };
+            let (cb, fence) = pools.begin_entry(ctx, counters)?;
+            let tmp = pools.acquire_guest_gather(
+                ctx,
+                chunk,
+                vk::BufferUsageFlags::empty(),
+                counters,
+            )?;
+            record_and_submit_compute_transfer(
+                ctx,
+                pools,
+                counters,
+                cb,
+                fence,
+                false,
+                false,
+                |dev, cb| {
+                    let pre = [vk::MemoryBarrier::default()
+                        .src_access_mask(
+                            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        )];
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &pre,
+                        &[],
+                        &[],
+                    );
+                    let to_tmp = [vk::BufferCopy::default()
+                        .src_offset(src_offset + rel_off)
+                        .dst_offset(0)
+                        .size(chunk)];
+                    dev.cmd_copy_buffer(cb, src_buf, tmp.buffer, &to_tmp);
+                    let mid = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &mid,
+                        &[],
+                        &[],
+                    );
+                    let to_dst = [vk::BufferCopy::default()
+                        .src_offset(0)
+                        .dst_offset(dst_offset + rel_off)
+                        .size(chunk)];
+                    dev.cmd_copy_buffer(cb, tmp.buffer, dst_buf, &to_dst);
+                    barrier_transfer_to_gpu(dev, cb);
+                },
+            )?;
+            remaining -= chunk;
+        }
+    } else {
+        let (cb, fence) = pools.begin_entry(ctx, counters)?;
+        record_and_submit_compute_transfer(
+            ctx,
+            pools,
+            counters,
+            cb,
+            fence,
+            false,
+            false,
+            |dev, cb| {
+                let pre = [vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    )];
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &pre,
+                    &[],
+                    &[],
+                );
+                let copy = [vk::BufferCopy::default()
+                    .src_offset(src_offset)
+                    .dst_offset(dst_offset)
+                    .size(size)];
+                dev.cmd_copy_buffer(cb, src_buf, dst_buf, &copy);
+                barrier_transfer_to_gpu(dev, cb);
+            },
+        )?;
+    }
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&src_id) {
+        entry.last_touch_ms = now_ms;
+    }
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&dst_id) {
+        entry.private_dirty_in_device = true;
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// Upload `size` bytes from guest RAM (`src`) into `[dst_offset .. dst_offset + size)`
+/// of a live Private `DEVICE_LOCAL` compute buffer (`Shared -> Private` blit).
+pub(super) unsafe fn blit_upload_to_compute_buffer_runs_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    dst_id: u64,
+    dst_offset: u64,
+    size: u64,
+    src: &GuestRunSource,
+) -> Result<bool, DrawError> {
+    if size == 0 {
+        return Ok(true);
+    }
+    let Some((dst_buf, dst_span)) = pools
+        .compute_buffer_cache
+        .get(&dst_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    if dst_offset.checked_add(size).is_none_or(|e| e > dst_span) || src.total_len < size {
+        return Ok(false);
+    }
+    pools.ensure_init(ctx, counters)?;
+
+    // Fast path: imported guest RAM available -> GPU copy directly from guest
+    // pages into `dst_buf` at `dst_offset`, retired so a subsequent CPU blit
+    // in the same segment may safely reuse the Shared source pages.
+    if ctx.caps.host_pointer.is_available() {
+        if let Some(pages) = src.pages.as_deref() {
+            if !pages.is_empty() {
+                if let Ok(mut sources) = build_gather_sources(ctx, pools, pages, size) {
+                    for (_, copies) in &mut sources {
+                        for c in copies {
+                            c.dst_offset += dst_offset;
+                        }
+                    }
+                    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+                    record_and_submit_compute_transfer(
+                        ctx,
+                        pools,
+                        counters,
+                        cb,
+                        fence,
+                        true,
+                        true,
+                        |dev, cb| {
+                            let pre = [vk::MemoryBarrier::default()
+                                .src_access_mask(
+                                    vk::AccessFlags::HOST_WRITE
+                                        | vk::AccessFlags::SHADER_WRITE
+                                        | vk::AccessFlags::TRANSFER_WRITE
+                                        | vk::AccessFlags::MEMORY_WRITE,
+                                )
+                                .dst_access_mask(
+                                    vk::AccessFlags::TRANSFER_READ
+                                        | vk::AccessFlags::TRANSFER_WRITE,
+                                )];
+                            dev.cmd_pipeline_barrier(
+                                cb,
+                                vk::PipelineStageFlags::HOST
+                                    | vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &pre,
+                                &[],
+                                &[],
+                            );
+                            for (guest_buf, copies) in &sources {
+                                dev.cmd_copy_buffer(cb, *guest_buf, dst_buf, copies);
+                            }
+                            barrier_transfer_to_gpu(dev, cb);
+                        },
+                    )?;
+                    let now_ms = pools.idle_clock_ms();
+                    if let Some(entry) = pools.compute_buffer_cache.get_mut(&dst_id) {
+                        entry.private_dirty_in_device = true;
+                        entry.last_touch_ms = now_ms;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    // Fallback: chunked staging upload from host-VA `src.runs`.
+    if src.runs.is_empty() {
+        return Ok(false);
+    }
+    pools.quiesce_guest_writes(ctx, counters)?;
+    let mut off = 0u64;
+    while off < size {
+        let chunk = (size - off).min(PRIVATE_TRANSFER_CHUNK_BYTES);
+        let (cb, fence) = pools.begin_entry(ctx, counters)?;
+        let st = pools.acquire_staging(
+            ctx,
+            chunk,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            counters,
+        )?;
+        pools.write_staging_from_runs_range(ctx, &st, &src.runs, src.total_len, off, chunk)?;
+        copy_staging_chunk_to_device(
+            ctx,
+            pools,
+            counters,
+            cb,
+            fence,
+            st.buffer,
+            dst_buf,
+            dst_offset + off,
+            chunk,
+        )?;
+        off += chunk;
+    }
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&dst_id) {
+        entry.private_dirty_in_device = true;
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// Upload raw CPU bytes into `[dst_offset .. dst_offset + bytes.len())` of a
+/// live Private `DEVICE_LOCAL` compute buffer (fallback when guest-run mapping
+/// is unavailable).
+pub(super) unsafe fn blit_upload_to_compute_buffer_bytes_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    dst_id: u64,
+    dst_offset: u64,
+    bytes: &[u8],
+) -> Result<bool, DrawError> {
+    let size = bytes.len() as u64;
+    if size == 0 {
+        return Ok(true);
+    }
+    let Some((dst_buf, dst_span)) = pools
+        .compute_buffer_cache
+        .get(&dst_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    if dst_offset.checked_add(size).is_none_or(|e| e > dst_span) {
+        return Ok(false);
+    }
+    pools.ensure_init(ctx, counters)?;
+    let mut off = 0u64;
+    while off < size {
+        let chunk = (size - off).min(PRIVATE_TRANSFER_CHUNK_BYTES);
+        let (cb, fence) = pools.begin_entry(ctx, counters)?;
+        let st = pools.acquire_staging(
+            ctx,
+            chunk,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            counters,
+        )?;
+        pools.write_staging(ctx, &st, &bytes[off as usize..(off + chunk) as usize])?;
+        copy_staging_chunk_to_device(
+            ctx,
+            pools,
+            counters,
+            cb,
+            fence,
+            st.buffer,
+            dst_buf,
+            dst_offset + off,
+            chunk,
+        )?;
+        off += chunk;
+    }
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&dst_id) {
+        entry.private_dirty_in_device = true;
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// Download `[src_offset .. src_offset + size)` from a live Private
+/// `DEVICE_LOCAL` compute buffer into guest RAM (`dst`) and retire so the
+/// copied bytes are immediately CPU-visible (`Private -> Shared` blit).
+pub(super) unsafe fn blit_download_from_compute_buffer_runs_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    src_id: u64,
+    src_offset: u64,
+    size: u64,
+    dst: &GuestRunSource,
+) -> Result<bool, DrawError> {
+    if size == 0 {
+        return Ok(true);
+    }
+    let Some((src_buf, src_span)) = pools
+        .compute_buffer_cache
+        .get(&src_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(false);
+    };
+    if src_offset.checked_add(size).is_none_or(|e| e > src_span) || dst.total_len < size {
+        return Ok(false);
+    }
+    pools.ensure_init(ctx, counters)?;
+
+    // Fast path: imported guest RAM available -> GPU copy directly from
+    // `src_buf` into `dst`'s guest RAM pages + retire for CPU visibility.
+    if ctx.caps.host_pointer.is_available() {
+        if let Some(pages) = dst.pages.as_deref() {
+            if !pages.is_empty() {
+                if let Ok(gather_sources) = build_gather_sources(ctx, pools, pages, size) {
+                    let mut scatter_copies: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> =
+                        Vec::with_capacity(gather_sources.len());
+                    for (guest_buf, copies) in gather_sources {
+                        let inverted: Vec<vk::BufferCopy> = copies
+                            .into_iter()
+                            .map(|c| {
+                                vk::BufferCopy::default()
+                                    .src_offset(src_offset + c.dst_offset)
+                                    .dst_offset(c.src_offset)
+                                    .size(c.size)
+                            })
+                            .collect();
+                        scatter_copies.push((guest_buf, inverted));
+                    }
+                    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+                    record_and_submit_compute_transfer(
+                        ctx,
+                        pools,
+                        counters,
+                        cb,
+                        fence,
+                        false,
+                        true,
+                        |dev, cb| {
+                            let pre = [vk::MemoryBarrier::default()
+                                .src_access_mask(
+                                    vk::AccessFlags::SHADER_WRITE
+                                        | vk::AccessFlags::TRANSFER_WRITE,
+                                )
+                                .dst_access_mask(
+                                    vk::AccessFlags::TRANSFER_READ
+                                        | vk::AccessFlags::TRANSFER_WRITE,
+                                )];
+                            dev.cmd_pipeline_barrier(
+                                cb,
+                                vk::PipelineStageFlags::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &pre,
+                                &[],
+                                &[],
+                            );
+                            for (guest_buf, copies) in &scatter_copies {
+                                dev.cmd_copy_buffer(cb, src_buf, *guest_buf, copies);
+                            }
+                            let post = [vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(
+                                    vk::AccessFlags::HOST_READ
+                                        | vk::AccessFlags::MEMORY_READ
+                                        | vk::AccessFlags::MEMORY_WRITE,
+                                )];
+                            dev.cmd_pipeline_barrier(
+                                cb,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::HOST
+                                    | vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::DependencyFlags::empty(),
+                                &post,
+                                &[],
+                                &[],
+                            );
+                        },
+                    )?;
+                    let now_ms = pools.idle_clock_ms();
+                    if let Some(entry) = pools.compute_buffer_cache.get_mut(&src_id) {
+                        entry.last_touch_ms = now_ms;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    // Fallback: chunked readback into host-VA `dst.runs`.
+    if dst.runs.is_empty() {
+        return Ok(false);
+    }
+    let mut off = 0u64;
+    while off < size {
+        let chunk = (size - off).min(PRIVATE_TRANSFER_CHUNK_BYTES);
+        let readback =
+            copy_device_chunk_to_readback(ctx, pools, counters, src_buf, src_offset + off, chunk)?;
+        crate::backend::vulkan::engine::pools::scatter_slot_to_runs(
+            ctx,
+            &readback,
+            &dst.runs,
+            dst.total_len,
+            0,
+            off,
+            off + chunk,
+            VkOp::ComputeExecMapStorageReadback,
+            VkOp::ComputeExecInvalidateStorageReadback,
+        )?;
+        counters.note_readback(chunk);
+        off += chunk;
+    }
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&src_id) {
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(true)
+}
+
+/// Download `[src_offset .. src_offset + size)` from a live Private
+/// `DEVICE_LOCAL` compute buffer into a `Vec<u8>` (fallback when guest-run
+/// mapping is unavailable).
+pub(super) unsafe fn blit_download_from_compute_buffer_bytes_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    src_id: u64,
+    src_offset: u64,
+    size: u64,
+) -> Result<Option<Vec<u8>>, DrawError> {
+    if size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let Some((src_buf, src_span)) = pools
+        .compute_buffer_cache
+        .get(&src_id)
+        .filter(|e| e.is_private && e.generation != 0)
+        .map(|e| (e.slot.buffer, e.span))
+    else {
+        return Ok(None);
+    };
+    if src_offset.checked_add(size).is_none_or(|e| e > src_span) {
+        return Ok(None);
+    }
+    let Ok(cap) = usize::try_from(size) else {
+        return Ok(None);
+    };
+    pools.ensure_init(ctx, counters)?;
+    let mut out = Vec::with_capacity(cap);
+    let mut off = 0u64;
+    while off < size {
+        let chunk = (size - off).min(PRIVATE_TRANSFER_CHUNK_BYTES);
+        let readback =
+            copy_device_chunk_to_readback(ctx, pools, counters, src_buf, src_offset + off, chunk)?;
+        let part = crate::backend::vulkan::engine::pools::read_back_slot_range(
+            ctx,
+            &readback,
+            0,
+            chunk,
+            VkOp::ComputeExecMapStorageReadback,
+            VkOp::ComputeExecInvalidateStorageReadback,
+        )?;
+        counters.note_readback(chunk);
+        out.extend_from_slice(&part);
+        off += chunk;
+    }
+    let now_ms = pools.idle_clock_ms();
+    if let Some(entry) = pools.compute_buffer_cache.get_mut(&src_id) {
+        entry.last_touch_ms = now_ms;
+    }
+    Ok(Some(out))
 }
 
 struct PreparedStorageImage {
@@ -1182,20 +2406,54 @@ pub(crate) unsafe fn execute_compute_inner(
             }
             let will_hit_resident_slot = res.vouched
                 && res.patch_runs.is_none()
+                && res.private_init.is_none()
                 && all_bindings_aligned
+                && !entry.is_private
                 && entry.span == group.total_len
                 && entry.generation == res.generation
                 && matches!(&resource.content, BufferContent::GuestRuns(src) if src.pages.as_ref().is_some_and(|pg| {
                     let is_single_run = pg.len() == 1
                         && pg[0].window_offset == 0
                         && pg[0].guest.requested() == src.total_len;
-                    !is_single_run && std::sync::Arc::ptr_eq(&entry.pages, pg)
+                    !is_single_run && entry.pages.as_ref().is_some_and(|ep| std::sync::Arc::ptr_eq(ep, pg))
                 }));
             !will_hit_resident_slot
         })
     };
     if needs_pre_flush {
         flush_dirty_compute_buffers_inner(ctx, pools, counters)?;
+    }
+    // If any group targets a currently-dirty Private resident WITHOUT
+    // satisfying the Private DEVICE_LOCAL rail (e.g. unaligned offset falling
+    // back to Rail 3 CPU staging), materialize that Private resident to guest
+    // RAM before Rail 3 reads `src.runs`.
+    let private_fallback_spill_ids: Vec<u64> = buffer_groups
+        .iter()
+        .filter_map(|group| {
+            let res = group.residency.as_ref()?;
+            let entry = pools.compute_buffer_cache.get(&res.resident_id)?;
+            if !entry.is_private || entry.generation == 0 || !entry.private_dirty_in_device {
+                return None;
+            }
+            let resource = &req.storage_buffers[group.resource_index];
+            let all_bindings_aligned = group
+                .bindings
+                .iter()
+                .all(|b| b.offset.is_multiple_of(ctx.guest_bind_offset_align));
+            let will_use_private_rail = res.private_init.is_some()
+                && all_bindings_aligned
+                && matches!(&resource.content, BufferContent::GuestRuns(_));
+            (!will_use_private_rail).then_some(res.resident_id)
+        })
+        .collect();
+    if !private_fallback_spill_ids.is_empty() {
+        let (_spilled, res) = materialize_private_compute_buffers_inner(
+            ctx,
+            pools,
+            counters,
+            &private_fallback_spill_ids,
+        );
+        res?;
     }
 
     // Claim the next ring slot — BEFORE any pool acquire, so a recycled slot
@@ -1249,11 +2507,15 @@ pub(crate) unsafe fn execute_compute_inner(
     let mut planned_scatter_tables: Vec<(vk::Buffer, vk::Buffer, u64, RunTable)> = Vec::new();
     let mut gather_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
     let mut scatter_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    let mut private_zero_fills: Vec<(vk::Buffer, u64)> = Vec::new();
+    let mut private_written_ids: Vec<u64> = Vec::new();
+    let mut private_dirty_ids: Vec<u64> = Vec::new();
     let mut resident_populated: Vec<(u64, u64)> = Vec::new();
     let mut writable_resident_groups: Vec<WritableResidentGroup> = Vec::new();
     let mut has_host_staged_buffers = false;
     let mut has_guest_direct_buffers = false;
     let mut has_guest_direct_writable = false;
+    let mut has_transient_guest_writable = false;
     let mut has_host_writable_buffers = false;
     let mut has_any_writable_buffer = false;
     let mut has_resident_compute_hit = false;
@@ -1284,8 +2546,251 @@ pub(crate) unsafe fn execute_compute_inner(
             .iter()
             .all(|b| b.offset.is_multiple_of(ctx.guest_bind_offset_align));
 
-        // Rail 1 & Rail 2: imported guest RAM (direct zero-copy or GPU gather/scatter).
+        // Rail 0: `MTLStorageModePrivate` purely `DEVICE_LOCAL` compute buffer.
+        // Never takes Rail 1 (guest system RAM) even when contiguous, never
+        // scatters back to guest RAM on dispatch/segment end, and works both
+        // with and without `VK_EXT_external_memory_host`.
         let mut handled = false;
+        if let (Some(res), BufferContent::GuestRuns(src)) =
+            (group.residency.as_ref(), &resource.content)
+        {
+            if let Some(private_init) = res.private_init {
+                if all_bindings_aligned && group.total_len > 0 {
+                    let now_ms = pools.idle_clock_ms();
+                    let hit_slot = pools
+                        .compute_buffer_cache
+                        .get_mut(&res.resident_id)
+                        .and_then(|e| {
+                            if res.vouched
+                                && e.is_private
+                                && e.span == group.total_len
+                                && e.generation == res.generation
+                            {
+                                e.last_touch_ms = now_ms;
+                                Some(e.slot.buffer)
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(slot_buf) = hit_slot {
+                        // Private cache HIT: zero guest gather, zero guest scatter!
+                        for b in &group.bindings {
+                            descriptor_buffers.push(DescriptorBufferBind {
+                                binding: b.binding,
+                                buffer: slot_buf,
+                                offset: b.offset,
+                                range: b.range,
+                            });
+                        }
+                        has_resident_compute_hit = true;
+                        counters
+                            .compute_buffer_cache_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        counters
+                            .compute_buffer_cache_hit_bytes
+                            .fetch_add(group.total_len, std::sync::atomic::Ordering::Relaxed);
+                        if group.any_writable {
+                            private_written_ids.push(res.resident_id);
+                            private_dirty_ids.push(res.resident_id);
+                            let bindings = group
+                                .bindings
+                                .iter()
+                                .filter(|b| b.writable)
+                                .map(|b| b.binding)
+                                .collect();
+                            post_buffer_actions
+                                .push(PostDispatchBufferAction::LandedOnGpu { bindings });
+                        }
+                        handled = true;
+                    } else {
+                        // Private cold enroll / reload (or recreate after DEVICE_LOST).
+                        counters
+                            .compute_buffer_cache_misses
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let reuse_slot = pools
+                            .compute_buffer_cache
+                            .get(&res.resident_id)
+                            .is_some_and(|e| {
+                                e.is_private
+                                    && e.span == group.total_len
+                                    && e.slot.size >= group.total_len
+                            });
+                        let (slot_buf, slot_size) = if reuse_slot {
+                            let e = pools
+                                .compute_buffer_cache
+                                .get_mut(&res.resident_id)
+                                .expect("checked above");
+                            e.last_touch_ms = now_ms;
+                            // Reset until `queue_submit` succeeds so an aborted
+                            // dispatch never exposes an uninitialized slot.
+                            e.generation = 0;
+                            e.pages = src.pages.clone();
+                            e.runs = std::sync::Arc::clone(&src.runs);
+                            e.private_dirty_in_device = false;
+                            (e.slot.buffer, e.slot.size)
+                        } else {
+                            if let Some(old) = pools.compute_buffer_cache.remove(&res.resident_id) {
+                                pools.compute_buffer_cache_bytes = pools
+                                    .compute_buffer_cache_bytes
+                                    .saturating_sub(old.span);
+                                pools.defer_dispose_resident_compute_buffer(old);
+                            }
+                            let slot = pools.acquire_guest_gather_owned(
+                                ctx,
+                                group.total_len,
+                                vk::BufferUsageFlags::STORAGE_BUFFER,
+                                counters,
+                            )?;
+                            let sb = slot.buffer;
+                            let ss = slot.size;
+                            pools.compute_buffer_cache_bytes = pools
+                                .compute_buffer_cache_bytes
+                                .saturating_add(group.total_len);
+                            pools.compute_buffer_cache.insert(
+                                res.resident_id,
+                                ResidentComputeBuffer {
+                                    slot,
+                                    span: group.total_len,
+                                    // Committed to `res.generation` only after
+                                    // `queue_submit` succeeds.
+                                    generation: 0,
+                                    pages: src.pages.clone(),
+                                    runs: std::sync::Arc::clone(&src.runs),
+                                    is_private: true,
+                                    // Committed only after `queue_submit` succeeds.
+                                    private_dirty_in_device: false,
+                                    gather_plan: None,
+                                    full_scatter_plan: None,
+                                    partial_scatter_plan: None,
+                                    dirty_ranges: Vec::new(),
+                                    last_touch_ms: now_ms,
+                                },
+                            );
+                            (sb, ss)
+                        };
+
+                        match private_init {
+                            PrivateBufferInit::ZeroFill => {
+                                // Pure GPU zero-init matching Metal's fresh
+                                // buffer contract: ZERO guest RAM gather!
+                                private_zero_fills.push((slot_buf, slot_size));
+                                private_dirty_ids.push(res.resident_id);
+                            }
+                            PrivateBufferInit::GatherFromGuest => {
+                                // One-time reload from guest transfer window
+                                // (pre-enroll blit or post-eviction spill).
+                                let mut gathered_gpu = false;
+                                if ctx.caps.host_pointer.is_available() {
+                                    if let Some(pages) = src.pages.as_deref() {
+                                        if !pages.is_empty() {
+                                            if let Ok(gather_sources) = build_gather_sources(
+                                                ctx,
+                                                pools,
+                                                pages,
+                                                group.total_len,
+                                            ) {
+                                                let gather_regions: u64 = gather_sources
+                                                    .iter()
+                                                    .map(|(_, copies)| copies.len() as u64)
+                                                    .sum();
+                                                let can_use_scatter_pipe = scatter_pipe.is_some()
+                                                    && group.total_len
+                                                        <= ctx.max_storage_buffer_range;
+                                                let built_gather_tables = if can_use_scatter_pipe {
+                                                    build_gather_tables_for_sources(
+                                                        ctx,
+                                                        counters,
+                                                        &gather_sources,
+                                                        group.total_len,
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(gtables) = built_gather_tables {
+                                                    for (guest_buf, gtable) in gtables {
+                                                        planned_gather_tables.push((
+                                                            guest_buf,
+                                                            slot_buf,
+                                                            group.total_len,
+                                                            gtable,
+                                                        ));
+                                                    }
+                                                } else {
+                                                    for (guest_buf, copies) in gather_sources {
+                                                        gather_copies
+                                                            .push((guest_buf, slot_buf, copies));
+                                                    }
+                                                }
+                                                pools.note_guest_read_recorded();
+                                                counters.note_buffer_guest_gather(
+                                                    group.total_len,
+                                                    gather_regions,
+                                                );
+                                                gathered_gpu = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !gathered_gpu {
+                                    pools.quiesce_guest_writes(ctx, counters)?;
+                                    let st = pools.acquire_staging(
+                                        ctx,
+                                        group.total_len,
+                                        vk::BufferUsageFlags::TRANSFER_SRC,
+                                        counters,
+                                    )?;
+                                    pools.write_staging_from_runs(
+                                        ctx,
+                                        &st,
+                                        &src.runs,
+                                        group.total_len,
+                                    )?;
+                                    gather_copies.push((
+                                        st.buffer,
+                                        slot_buf,
+                                        vec![vk::BufferCopy::default()
+                                            .src_offset(0)
+                                            .dst_offset(0)
+                                            .size(group.total_len)],
+                                    ));
+                                    has_host_staged_buffers = true;
+                                    total_gather_bytes =
+                                        total_gather_bytes.saturating_add(group.total_len);
+                                    counters.note_buffer_guest_gather(group.total_len, 1);
+                                }
+                            }
+                        }
+
+                        resident_populated.push((res.resident_id, res.generation));
+                        for b in &group.bindings {
+                            descriptor_buffers.push(DescriptorBufferBind {
+                                binding: b.binding,
+                                buffer: slot_buf,
+                                offset: b.offset,
+                                range: b.range,
+                            });
+                        }
+                        if group.any_writable {
+                            private_written_ids.push(res.resident_id);
+                            private_dirty_ids.push(res.resident_id);
+                            let bindings = group
+                                .bindings
+                                .iter()
+                                .filter(|b| b.writable)
+                                .map(|b| b.binding)
+                                .collect();
+                            post_buffer_actions
+                                .push(PostDispatchBufferAction::LandedOnGpu { bindings });
+                        }
+                        handled = true;
+                    }
+                }
+            }
+        }
+
+        // Rail 1 & Rail 2: imported guest RAM (direct zero-copy or GPU gather/scatter).
+        if !handled {
         if let BufferContent::GuestRuns(src) = &resource.content {
             if ctx.caps.host_pointer.is_available() && all_bindings_aligned {
                 if let Some(pages) = src.pages.as_deref() {
@@ -1342,9 +2847,12 @@ pub(crate) unsafe fn execute_compute_inner(
                                 .and_then(|e| {
                                     if res.vouched
                                         && res.patch_runs.is_none()
+                                        && !e.is_private
                                         && e.span == group.total_len
                                         && e.generation == res.generation
-                                        && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                        && e.pages
+                                            .as_ref()
+                                            .is_some_and(|ep| std::sync::Arc::ptr_eq(ep, &pages_arc))
                                     {
                                         e.last_touch_ms = now_ms;
                                         Some(e.slot.buffer)
@@ -1400,9 +2908,12 @@ pub(crate) unsafe fn execute_compute_inner(
                                         .compute_buffer_cache
                                         .get(&res.resident_id)
                                         .filter(|e| {
-                                            e.span == group.total_len
+                                            !e.is_private
+                                                && e.span == group.total_len
                                                 && e.generation == res.base_generation
-                                                && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                                && e.pages.as_ref().is_some_and(|ep| {
+                                                    std::sync::Arc::ptr_eq(ep, &pages_arc)
+                                                })
                                         })
                                         .map(|e| (e.slot.buffer, patch_pages))
                                 });
@@ -1525,9 +3036,12 @@ pub(crate) unsafe fn execute_compute_inner(
                                     .compute_buffer_cache
                                     .get(&res.resident_id)
                                     .filter(|e| {
-                                        e.span == group.total_len
+                                        !e.is_private
+                                            && e.span == group.total_len
                                             && e.slot.size >= group.total_len
-                                            && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                            && e.pages.as_ref().is_some_and(|ep| {
+                                                std::sync::Arc::ptr_eq(ep, &pages_arc)
+                                            })
                                     })
                                     .and_then(|e| {
                                         e.gather_plan.as_ref().map(|p| {
@@ -1597,9 +3111,12 @@ pub(crate) unsafe fn execute_compute_inner(
                                         .compute_buffer_cache
                                         .get(&res.resident_id)
                                         .is_some_and(|e| {
-                                            e.span == group.total_len
+                                            !e.is_private
+                                                && e.span == group.total_len
                                                 && e.slot.size >= group.total_len
-                                                && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                                && e.pages.as_ref().is_some_and(|ep| {
+                                                    std::sync::Arc::ptr_eq(ep, &pages_arc)
+                                                })
                                         });
                                     let slot_buf = if reuse_slot {
                                         let e = pools
@@ -1635,7 +3152,10 @@ pub(crate) unsafe fn execute_compute_inner(
                                                 // Updated to `res.generation` only after
                                                 // `queue_submit` succeeds.
                                                 generation: 0,
-                                                pages: std::sync::Arc::clone(&pages_arc),
+                                                pages: Some(std::sync::Arc::clone(&pages_arc)),
+                                                runs: std::sync::Arc::clone(&src.runs),
+                                                is_private: false,
+                                                private_dirty_in_device: false,
                                                 gather_plan: None,
                                                 full_scatter_plan: None,
                                                 partial_scatter_plan: None,
@@ -1802,6 +3322,7 @@ pub(crate) unsafe fn execute_compute_inner(
                             };
 
                             if group.any_writable {
+                                has_transient_guest_writable = true;
                                 let mut scatter_planned = false;
                                 if group.write_ranges.as_slice() == [(0, group.total_len)] {
                                     if let Some(gtables) = group_gather_tables.as_ref() {
@@ -1902,6 +3423,7 @@ pub(crate) unsafe fn execute_compute_inner(
                     }
                 }
             }
+        }
         }
 
         // If a writable group with residency fell back to Rail 1/3/4 instead of
@@ -2674,17 +4196,19 @@ pub(crate) unsafe fn execute_compute_inner(
         );
     }
 
-    // Pre-dispatch GPU gathers (imported guest RAM → DEVICE_LOCAL slots).
+    // Pre-dispatch GPU gathers (imported guest RAM → DEVICE_LOCAL slots) and
+    // cold Private zero-fills (`vkCmdFillBuffer(0)`).
     let has_gather_dispatches = !gather_dispatches.is_empty();
     let has_gather_copies = !gather_copies.is_empty();
-    if has_gather_dispatches || has_gather_copies {
+    let has_private_zero_fills = !private_zero_fills.is_empty();
+    if has_gather_dispatches || has_gather_copies || has_private_zero_fills {
         let mut dst_stage = vk::PipelineStageFlags::empty();
         let mut dst_access = vk::AccessFlags::empty();
         if has_gather_dispatches {
             dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
             dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
         }
-        if has_gather_copies {
+        if has_gather_copies || has_private_zero_fills {
             dst_stage |= vk::PipelineStageFlags::TRANSFER;
             dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
         }
@@ -2716,11 +4240,15 @@ pub(crate) unsafe fn execute_compute_inner(
             ctx.device
                 .cmd_copy_buffer(cb, *src_buf, *dst_buf, copies);
         }
+        for &(dst_buf, fill_size) in &private_zero_fills {
+            ctx.device.cmd_fill_buffer(cb, dst_buf, 0, fill_size, 0);
+        }
     }
 
     // Make host-staged SSBOs, direct guest-RAM SSBOs, resident DEVICE_LOCAL
-    // SSBOs (possibly written by an earlier submission on the same queue), and
-    // gathered DEVICE_LOCAL SSBOs visible to the main compute dispatch.
+    // SSBOs (possibly written by an earlier compute dispatch or GPU blit on
+    // the same queue), and gathered/zero-filled DEVICE_LOCAL SSBOs visible to
+    // the main compute dispatch.
     if !descriptor_buffers.is_empty() {
         let mut src_stage = vk::PipelineStageFlags::empty();
         let mut src_access = vk::AccessFlags::empty();
@@ -2736,7 +4264,7 @@ pub(crate) unsafe fn execute_compute_inner(
             src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
             src_access |= vk::AccessFlags::SHADER_WRITE;
         }
-        if has_gather_copies {
+        if has_gather_copies || has_private_zero_fills || has_resident_compute_hit {
             src_stage |= vk::PipelineStageFlags::TRANSFER;
             src_access |= vk::AccessFlags::TRANSFER_WRITE;
         }
@@ -2833,6 +4361,7 @@ pub(crate) unsafe fn execute_compute_inner(
             || has_guest_direct_writable
             || has_scatter_dispatches
             || !writable_resident_groups.is_empty()
+            || !private_written_ids.is_empty()
         {
             src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
             src_access |= vk::AccessFlags::SHADER_WRITE;
@@ -2950,26 +4479,40 @@ pub(crate) unsafe fn execute_compute_inner(
         Err(e) => return Err(DrawError::VkCall(VkCall::new(VkOp::ComputeExecSubmit, e))),
     }
 
-    // Commit populated resident buffer generations only after queue_submit
-    // succeeded so a failed/aborted recording never marks an unpopulated slot
-    // as current.
+    // Commit populated resident buffer generations and Private dirty state
+    // only after queue_submit succeeded so a failed/aborted recording never
+    // marks an unpopulated slot as current.
     for (rid, gen) in resident_populated {
         if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
             entry.generation = gen;
+        }
+    }
+    for &rid in &private_dirty_ids {
+        if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+            entry.private_dirty_in_device = true;
         }
     }
 
     // When `defer_resident_scatter` is active (more dispatches follow inside
     // the same `SEGMENT_TYPE_COMPUTE` encoder with no CPU readbacks), keep the
     // submission asynchronous and record deferred dirty ranges for end-of-segment
-    // scatter. Otherwise retire the ring synchronously so guest RAM is coherent
-    // on return.
+    // scatter. Private-only writes never need guest-RAM scatter and do not arm
+    // `COMPUTE_DIRTY_DEBT`. Otherwise retire the ring synchronously so guest
+    // RAM is coherent on return.
+    let has_shared_writable_buffer = compute_dispatch_has_shared_writable(
+        has_host_writable_buffers,
+        has_guest_direct_writable,
+        has_transient_guest_writable,
+        !writable_resident_groups.is_empty(),
+        has_scatter_dispatches,
+        has_scatter_copies,
+    );
     let skip_retire = if defer_resident_scatter {
         simg_slots.is_empty()
             && !has_host_writable_buffers
             && total_gather_bytes <= COMPUTE_LARGE_GATHER_RETIRE_BYTES
     } else {
-        !has_any_writable_buffer
+        !has_shared_writable_buffer
             && resident_flushed_ids.is_empty()
             && !pools.compute_segment_writes_pending
             && simg_slots.is_empty()
@@ -2991,7 +4534,7 @@ pub(crate) unsafe fn execute_compute_inner(
                 }
             }
         }
-        if has_any_writable_buffer {
+        if has_shared_writable_buffer {
             pools.compute_segment_writes_pending = true;
             super::set_compute_dirty_debt();
         }
@@ -3962,6 +5505,7 @@ mod tests {
             base_generation: 11,
             vouched: false,
             patch_runs: Some(Arc::clone(&patch_arc)),
+            private_init: None,
         };
         let resources = vec![
             ComputeBufferResource::from_guest_runs(0, src.clone(), 0, page, false)
@@ -3977,5 +5521,114 @@ mod tests {
         );
         assert_eq!(groups[0].bindings.len(), 2);
         assert_eq!(groups[0].write_ranges, vec![(2 * page, 3 * page)]);
+    }
+
+    #[test]
+    fn split_fill_buffer_range_covers_every_byte_with_4_byte_aligned_body() {
+        assert_eq!(split_fill_buffer_range(0, 0), (None, None, None));
+        assert_eq!(split_fill_buffer_range(5, 0), (None, None, None));
+
+        // Exhaustively verify every `(offset, len)` combination up to 32 bytes.
+        for offset in 0u64..16 {
+            for len in 1u64..32 {
+                let (head, body, tail) = split_fill_buffer_range(offset, len);
+                let mut cursor = offset;
+                if let Some((h_off, h_len)) = head {
+                    assert_eq!(h_off, cursor);
+                    assert!(h_len > 0 && h_len <= 3);
+                    cursor += h_len as u64;
+                }
+                if let Some((b_off, b_len)) = body {
+                    assert_eq!(b_off, cursor);
+                    assert_eq!(b_off % 4, 0, "body offset must be 4-byte aligned");
+                    assert_eq!(b_len % 4, 0, "body len must be 4-byte aligned");
+                    assert!(b_len > 0);
+                    cursor += b_len;
+                }
+                if let Some((t_off, t_len)) = tail {
+                    assert_eq!(t_off, cursor);
+                    assert!(t_len > 0 && t_len <= 3);
+                    cursor += t_len as u64;
+                }
+                assert_eq!(
+                    cursor,
+                    offset + len,
+                    "coverage mismatch for offset={offset} len={len}"
+                );
+            }
+        }
+
+        // Large 1.25 GiB fill with unaligned head & tail.
+        let large = (1280u64 << 20) + 7;
+        let (head, body, tail) = split_fill_buffer_range(3, large);
+        assert_eq!(head, Some((3, 1)));
+        assert_eq!(body, Some((4, (1280u64 << 20) + 4)));
+        assert_eq!(tail, Some(((1280u64 << 20) + 8, 2)));
+    }
+
+    #[test]
+    fn group_storage_buffers_coalesces_multi_offset_private_bindings() {
+        use std::sync::Arc;
+
+        let src = super::super::types::GuestRunSource {
+            runs: Arc::new(Vec::new()),
+            total_len: 1024 * 1024,
+            row_length_texels: 0,
+            pages: None,
+        };
+        let res = ComputeBufferResidency {
+            resident_id: 99,
+            generation: 1,
+            base_generation: 0,
+            vouched: false,
+            patch_runs: None,
+            private_init: Some(PrivateBufferInit::ZeroFill),
+        };
+        let resources = vec![
+            ComputeBufferResource::from_guest_runs(0, src.clone(), 0, 256 * 1024, false)
+                .with_residency(res.clone()),
+            ComputeBufferResource::from_guest_runs(1, src, 512 * 1024, 256 * 1024, true)
+                .with_residency(res),
+        ];
+        let groups = group_storage_buffers(&resources, 256);
+        assert_eq!(
+            groups.len(),
+            1,
+            "multi-offset bindings into one Private allocation must coalesce into one BufferGroup"
+        );
+        assert!(groups[0].any_writable);
+        assert_eq!(groups[0].bindings.len(), 2);
+        assert_eq!(groups[0].bindings[0].offset, 0);
+        assert_eq!(groups[0].bindings[1].offset, 512 * 1024);
+    }
+
+    #[test]
+    fn compute_dispatch_has_shared_writable_tracks_transient_rail2_but_excludes_private_only() {
+        // Private-only writable dispatch: none of the Shared guest-write rails fired.
+        assert!(!compute_dispatch_has_shared_writable(
+            false, false, false, false, false, false
+        ));
+        // Non-resident transient Rail 2 writable Shared buffer (e.g. scattered < 64 KiB):
+        // MUST report true so `!defer_resident_scatter` retires synchronously and
+        // `defer_resident_scatter` arms `COMPUTE_DIRTY_DEBT`.
+        assert!(compute_dispatch_has_shared_writable(
+            false, false, true, false, false, false
+        ));
+        assert!(compute_dispatch_has_shared_writable(
+            false, false, false, false, true, false
+        ));
+        assert!(compute_dispatch_has_shared_writable(
+            false, false, false, false, false, true
+        ));
+        // Host staging, direct guest RAM, and resident Shared writable groups all report true.
+        assert!(compute_dispatch_has_shared_writable(
+            true, false, false, false, false, false
+        ));
+        assert!(compute_dispatch_has_shared_writable(
+            false, true, false, false, false, false
+        ));
+        assert!(compute_dispatch_has_shared_writable(
+            false, false, false, true, false, false
+        ));
     }
 }

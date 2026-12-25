@@ -2266,7 +2266,7 @@ pub fn fill_render_command<M: HostMemory + HostOps>(
     fill: &IcbRenderFill,
 ) -> Result<(), IcbStatus> {
     use crate::backend::metal::runtime::{new_buffer_from_host, system_device};
-    use crate::runtime::compute_exec::{stage_buffer, ComputeBufferBind};
+    use crate::runtime::compute_exec::{stage_buffer_metal as stage_buffer, ComputeBufferBind};
     use crate::runtime::decode::resource::{
         decode_function_descriptor, decode_render_pipeline_descriptor, FunctionDescriptor,
         OBJECT_TYPE_FUNCTION, OBJECT_TYPE_TYPE7,
@@ -3038,7 +3038,9 @@ pub fn fill_compute_command<M: HostMemory + HostOps>(
 ) -> Result<(), IcbStatus> {
     use crate::backend::metal::raw_metal::mtl_size;
     use crate::backend::metal::runtime::{new_buffer_from_host, system_device};
-    use crate::runtime::compute_exec::{load_compute_pipeline, stage_buffer, ComputeBufferBind};
+    use crate::runtime::compute_exec::{
+        load_compute_pipeline, stage_buffer_metal as stage_buffer, ComputeBufferBind,
+    };
     use crate::runtime::mtlb::{load_mtlb, AirLoadRail};
 
     if icb_ref == 0 {

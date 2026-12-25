@@ -135,6 +135,15 @@ pub fn apply(
         // second spelling of one fact is a divergence waiting to happen.
         if !hit {
             state.buffer_write_gen.note_write(task_id, object_id);
+            #[cfg(feature = "backend-vulkan")]
+            {
+                let invalidated = state
+                    .compute_buffer_witness
+                    .invalidate_private_ref_from_guest(task_id, object_id);
+                if !invalidated.is_empty() {
+                    state.retired_compute_buffers.extend(invalidated);
+                }
+            }
             if crate::observe::draw_log_enabled() {
                 let stamp = state.buffer_write_gen.stamp(task_id, object_id);
                 crate::observe::line(format!(

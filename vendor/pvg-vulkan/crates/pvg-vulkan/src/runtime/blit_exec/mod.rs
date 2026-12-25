@@ -429,6 +429,7 @@ fn note_copy_region_io(
 struct LinearBuffer {
     gva: u64,
     size: u64,
+    is_private: bool,
 }
 
 struct LinearTextureLevel {
@@ -571,7 +572,11 @@ fn resolve_buffer<M: HostMemory + HostOps>(
     let Some((gva, size)) = buf.backing_gva_size(state.page_shift) else {
         return Err(br(BlitStatus::MissingResource, "buf_no_backing"));
     };
-    Ok(LinearBuffer { gva, size })
+    Ok(LinearBuffer {
+        gva,
+        size,
+        is_private: buf.is_private(),
+    })
 }
 
 fn resolve_texture_backing<M: HostMemory + HostOps>(
@@ -1591,6 +1596,7 @@ fn exec_fill_buffer<M: HostMemory + HostOps>(
     if cmd.range_length == 0 {
         return BlitStatus::ZeroExtent;
     }
+    crate::runtime::compute_exec::drain_retired_compute_buffers(state);
     let buf = match resolve_buffer(state, host, task_id, cmd.buffer) {
         Ok(b) => b,
         Err(st) => return st,
@@ -1602,8 +1608,53 @@ fn exec_fill_buffer<M: HostMemory + HostOps>(
         Some(v) => v,
         None => return br(BlitStatus::Bounds, "fill_gva_overflow"),
     };
+    #[cfg(feature = "backend-vulkan")]
+    if let Some(res) = state
+        .compute_buffer_witness
+        .find_private_resident(task_id, cmd.buffer, buf.gva, buf.size)
+    {
+        match crate::backend::vulkan::engine::blit_fill_compute_buffer(
+            res.resident_id,
+            cmd.range_location,
+            cmd.range_length,
+            cmd.fill_value,
+        ) {
+            Ok(true) => return BlitStatus::Ok,
+            Ok(false) | Err(_) => {
+                // Slot absent or GPU fill failed: spill & demote out of Private
+                // residency (safe no-op if absent) and fall back to guest RAM.
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.buffer,
+                    buf.gva,
+                    buf.size,
+                    true,
+                );
+            }
+        }
+    }
+    crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+        state,
+        task_id,
+        cmd.buffer,
+        buf.gva,
+        buf.size,
+        true,
+    );
     match write_fill_range(host, state, task_id, gva, cmd.range_length, cmd.fill_value) {
-        Ok(()) => BlitStatus::Ok,
+        Ok(()) => {
+            if buf.is_private {
+                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    cmd.buffer,
+                    buf.gva,
+                    buf.size,
+                );
+            }
+            BlitStatus::Ok
+        }
         Err(st) => st,
     }
 }
@@ -1649,6 +1700,7 @@ fn exec_fill_buffer_pattern4<M: HostMemory + HostOps>(
     if !cmd.range_location.is_multiple_of(pattern.len() as u64) {
         return br(BlitStatus::Unsupported, "fill_pattern4_unaligned_range");
     }
+    crate::runtime::compute_exec::drain_retired_compute_buffers(state);
     let buf = match resolve_buffer(state, host, task_id, cmd.buffer) {
         Ok(b) => b,
         Err(st) => return st,
@@ -1660,8 +1712,51 @@ fn exec_fill_buffer_pattern4<M: HostMemory + HostOps>(
         Some(v) => v,
         None => return br(BlitStatus::Bounds, "fill_pattern4_gva_overflow"),
     };
+    #[cfg(feature = "backend-vulkan")]
+    if let Some(res) = state
+        .compute_buffer_witness
+        .find_private_resident(task_id, cmd.buffer, buf.gva, buf.size)
+    {
+        match crate::backend::vulkan::engine::blit_fill_compute_buffer_pattern4(
+            res.resident_id,
+            cmd.range_location,
+            cmd.range_length,
+            cmd.fill_pattern,
+        ) {
+            Ok(true) => return BlitStatus::Ok,
+            Ok(false) | Err(_) => {
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.buffer,
+                    buf.gva,
+                    buf.size,
+                    true,
+                );
+            }
+        }
+    }
+    crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+        state,
+        task_id,
+        cmd.buffer,
+        buf.gva,
+        buf.size,
+        true,
+    );
     match write_fill_pattern(host, state, task_id, gva, cmd.range_length, &pattern) {
-        Ok(()) => BlitStatus::Ok,
+        Ok(()) => {
+            if buf.is_private {
+                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    cmd.buffer,
+                    buf.gva,
+                    buf.size,
+                );
+            }
+            BlitStatus::Ok
+        }
         Err(st) => st,
     }
 }
@@ -1675,6 +1770,7 @@ fn exec_copy_buffer_to_buffer<M: HostMemory + HostOps>(
     if cmd.size == 0 {
         return BlitStatus::ZeroExtent;
     }
+    crate::runtime::compute_exec::drain_retired_compute_buffers(state);
     let src = match resolve_buffer(state, host, task_id, cmd.source) {
         Ok(b) => b,
         Err(st) => return st,
@@ -1708,8 +1804,239 @@ fn exec_copy_buffer_to_buffer<M: HostMemory + HostOps>(
         Some(v) => v,
         None => return br(BlitStatus::Bounds, "b2b_dst_gva_overflow"),
     };
+
+    #[cfg(feature = "backend-vulkan")]
+    {
+        let src_res = state
+            .compute_buffer_witness
+            .find_private_resident(task_id, cmd.source, src.gva, src.size);
+        let dst_res = state
+            .compute_buffer_witness
+            .find_private_resident(task_id, cmd.destination, dst.gva, dst.size);
+        match (src_res, dst_res) {
+            // Private -> Private: direct GPU DEVICE_LOCAL copy, zero guest RAM I/O.
+            (Some(sr), Some(dr)) => {
+                if let Ok(true) =
+                    crate::backend::vulkan::engine::blit_copy_compute_buffer_to_buffer(
+                        sr.resident_id,
+                        cmd.source_offset,
+                        dr.resident_id,
+                        cmd.destination_offset,
+                        cmd.size,
+                    )
+                {
+                    return BlitStatus::Ok;
+                }
+                crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+                    state, task_id, src.gva, src.size,
+                );
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                    true,
+                );
+            }
+            // Shared (or non-resident) -> Private: upload directly into dst's DEVICE_LOCAL slot.
+            (None, Some(dr)) => {
+                crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+                    state, task_id, src.gva, src.size,
+                );
+                crate::runtime::render_writeback::settle_guest_writes(
+                    crate::runtime::render_writeback::SettleSite::BufferGuestRead,
+                );
+                let cap =
+                    (cmd.source_offset.saturating_add(cmd.size) < src.size).then_some(cmd.size);
+                let uploaded = if let Some(resolved) =
+                    crate::runtime::draw::resolve_bound_buffer_runs(
+                        state,
+                        host,
+                        task_id,
+                        cmd.source,
+                        src.gva,
+                        cmd.source_offset,
+                        cmd.size,
+                        cap,
+                    ) {
+                    crate::backend::vulkan::engine::blit_upload_to_compute_buffer_runs(
+                        dr.resident_id,
+                        cmd.destination_offset,
+                        cmd.size,
+                        &resolved.source,
+                    )
+                    .unwrap_or(false)
+                } else {
+                    let mut all_ok = true;
+                    let mut done = 0u64;
+                    let mut buf_chunk = vec![0u8; (cmd.size as usize).min(CHUNK)];
+                    while done < cmd.size {
+                        let take = ((cmd.size - done) as usize).min(buf_chunk.len());
+                        if gva_mem::read_task_gva_by_id(
+                            host,
+                            &state.tasks,
+                            task_id,
+                            s + done,
+                            &mut buf_chunk[..take],
+                            state.page_shift,
+                        )
+                        .is_err()
+                        {
+                            return br(BlitStatus::GuestIo, "b2b_private_upload_read_io");
+                        }
+                        if !crate::backend::vulkan::engine::blit_upload_to_compute_buffer_bytes(
+                            dr.resident_id,
+                            cmd.destination_offset + done,
+                            &buf_chunk[..take],
+                        )
+                        .unwrap_or(false)
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        done += take as u64;
+                    }
+                    all_ok
+                };
+                if uploaded {
+                    return BlitStatus::Ok;
+                }
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                    true,
+                );
+            }
+            // Private -> Shared (or non-resident Private): GPU download to CPU-visible
+            // guest RAM while keeping `src` resident in DEVICE_LOCAL.
+            (Some(sr), None) => {
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                    true,
+                );
+                // Settle any pending deferred Shared compute or render writes
+                // before overwriting `dst` in guest RAM.
+                crate::runtime::render_writeback::settle_guest_writes(
+                    crate::runtime::render_writeback::SettleSite::BufferGuestRead,
+                );
+                let cap = (cmd.destination_offset.saturating_add(cmd.size) < dst.size)
+                    .then_some(cmd.size);
+                if let Some(resolved) = crate::runtime::draw::resolve_bound_buffer_runs(
+                    state,
+                    host,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    cmd.destination_offset,
+                    cmd.size,
+                    cap,
+                ) {
+                    match crate::backend::vulkan::engine::blit_download_from_compute_buffer_runs(
+                        sr.resident_id,
+                        cmd.source_offset,
+                        cmd.size,
+                        &resolved.source,
+                    ) {
+                        Ok(true) => {
+                            state.note_host_wrote_page_slices(&[resolved.gpas.as_slice()]);
+                            if dst.is_private {
+                                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                                    state,
+                                    task_id,
+                                    cmd.destination,
+                                    dst.gva,
+                                    dst.size,
+                                );
+                            }
+                            return BlitStatus::Ok;
+                        }
+                        Err(_) => {
+                            // Fail-closed: a partial chunked download may have
+                            // written earlier guest pages before returning Err.
+                            state.note_host_wrote_page_slices(&[resolved.gpas.as_slice()]);
+                        }
+                        Ok(false) => {}
+                    }
+                }
+                if let Ok(Some(bytes)) =
+                    crate::backend::vulkan::engine::blit_download_from_compute_buffer_bytes(
+                        sr.resident_id,
+                        cmd.source_offset,
+                        cmd.size,
+                    )
+                {
+                    let allowed = dest_window(state, host, task_id, d, cmd.size);
+                    if gva_mem::write_task_gva_product_within(
+                        state,
+                        host,
+                        task_id,
+                        d,
+                        &bytes,
+                        allowed.as_ref(),
+                    )
+                    .is_err()
+                    {
+                        return br(BlitStatus::GuestIo, "b2b_private_download_write_io");
+                    }
+                    if dst.is_private {
+                        crate::runtime::compute_exec::note_private_buffer_guest_written(
+                            state,
+                            task_id,
+                            cmd.destination,
+                            dst.gva,
+                            dst.size,
+                        );
+                    }
+                    return BlitStatus::Ok;
+                }
+                // Engine slot absent or GPU download failed: spill & demote
+                // (safe no-op if absent) and fall back to guest-RAM copy.
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.source,
+                    src.gva,
+                    src.size,
+                    true,
+                );
+            }
+            (None, None) => {
+                crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+                    state, task_id, src.gva, src.size,
+                );
+                crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                    true,
+                );
+            }
+        }
+    }
+
     match copy_bytes(host, state, task_id, s, d, cmd.size) {
-        Ok(()) => BlitStatus::Ok,
+        Ok(()) => {
+            if dst.is_private {
+                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                );
+            }
+            BlitStatus::Ok
+        }
         Err(st) => st,
     }
 }
@@ -2116,10 +2443,16 @@ fn exec_copy_buffer_to_texture<M: HostMemory + HostOps>(
     task_id: u32,
     cmd: &Command,
 ) -> BlitStatus {
+    crate::runtime::compute_exec::drain_retired_compute_buffers(state);
     let src = match resolve_buffer(state, host, task_id, cmd.source) {
         Ok(b) => b,
         Err(st) => return st,
     };
+    // Ensure any live Private `DEVICE_LOCAL` compute buffer backing `src` is
+    // mirrored in its guest transfer window before reading rows into the texture.
+    crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+        state, task_id, src.gva, src.size,
+    );
     let dst = match resolve_texture_backing(
         state,
         host,
@@ -2382,6 +2715,7 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
         Err(st) => return st,
     };
     let repack = pixel_format::blit_aspect_needs_repack(src.pixel_format(), aspect);
+    crate::runtime::compute_exec::drain_retired_compute_buffers(state);
     let dst = match resolve_buffer(state, host, task_id, cmd.destination) {
         Ok(b) => b,
         Err(st) => return st,
@@ -2420,6 +2754,17 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
     if copy_w == 0 || copy_h == 0 || copy_d == 0 {
         return BlitStatus::ZeroExtent;
     }
+    // Spill & demote any live Private `DEVICE_LOCAL` compute buffer backing
+    // `dst` before writing texture rows into its guest transfer window so
+    // untouched sub-ranges are preserved and the next compute enroll reloads.
+    crate::runtime::compute_exec::demote_live_private_buffers_to_guest(
+        state,
+        task_id,
+        cmd.destination,
+        dst.gva,
+        dst.size,
+        true,
+    );
     let row_bytes = match copy_w.checked_mul(copy_bpp as u64) {
         Some(v) => v,
         None => return br(BlitStatus::Capacity, "t2b_row_bytes_overflow"),
@@ -2469,6 +2814,15 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
             Err(st) => st,
         };
         if status == BlitStatus::Ok {
+            if dst.is_private {
+                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                );
+            }
             note_feedback_copy(
                 task_id, cmd, &src, "repack", copy_w, copy_h, copy_d, row_bytes, None,
             );
@@ -2522,6 +2876,15 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
             Err(st) => st,
         };
         if status == BlitStatus::Ok {
+            if dst.is_private {
+                crate::runtime::compute_exec::note_private_buffer_guest_written(
+                    state,
+                    task_id,
+                    cmd.destination,
+                    dst.gva,
+                    dst.size,
+                );
+            }
             note_feedback_copy(
                 task_id, cmd, &src, "linear", copy_w, copy_h, copy_d, row_bytes, None,
             );
@@ -2596,6 +2959,15 @@ fn exec_copy_texture_to_buffer<M: HostMemory + HostOps>(
                 return br(BlitStatus::GuestIo, "t2b_stage_write_io");
             }
         }
+    }
+    if dst.is_private {
+        crate::runtime::compute_exec::note_private_buffer_guest_written(
+            state,
+            task_id,
+            cmd.destination,
+            dst.gva,
+            dst.size,
+        );
     }
     note_feedback_copy(
         task_id,
