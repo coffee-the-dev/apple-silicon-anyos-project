@@ -4,12 +4,15 @@
 //! every consumer runs before final id canonicalization.
 
 use spirv::Word;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EmitSidecar {
     /// Emitted `OpTypeStruct` id -> exact AIR member offsets, including backend padding members.
     pub(crate) air_struct_offsets: HashMap<Word, Vec<u32>>,
+    /// Emitted `StorageClass::Private` `OpVariable` ids originating from AIR `addrspace(2) constant`
+    /// globals. Eligible for kernel-only promotion to `StorageClass::Workgroup`.
+    pub(crate) addrspace2_constant_globals: HashSet<Word>,
     pub(crate) buffer_address_words: Vec<BufferAddressWord>,
     pub(crate) local_pointer_field_stores: Vec<LocalPointerFieldStore>,
     pub(crate) local_pointer_field_loads: Vec<LocalPointerFieldLoad>,
@@ -94,6 +97,10 @@ impl EmitSidecar {
         self.air_struct_offsets = std::mem::take(&mut self.air_struct_offsets)
             .into_iter()
             .map(|(id, offsets)| (remap.get(&id).copied().unwrap_or(id), offsets))
+            .collect();
+        self.addrspace2_constant_globals = std::mem::take(&mut self.addrspace2_constant_globals)
+            .into_iter()
+            .map(|id| remap.get(&id).copied().unwrap_or(id))
             .collect();
     }
 
@@ -264,6 +271,7 @@ mod tests {
     fn whole_module_substitution_remaps_every_sidecar_id_field() {
         let mut sidecar = EmitSidecar {
             air_struct_offsets: HashMap::from([(5, vec![0, 16])]),
+            addrspace2_constant_globals: HashSet::from([7]),
             buffer_address_words: vec![BufferAddressWord {
                 id: 10,
                 param_index: 2,
@@ -300,12 +308,15 @@ mod tests {
             (50, 150),
             (51, 151),
             (5, 105),
+            (7, 107),
         ]);
 
         sidecar.remap_ids(&remap);
 
         assert_eq!(sidecar.air_struct_offsets.get(&105), Some(&vec![0, 16]));
         assert!(!sidecar.air_struct_offsets.contains_key(&5));
+        assert!(sidecar.addrspace2_constant_globals.contains(&107));
+        assert!(!sidecar.addrspace2_constant_globals.contains(&7));
         assert_eq!(sidecar.buffer_address_words[0].id, 110);
         assert_eq!(sidecar.local_pointer_field_stores[0].id, 120);
         assert_eq!(sidecar.local_pointer_field_stores[0].source, 121);

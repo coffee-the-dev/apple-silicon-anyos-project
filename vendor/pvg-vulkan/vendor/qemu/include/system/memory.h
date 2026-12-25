@@ -1238,6 +1238,18 @@ typedef bool (*flatview_cb)(Int128 start,
  */
 void flatview_for_each_range(FlatView *fv, flatview_cb cb, void *opaque);
 
+/**
+ * address_space_get_flatview: Acquire a counted reference to @as's current
+ * #FlatView. Safe off the BQL from any RCU-registered thread; release with
+ * flatview_unref(), which defers #MemoryRegion unrefs via call_rcu().
+ */
+FlatView *address_space_get_flatview(const AddressSpace *as);
+
+/**
+ * flatview_unref: Drop a reference acquired from address_space_get_flatview().
+ */
+void flatview_unref(FlatView *view);
+
 static inline bool MemoryRegionSection_eq(MemoryRegionSection *a,
                                           MemoryRegionSection *b)
 {

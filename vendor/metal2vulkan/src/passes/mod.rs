@@ -57,6 +57,12 @@ pub struct TransformOptions {
     /// denormals. Vulkan exposes this only through optional float-controls features, so the native
     /// path records the request but does not emit a portability-breaking execution mode.
     pub denorm_flush_to_zero_f32: bool,
+    /// AIR `air.compile.fast_math_disable` disables floating-point contraction and algebraic
+    /// reassociation (such as folding `(x + C) - C` to `x`) and preserves IEEE-754 `half`
+    /// subnormals. Lowered via core SPIR-V `NoContraction` decorations on floating-point
+    /// arithmetic instructions and, when `OpTypeFloat 16` survives in the module, SPIR-V 1.4
+    /// `OpExecutionMode ... DenormPreserve 16` with `OpCapability DenormPreserve`.
+    pub fast_math_disable: bool,
 }
 
 impl Default for TransformOptions {
@@ -67,6 +73,7 @@ impl Default for TransformOptions {
             kernel_threads_per_grid: None,
             simd_cluster32: false,
             denorm_flush_to_zero_f32: false,
+            fast_math_disable: false,
         }
     }
 }
@@ -128,6 +135,8 @@ pub(in crate::passes) enum SynthCacheKey {
     SubgroupLocalInvocationIdInputVar,
     /// The singleton `LocalInvocationIndex` builtin Input variable used by portable tile shuffles.
     LocalInvocationIndexInputVar,
+    /// Undecorated `OpTypeStruct <elem> <elem>` minted for `OpUMulExtended` / `OpSMulExtended`.
+    MulExtendedPair { elem: Word },
 }
 
 /// All state needed while rewriting; the module owns result-id allocation.
@@ -212,6 +221,9 @@ struct Ctx {
     default_null_image_vars: HashMap<(Dim, bool), Word>,
     /// Fragment output rewrite created a `BuiltIn FragDepth` Output variable.
     writes_frag_depth: bool,
+    /// `air.compile.fast_math_disable`: decorate FP arithmetic with `NoContraction` and emit
+    /// `DenormPreserve 16` when `OpTypeFloat 16` survives in the finalized module.
+    fast_math_disable: bool,
 }
 
 impl Ctx {
@@ -268,6 +280,7 @@ impl Ctx {
             sampler_states: HashMap::new(),
             default_null_image_vars: HashMap::new(),
             writes_frag_depth: false,
+            fast_math_disable: options.fast_math_disable,
         }
     }
 }
@@ -478,6 +491,24 @@ impl Ctx {
             Op::TypeArray,
             id,
             vec![Operand::IdRef(elem), Operand::IdRef(len_c)],
+        ));
+        self.synth_cache.insert(key, id);
+        id
+    }
+
+    /// Get or create an undecorated `OpTypeStruct <elem> <elem>` for `OpUMulExtended` /
+    /// `OpSMulExtended`. Kept distinct from storage structs so it never collides with a
+    /// `Block`-decorated interface struct that happens to have two matching fields.
+    fn ty_mul_extended_pair(&mut self, elem: Word) -> Word {
+        let key = SynthCacheKey::MulExtendedPair { elem };
+        if let Some(&id) = self.synth_cache.get(&key) {
+            return id;
+        }
+        let id = self.module.fresh_id();
+        self.new_globals.push(type_inst(
+            Op::TypeStruct,
+            id,
+            vec![Operand::IdRef(elem), Operand::IdRef(elem)],
         ));
         self.synth_cache.insert(key, id);
         id
@@ -1616,6 +1647,7 @@ pub(crate) fn transform_with_options_and_sidecar(
     if matches!(stage, Stage::Kernel) {
         workgroup::unroll_small_workgroup_atomic_loops(&mut ctx, entry_idx);
         workgroup::zero_initialize_workgroup_memory(&mut ctx, entry_idx);
+        workgroup::promote_small_const_private_arrays(&mut ctx, entry_idx);
     }
     // 2f) drop blocks unreachable from the entry (orphaned constructs the structured-CFG repair's
     //     clone-then-rewire steps can leave behind). spirv-val tolerates them; SPIRV-Cross (MoltenVK)

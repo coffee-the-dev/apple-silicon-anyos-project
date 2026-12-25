@@ -78,6 +78,26 @@ mod fence_timeout_tests {
 /// u8[16] pipelineCacheUUID — all integers little-endian.
 const PIPELINE_CACHE_HEADER_ONE_LEN: usize = 32;
 
+/// Synchronizes `vkGetPipelineCacheData` (`persist_pipeline_cache`) against
+/// off-lock `vkCreateComputePipelines` calls. Per the Vulkan specification
+/// (`vkGetPipelineCacheData` marks `pipelineCache` externally synchronized),
+/// reading the cache blob must not overlap concurrent pipeline creations using
+/// the same `VkPipelineCache`.
+///
+/// Off-lock `vkCreateComputePipelines` holds a read lock strictly around the
+/// driver call (and drops it BEFORE re-acquiring `ENGINE`).
+/// [`DeviceContext::persist_pipeline_cache`] (called under `ENGINE`) uses
+/// non-blocking `try_write()`: if contended, it sets [`PIPELINE_CACHE_DIRTY`]
+/// and returns immediately with zero `ENGINE` stall or deadlock risk, and the
+/// finishing compile drains the deferred save once its read guard is dropped.
+static PIPELINE_CACHE_COMPILE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+static PIPELINE_CACHE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn pipeline_cache_compile_read() -> parking_lot::RwLockReadGuard<'static, ()> {
+    PIPELINE_CACHE_COMPILE.read()
+}
+
 /// Largest warm-start blob worth handing the driver, and largest worth writing
 /// back.
 ///
@@ -469,6 +489,10 @@ pub(crate) struct DeviceContext {
     /// and this is the bound that window is checked against. See
     /// [`super::guest_scatter::build_run_table`].
     pub max_storage_buffer_range: u64,
+    /// Maximum X workgroup count (`VkPhysicalDeviceLimits::maxComputeWorkGroupCount[0]`),
+    /// used to partition large compute scatter/gather run tables so no dispatch
+    /// exceeds the device's grid limit.
+    pub max_compute_work_group_count_x: u32,
     /// Which vertex attribute formats this device accepts in a vertex buffer,
     /// probed once. Vulkan makes the three-component 8/16-bit formats optional,
     /// so a pipeline resolves each attribute through this rather than assuming
@@ -1106,6 +1130,7 @@ impl DeviceContext {
                 .max(props.limits.min_uniform_buffer_offset_alignment)
                 .max(16),
             max_storage_buffer_range: u64::from(props.limits.max_storage_buffer_range),
+            max_compute_work_group_count_x: props.limits.max_compute_work_group_count[0].max(1),
             vertex_formats,
             max_sampler_anisotropy: features.max_sampler_anisotropy,
             sampler_anisotropy: features.sampler_anisotropy,
@@ -1133,6 +1158,11 @@ impl DeviceContext {
         let Some(path) = self.pipeline_cache_path.clone() else {
             return;
         };
+        let Some(_cache_wr) = PIPELINE_CACHE_COMPILE.try_write() else {
+            PIPELINE_CACHE_DIRTY.store(true, Ordering::Release);
+            return;
+        };
+        PIPELINE_CACHE_DIRTY.store(false, Ordering::Relaxed);
         let data = match unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) } {
             Ok(d) => d,
             Err(e) => {
@@ -1141,6 +1171,7 @@ impl DeviceContext {
                 return;
             }
         };
+        drop(_cache_wr);
         // Never write back a blob the next boot would refuse to load. Without
         // this the bound above still self-heals — one cold boot rebuilds a small
         // blob — but every boot in between pays a 30 MB write to produce a file
@@ -1201,6 +1232,14 @@ impl DeviceContext {
                 }
             }
         });
+    }
+
+    /// Drain a deferred pipeline-cache save if [`Self::persist_pipeline_cache`]
+    /// encountered an in-flight off-lock `vkCreateComputePipelines` call.
+    pub(crate) fn persist_pipeline_cache_if_dirty(&self) {
+        if PIPELINE_CACHE_DIRTY.load(Ordering::Acquire) {
+            self.persist_pipeline_cache();
+        }
     }
 
     pub(crate) unsafe fn destroy(&mut self) {
@@ -1582,6 +1621,18 @@ impl ContextOwner {
     pub(crate) fn mark_device_lost(&mut self) {
         self.loss_events.fetch_add(1, Ordering::Relaxed);
         self.poisoned = true;
+    }
+
+    /// Destroy the poisoned `DeviceContext` immediately while the caller holds
+    /// `DEVICE_LIFETIME.write()` + `ENGINE`, so a subsequent `ensure()` under
+    /// `DEVICE_LIFETIME.read()` never destroys an old `VkDevice` concurrently
+    /// with an off-lock compile.
+    pub(crate) unsafe fn destroy_poisoned_context(&mut self) {
+        if self.poisoned {
+            if let Some(mut old) = self.ctx.take() {
+                old.destroy();
+            }
+        }
     }
 
     /// Guest work reached the GPU on the current device.

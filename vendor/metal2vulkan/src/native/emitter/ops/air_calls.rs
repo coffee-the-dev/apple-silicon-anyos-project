@@ -108,7 +108,7 @@ impl Emitter {
                 let value =
                     self.value_id_in(&call.args[0].value, &call.args[0].ty, instructions)?;
                 let ptr_arg = &call.args[1];
-                if let LlValue::Local(name) = &ptr_arg.value {
+                if let LlValue::Local(name) | LlValue::Global(name) = &ptr_arg.value {
                     if let Some(raw) = self.raw_offsets.get(name).cloned() {
                         self.emit_raw_store(&call.args[0].ty, value, &raw, None, instructions)?;
                         return Ok(true);
@@ -289,7 +289,7 @@ impl Emitter {
                 let result_type = self.type_id(&result_ty)?;
                 let result = self.result_id(name, &result_ty)?;
                 let ptr_arg = &call.args[0];
-                if let LlValue::Local(ptr_name) = &ptr_arg.value {
+                if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &ptr_arg.value {
                     if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
                         self.emit_raw_load(result, &result_ty, &raw, None, instructions)?;
                         return Ok(true);

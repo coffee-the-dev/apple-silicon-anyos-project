@@ -207,6 +207,41 @@ pub fn load_mtlb<M: HostMemory + HostOps>(
     Some(mtlb)
 }
 
+/// Speculative/silent counterpart to [`load_mtlb`]: resolves a type-6 function
+/// object's MTLB bytes without emitting fail-log diagnostics when the ref is
+/// absent, undecodable, or not yet populated (e.g. during non-blocking pipeline
+/// pre-warming at `compute_pipeline_info`). Real dispatch still calls
+/// [`load_mtlb`] and reports any genuine failure precisely.
+pub fn load_mtlb_quiet<M: HostMemory + HostOps>(
+    state: &DeviceState,
+    host: &M,
+    task_id: u32,
+    func_ref: u32,
+) -> Option<Vec<u8>> {
+    if func_ref == 0 {
+        return None;
+    }
+    let (_entry, desc) =
+        objects::resolve_descriptor(state, host, task_id, func_ref, &[OBJECT_TYPE_FUNCTION])
+            .ok()?;
+    let f = decode_function_descriptor(&desc).ok()?;
+    if f.blob_gva == 0 || f.blob_size < 4 {
+        return None;
+    }
+    let len = host_alloc_len(f.blob_size as u64)?;
+    let mut mtlb = vec![0u8; len];
+    gva_mem::read_task_gva_by_id(
+        host,
+        &state.tasks,
+        task_id,
+        f.blob_gva,
+        &mut mtlb,
+        state.page_shift,
+    )
+    .ok()?;
+    Some(mtlb)
+}
+
 /// Extract the wrapped-AIR blob from an MTLB container or bare wrapper.
 pub fn extract_air(data: &[u8]) -> Result<&[u8], MtlbDecline> {
     let start = find_wrap_magic(data, 0).ok_or(MtlbDecline::WrappedAirMissing {

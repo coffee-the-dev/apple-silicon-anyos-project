@@ -83,10 +83,11 @@ impl PendingGuestGather {
 }
 
 /// One gather turned into a compute dispatch: the descriptor set naming its
-/// three buffers, and how many runs the kernel has to walk.
+/// three buffers, how many runs the kernel has to walk, and the copy lane width.
 struct GatherDispatch {
     set: vk::DescriptorSet,
     run_count: u32,
+    unit_bytes: u64,
 }
 
 /// Whether the compute gather is on. **Default on since 2026-08-11** — it takes
@@ -280,7 +281,7 @@ unsafe fn plan_buffer_gather_dispatches(
     counters: &EngineCounters,
     gathers: &[PendingGuestGather],
 ) -> Result<Option<Vec<GatherDispatch>>, DrawError> {
-    use super::guest_scatter::{build_gather_run_tables, ScatterRun};
+    use super::guest_scatter::{build_gather_run_tables_auto_bounded, ScatterRun};
     let Some(pipeline) = (unsafe { pools.scatter_pipeline(ctx) }) else {
         return Ok(None);
     };
@@ -316,11 +317,13 @@ unsafe fn plan_buffer_gather_dispatches(
                     len: c.size,
                 })
                 .collect();
-            match build_gather_run_tables(
+            match build_gather_run_tables_auto_bounded(
                 &runs,
                 ctx.guest_bind_offset_align,
                 ctx.max_storage_buffer_range,
                 dst_have,
+                u32::MAX,
+                u64::MAX,
             ) {
                 Ok(built) => planned.extend(
                     built
@@ -364,6 +367,7 @@ unsafe fn plan_buffer_gather_dispatches(
         out.push(GatherDispatch {
             set,
             run_count: table.run_count,
+            unit_bytes: table.unit_bytes,
         });
     }
     Ok(Some(out))
@@ -3546,11 +3550,12 @@ pub(crate) unsafe fn execute_draw_inner(
             Some(groups) => {
                 let pipeline = unsafe { pools.scatter_pipeline(ctx) }
                     .expect("planned only after the pipeline was created");
-                // Bound once for the run: `record` is 39 % of a dispatch's
-                // cost and this was one of its four driver calls, repeated for
-                // a handle that never changes.
-                unsafe { pipeline.bind(&ctx.device, cb) };
+                let mut bound_unit = None;
                 for g in &groups {
+                    if bound_unit != Some(g.unit_bytes) {
+                        unsafe { pipeline.bind_for_unit(&ctx.device, cb, g.unit_bytes) };
+                        bound_unit = Some(g.unit_bytes);
+                    }
                     let _r = super::gather_phase::Span::open(super::gather_phase::Part::Record);
                     unsafe { pipeline.dispatch(&ctx.device, cb, g.set, g.run_count) };
                 }

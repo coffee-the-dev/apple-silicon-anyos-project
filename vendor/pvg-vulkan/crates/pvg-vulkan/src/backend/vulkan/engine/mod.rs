@@ -60,9 +60,10 @@ pub(crate) use draw_preparation::DrawPreparationDecline;
 pub(crate) use facade_decline::EngineFacadeDecline;
 pub use types::viewport_slot_count;
 pub use types::{
-    BlendFactor, BlendOp, BlendStateResource, BufferContent, ColorWriteMask, ComputeBufferResource,
-    ComputeOutput, ComputeRequest, ComputeResidentSampleBind, ComputeSampledImageResource,
-    ComputeStorageImageResource, ComputeStorageResidency, CullMode, DepthClipMode, DepthState,
+    BlendFactor, BlendOp, BlendStateResource, BufferContent, ColorWriteMask,
+    ComputeBufferResidency, ComputeBufferResource, ComputeOutput, ComputeRequest,
+    ComputeResidentSampleBind, ComputeSampledImageResource, ComputeStorageImageResource,
+    ComputeStorageResidency, CullMode, DepthClipMode, DepthState,
     DrawError, DrawOutput, DrawRequest, FillMode, GuestRun, GuestRunSource, IndexType,
     IndexedDrawResource, PrimitiveTopology, SampledContentIdentity, SampledImageResource,
     SampledSource, SamplerAddressMode, SamplerBorderColor, SamplerCompareFunction, SamplerFilter,
@@ -230,10 +231,433 @@ impl EngineState {
         }
         self.pools = ResourcePools::new();
         self.caches = ObjectCaches::new();
+        clear_compute_dirty_debt();
     }
 }
 
 static ENGINE: Lazy<Mutex<EngineState>> = Lazy::new(|| Mutex::new(EngineState::new()));
+
+/// Lifetime gate protecting Vulkan device/cache/shader/layout handles while
+/// off-lock `vkCreateComputePipelines` calls run without holding [`ENGINE`].
+///
+/// **Lock order**: `DEVICE_LIFETIME` is ALWAYS acquired before `ENGINE` (and
+/// never while `ENGINE` is already held). Readers (`vkCreateComputePipelines`
+/// off `ENGINE`) run concurrently with each other and never block foreground
+/// draws or window presents; writers (`DEVICE_LOST` teardown / recreate) drain
+/// any in-flight compile before destroying Vulkan handles.
+static DEVICE_LIFETIME: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+struct ComputePrewarmJob {
+    digest: digest::Digest128,
+    words: std::sync::Arc<Vec<u32>>,
+    layout_key: caches::LayoutKey,
+    pipeline_ref: u32,
+}
+
+#[derive(Default)]
+struct ComputePrewarmState {
+    high_queue: std::collections::VecDeque<ComputePrewarmJob>,
+    low_queue: std::collections::VecDeque<ComputePrewarmJob>,
+    in_flight: std::collections::HashSet<digest::Digest128>,
+    settled: std::collections::HashSet<digest::Digest128>,
+    /// Monotonic epoch bumped whenever caches are cleared (`DEVICE_LOST` or
+    /// `test_reset_engine`). A worker that began compiling under an older epoch
+    /// must not insert its digest into `settled` for the new device.
+    device_epoch: u64,
+    worker_running: bool,
+}
+
+static COMPUTE_PREWARM: Lazy<Mutex<ComputePrewarmState>> =
+    Lazy::new(|| Mutex::new(ComputePrewarmState::default()));
+
+fn clear_compute_prewarm_settled() {
+    let mut state = COMPUTE_PREWARM.lock();
+    state.device_epoch = state.device_epoch.wrapping_add(1);
+    state.settled.clear();
+}
+
+/// Queue asynchronous off-lock `vkCreateComputePipelines` pre-warming for a
+/// translated compute SPIR-V module whose descriptor layout is fully determined
+/// before dispatch.
+///
+/// Returns `true` when the pipeline is already ready (compiled, settled,
+/// ineligible for pre-dispatch layout derivation such as storage-image
+/// specialization, or no Vulkan compute device is available), and `false` while
+/// the background pre-warm worker owns compilation.
+///
+/// Callers on the drain thread (such as `answer_compute_pipeline_info` with
+/// `high_priority = false` and `preflight_compute_translations` with
+/// `high_priority = true`) never block on `vkCreateComputePipelines` or hold
+/// `ENGINE` across driver compilation.
+pub fn enqueue_compute_pipeline_prewarm(
+    words: std::sync::Arc<Vec<u32>>,
+    pipeline_ref: u32,
+    high_priority: bool,
+) -> bool {
+    if words.len() < 5 {
+        return true;
+    }
+    let spirv_digest = digest::Digest128::of_u32_words(&words);
+    {
+        let mut pw = COMPUTE_PREWARM.lock();
+        if pw.settled.contains(&spirv_digest) {
+            return true;
+        }
+        if pw.in_flight.contains(&spirv_digest) {
+            if high_priority {
+                if let Some(pos) = pw.low_queue.iter().position(|j| j.digest == spirv_digest) {
+                    if let Some(job) = pw.low_queue.remove(pos) {
+                        pw.high_queue.push_back(job);
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    let Some(layout_key) = exec_compute::derive_prewarm_compute_layout(&words) else {
+        COMPUTE_PREWARM.lock().settled.insert(spirv_digest);
+        return true;
+    };
+
+    let cpipe_key = caches::ComputePipelineKey {
+        spirv: spirv_digest,
+        entry: "main".into(),
+        layout: layout_key.clone(),
+    };
+    {
+        let mut guard = lock_engine();
+        let EngineState {
+            ref mut owner,
+            ref caches,
+            ref counters,
+            ..
+        } = &mut *guard;
+        let ctx_opt = if owner.ctx.is_some() {
+            owner.ctx.as_ref()
+        } else if high_priority {
+            match owner.ensure(counters) {
+                Ok(ctx) => Some(ctx),
+                Err(_) => return true,
+            }
+        } else {
+            None
+        };
+        if let Some(ctx) = ctx_opt {
+            if !ctx.compute_capable {
+                return true;
+            }
+            if caches.compute_pipeline_lookup(&cpipe_key).is_some() {
+                drop(guard);
+                COMPUTE_PREWARM.lock().settled.insert(spirv_digest);
+                return true;
+            }
+        }
+    }
+
+    let mut start_worker = false;
+    {
+        let mut pw = COMPUTE_PREWARM.lock();
+        if pw.settled.contains(&spirv_digest) {
+            return true;
+        }
+        if pw.in_flight.contains(&spirv_digest) {
+            if high_priority {
+                if let Some(pos) = pw.low_queue.iter().position(|j| j.digest == spirv_digest) {
+                    if let Some(job) = pw.low_queue.remove(pos) {
+                        pw.high_queue.push_back(job);
+                    }
+                }
+            }
+            return false;
+        }
+        pw.in_flight.insert(spirv_digest);
+        let job = ComputePrewarmJob {
+            digest: spirv_digest,
+            words,
+            layout_key,
+            pipeline_ref,
+        };
+        if high_priority {
+            pw.high_queue.push_back(job);
+        } else {
+            pw.low_queue.push_back(job);
+        }
+        if !pw.worker_running {
+            pw.worker_running = true;
+            start_worker = true;
+        }
+    }
+    if start_worker {
+        std::thread::spawn(compute_prewarm_worker);
+    }
+    false
+}
+
+fn compute_prewarm_worker() {
+    loop {
+        let (job, job_epoch) = {
+            let mut pw = COMPUTE_PREWARM.lock();
+            match pw
+                .high_queue
+                .pop_front()
+                .or_else(|| pw.low_queue.pop_front())
+            {
+                Some(job) => (job, pw.device_epoch),
+                None => {
+                    pw.worker_running = false;
+                    return;
+                }
+            }
+        };
+        let started = std::time::Instant::now();
+        let outcome = prewarm_compile_one(&job);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match outcome {
+            Ok(already_cached) => {
+                crate::observe::off(format!(
+                    "vk_compute_pipeline_prewarm ok pipe={} compile_us={} bindings={} cached={}",
+                    job.pipeline_ref,
+                    elapsed_us,
+                    job.layout_key.bindings.len(),
+                    already_cached as u8
+                ));
+            }
+            Err(err) => {
+                crate::observe::off(format!(
+                    "vk_compute_pipeline_prewarm skip pipe={} compile_us={} bindings={} reason={}",
+                    job.pipeline_ref,
+                    elapsed_us,
+                    job.layout_key.bindings.len(),
+                    err
+                ));
+            }
+        }
+        let mut pw = COMPUTE_PREWARM.lock();
+        pw.in_flight.remove(&job.digest);
+        if pw.device_epoch == job_epoch {
+            pw.settled.insert(job.digest);
+        }
+    }
+}
+
+/// Compile one pre-warm compute pipeline completely off `ENGINE` lock while
+/// holding `DEVICE_LIFETIME.read()` and `context::pipeline_cache_compile_read()`.
+/// Returns `Ok(true)` if already cached, `Ok(false)` if freshly compiled and inserted.
+fn prewarm_compile_one(job: &ComputePrewarmJob) -> Result<bool, DrawError> {
+    let _life = DEVICE_LIFETIME.read();
+    let (device, pipeline_cache, module, pipeline_layout, cpipe_key) = {
+        let mut guard = lock_engine();
+        let EngineState {
+            ref mut owner,
+            ref mut caches,
+            ref mut pools,
+            ref counters,
+            ..
+        } = &mut *guard;
+        let ctx = owner.ensure(counters)?;
+        if !ctx.compute_capable {
+            return Err(DrawError::Unsupported(
+                reason::DrawReason::NoCombinedGraphicsComputeQueue,
+            ));
+        }
+        unsafe { pools.ensure_init(ctx, counters)? };
+        // Use the post-patch digest returned by `get_or_create_shader_with_bg`
+        // so `ComputePipelineKey` always matches `exec_compute` even if image
+        // capabilities were patched, and keep background shader creation off
+        // the foreground `DriverBreadcrumb` / `driver_watch` slot.
+        let (patched_digest, module) = unsafe {
+            caches.get_or_create_shader_with_bg(ctx, &job.words, counters, pools, true)?
+        };
+        let cpipe_key = caches::ComputePipelineKey {
+            spirv: patched_digest,
+            entry: "main".into(),
+            layout: job.layout_key.clone(),
+        };
+        if caches.compute_pipeline_lookup(&cpipe_key).is_some() {
+            return Ok(true);
+        }
+        let (_, pipeline_layout) =
+            unsafe { caches.get_or_create_layout(ctx, &job.layout_key, counters, pools)? };
+        (
+            ctx.device.clone(),
+            ctx.pipeline_cache,
+            module,
+            pipeline_layout,
+            cpipe_key,
+        )
+    };
+    let compiled = {
+        let _cache_rd = context::pipeline_cache_compile_read();
+        unsafe {
+            caches::compile_compute_pipeline_raw(
+                &device,
+                pipeline_cache,
+                &cpipe_key.entry,
+                module,
+                &job.words,
+                pipeline_layout,
+                true,
+            )
+        }
+    };
+    let mut guard = lock_engine();
+    let EngineState {
+        ref owner,
+        ref mut caches,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        if let Ok(pipe) = compiled {
+            unsafe { device.destroy_pipeline(pipe, None) };
+        }
+        return Ok(false);
+    };
+    let res = unsafe {
+        caches.insert_compute_pipeline_result(ctx, cpipe_key, compiled, counters, pools)
+    };
+    ctx.persist_pipeline_cache_if_dirty();
+    let _ = res?;
+    Ok(false)
+}
+
+/// Prepare the compute pipeline for a foreground dispatch and return the held
+/// [`EngineGuard`] continuously into [`exec_compute::execute_compute_inner`].
+///
+/// - Uses the post-patch digest returned by `get_or_create_shader` so
+///   capability-patched shaders never suffer a digest mismatch.
+/// - On a cache hit (including pre-warmed pipelines), bumps
+///   `compute_pipeline_hits` and returns `(guard, Some(prepared))` directly
+///   without re-walking the shader/layout caches.
+/// - On a cold miss, drops `ENGINE`, compiles `vkCreateComputePipelines` under
+///   `DEVICE_LIFETIME.read()` + `context::pipeline_cache_compile_read()`,
+///   re-acquires `ENGINE` before releasing `DEVICE_LIFETIME.read()`, inserts
+///   the compiled pipeline, and returns `(guard, Some(prepared))` with ZERO
+///   unlock gap between insert and bind.
+fn ensure_compute_pipeline_for_dispatch(
+    req: &ComputeRequest,
+) -> Result<(EngineGuard, Option<exec_compute::PreparedComputePipeline>), DrawError> {
+    let layout_key = exec_compute::compute_layout_key_from_request(req)?;
+    let _life = DEVICE_LIFETIME.read();
+    let (device, pipeline_cache, module, dsl, pipeline_layout, cpipe_key) = {
+        let mut guard = lock_engine();
+        let EngineState {
+            ref mut owner,
+            ref mut caches,
+            ref mut pools,
+            ref counters,
+            ..
+        } = &mut *guard;
+        if owner.force_device_lost {
+            drop(_life);
+            return Ok((guard, None));
+        }
+        let ctx = owner.ensure(counters)?;
+        if !ctx.compute_capable {
+            return Err(DrawError::Unsupported(
+                reason::DrawReason::NoCombinedGraphicsComputeQueue,
+            ));
+        }
+        unsafe { pools.ensure_init(ctx, counters)? };
+        let (patched_digest, module) =
+            unsafe { caches.get_or_create_shader(ctx, &req.spirv, counters, pools)? };
+        let (dsl, pipeline_layout) =
+            unsafe { caches.get_or_create_layout(ctx, &layout_key, counters, pools)? };
+        let cpipe_key = caches::ComputePipelineKey {
+            spirv: patched_digest,
+            entry: req.entry.clone(),
+            layout: layout_key,
+        };
+        if let Some(existing) = caches.compute_pipeline_lookup(&cpipe_key) {
+            match existing {
+                Ok(pipeline) => {
+                    counters
+                        .compute_pipeline_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(_life);
+                    return Ok((
+                        guard,
+                        Some(exec_compute::PreparedComputePipeline {
+                            dsl,
+                            pipeline_layout,
+                            pipeline,
+                        }),
+                    ));
+                }
+                Err(err) => {
+                    counters
+                        .compute_pipeline_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        }
+        counters
+            .compute_pipeline_misses
+            .fetch_add(1, Ordering::Relaxed);
+        (
+            ctx.device.clone(),
+            ctx.pipeline_cache,
+            module,
+            dsl,
+            pipeline_layout,
+            cpipe_key,
+        )
+    };
+    let compiled = {
+        let _cache_rd = context::pipeline_cache_compile_read();
+        unsafe {
+            caches::compile_compute_pipeline_raw(
+                &device,
+                pipeline_cache,
+                &cpipe_key.entry,
+                module,
+                &req.spirv,
+                pipeline_layout,
+                false,
+            )
+        }
+    };
+    let mut guard = lock_engine();
+    let pipeline = {
+        let EngineState {
+            ref owner,
+            ref mut caches,
+            ref mut pools,
+            ref counters,
+            ..
+        } = &mut *guard;
+        let Some(ctx) = owner.ctx.as_ref() else {
+            if let Ok(pipe) = compiled {
+                unsafe { device.destroy_pipeline(pipe, None) };
+            }
+            return Err(DrawError::DeviceLost(
+                device_lost::DeviceLostDecline::RecreateCapExhausted {
+                    cap: MAX_DEVICE_RECREATES,
+                },
+            ));
+        };
+        let res = unsafe {
+            caches.insert_compute_pipeline_result(ctx, cpipe_key, compiled, counters, pools)
+        };
+        ctx.persist_pipeline_cache_if_dirty();
+        res?
+    };
+    // Keep `guard` locked continuously into `execute_compute_inner` so no
+    // concurrent `DEVICE_LOST` recreate can destroy `dsl`/`pipeline_layout`/`pipeline`
+    // before bind.
+    drop(_life);
+    Ok((
+        guard,
+        Some(exec_compute::PreparedComputePipeline {
+            dsl,
+            pipeline_layout,
+            pipeline,
+        }),
+    ))
+}
 
 /// Which thread class is asking for the engine lock.
 ///
@@ -529,6 +953,7 @@ pub fn reset_guest_state() -> GuestResetStats {
         }
     }
     *pools = ResourcePools::new();
+    clear_compute_dirty_debt();
     crate::observe::off(format!(
         "vulkan_guest_reset resident={} pooled_targets={} sampled={} storage={} context={}",
         stats.resident_targets,
@@ -660,9 +1085,14 @@ pub fn execute_draw_request(req: &DrawRequest) -> Result<DrawOutput, DrawError> 
             Ok(out)
         }
         Err(DrawError::DeviceLost(decline)) => {
+            drop(guard);
+            let _life = DEVICE_LIFETIME.write();
+            clear_compute_prewarm_settled();
+            let mut guard = lock_engine();
             guard.counters.device_lost.fetch_add(1, Ordering::Relaxed);
             guard.owner.mark_device_lost();
             guard.flush_device_derived();
+            unsafe { guard.owner.destroy_poisoned_context() };
             if let Err(error) = {
                 let EngineState {
                     ref mut owner,
@@ -729,6 +1159,87 @@ pub fn flush_batched_draws() {
 /// thread that reads `false` therefore observed a point at which no writeback
 /// was outstanding.
 static GUEST_WRITE_DEBT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any resident compute buffer holds deferred GPU writes awaiting
+/// scatter to guest RAM, or an active compute segment holds unsettled async
+/// writable dispatches.
+///
+/// Checked alongside [`GUEST_WRITE_DEBT`] by [`quiesce_guest_writes`] and
+/// [`write_stamp_after_guest_writes`] as a belt-and-suspenders guard behind
+/// `runtime::compute_exec`'s explicit segment-end and CPU-read flushes.
+static COMPUTE_DIRTY_DEBT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_compute_dirty_debt() {
+    COMPUTE_DIRTY_DEBT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(super) fn clear_compute_dirty_debt() {
+    COMPUTE_DIRTY_DEBT.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Scatter any deferred dirty resident compute buffers back to guest RAM and
+/// retire pending compute-segment writes so guest CPU and subsequent host reads
+/// observe every GPU compute write.
+///
+/// Fast O(1) atomic check (no lock) when no compute writes are pending.
+pub fn flush_dirty_compute_buffers() -> Result<(), DrawError> {
+    if !COMPUTE_DIRTY_DEBT.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        clear_compute_dirty_debt();
+        return Ok(());
+    };
+    unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
+}
+
+/// Evict retired resident compute buffer IDs from the Vulkan engine cache.
+/// Any evicted buffer that still holds unscattered GPU writes is flushed to
+/// guest RAM first so eviction can never drop guest-visible writes.
+pub fn evict_compute_buffers(ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref mut pools,
+        ref counters,
+        ..
+    } = &mut *guard;
+    let Some(ctx) = owner.ctx.as_ref() else {
+        return;
+    };
+    let any_dirty = ids.iter().any(|id| {
+        pools
+            .compute_buffer_cache
+            .get(id)
+            .is_some_and(|e| !e.dirty_ranges.is_empty())
+    });
+    if any_dirty {
+        if let Err(e) =
+            unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
+        {
+            crate::observe::Emit::decline("vk_compute_buffer_evict_flush", &e).fail_once(0);
+        }
+    }
+    for &id in ids {
+        if let Some(entry) = pools.compute_buffer_cache.remove(&id) {
+            pools.compute_buffer_cache_bytes = pools
+                .compute_buffer_cache_bytes
+                .saturating_sub(entry.span);
+            unsafe { pools.dispose_resident_compute_buffer(&ctx.device, entry) };
+        }
+    }
+}
 
 /// Which guest pages the outstanding writeback lands in, when it can be said.
 ///
@@ -868,6 +1379,12 @@ fn clear_guest_write_pages() {
 /// `pages` need not be sorted; it is the reader's window and is usually a
 /// handful of entries against a whole frame's worth here.
 pub fn guest_writes_reaching(pages: &[u64]) -> GuestWriteReach {
+    // Deferred resident compute buffer writes are not tracked in
+    // `GUEST_WRITE_PAGES`; fail closed so `settle_guest_writes_unless_disjoint`
+    // always flushes dirty compute buffers before reading guest RAM.
+    if COMPUTE_DIRTY_DEBT.load(std::sync::atomic::Ordering::Acquire) {
+        return GuestWriteReach::Unnamed;
+    }
     let Ok(f) = GUEST_WRITE_PAGES.lock() else {
         return GuestWriteReach::Unnamed;
     };
@@ -898,7 +1415,9 @@ pub fn guest_writes_reaching(pages: &[u64]) -> GuestWriteReach {
 /// mapping bytes.
 pub fn quiesce_guest_writes() {
     use std::sync::atomic::Ordering;
-    if !GUEST_WRITE_DEBT.load(Ordering::Acquire) {
+    let has_render_debt = GUEST_WRITE_DEBT.load(Ordering::Acquire);
+    let has_compute_debt = COMPUTE_DIRTY_DEBT.load(Ordering::Acquire);
+    if !has_render_debt && !has_compute_debt {
         return;
     }
     let started = std::time::Instant::now();
@@ -912,9 +1431,18 @@ pub fn quiesce_guest_writes() {
     let Some(ctx) = owner.ctx.as_ref() else {
         // No device, so nothing can be in flight and nothing can settle it.
         GUEST_WRITE_DEBT.store(false, Ordering::Release);
+        clear_compute_dirty_debt();
         clear_guest_write_pages();
         return;
     };
+    if COMPUTE_DIRTY_DEBT.load(Ordering::Acquire) {
+        if let Err(e) =
+            unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters) }
+        {
+            crate::observe::Emit::decline("vk_compute_buffer_quiesce_flush", &e).fail_once(0);
+            clear_compute_dirty_debt();
+        }
+    }
     if let Err(e) = unsafe { pools.quiesce_guest_writes(ctx, counters) } {
         // The wait failed, so this device cannot say the frame reached the
         // guest's pages. Nothing here can hold the caller back — a stamp that
@@ -949,6 +1477,7 @@ pub fn quiesce_guest_writes() {
 /// order it. Reading it is one relaxed-acquire load.
 pub fn guest_writes_outstanding() -> bool {
     GUEST_WRITE_DEBT.load(std::sync::atomic::Ordering::Acquire)
+        || COMPUTE_DIRTY_DEBT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Record the completion stamp's word into the GPU queue behind the writebacks
@@ -1009,6 +1538,11 @@ pub fn write_stamp_after_guest_writes(
         }));
     };
     unsafe { pools.ensure_init(ctx, counters)? };
+    // Never signal a completion stamp while deferred compute buffer writes
+    // remain unscattered in `DEVICE_LOCAL` VRAM.
+    if COMPUTE_DIRTY_DEBT.load(std::sync::atomic::Ordering::Acquire) {
+        unsafe { exec_compute::flush_dirty_compute_buffers_inner(ctx, pools, counters)? };
+    }
     let bound = unsafe { pools.bind_guest_ram(ctx, guest_ref) }
         .map_err(|inner| DrawError::GuestPageWrite(GuestWriteDecline::Import { inner }))?;
     // Claimed before the reservation, because `begin_entry` can flush an open
@@ -1143,9 +1677,27 @@ pub fn quiesce_guest_reads() {
     }
 }
 
+/// Device `(minStorageBufferOffsetAlignment, maxStorageBufferRange)` — ensuring
+/// device init once so even the first compute dispatch of a process sees real
+/// hardware limits, falling back to conservative Vulkan 1.0 minimums
+/// `(256, 128 MiB)` when no Vulkan device is available.
+pub fn storage_buffer_limits() -> (u64, u64) {
+    let mut guard = lock_engine();
+    let EngineState {
+        ref mut owner,
+        ref counters,
+        ..
+    } = &mut *guard;
+    match owner.ensure(counters) {
+        Ok(ctx) => (ctx.guest_bind_offset_align, ctx.max_storage_buffer_range),
+        Err(_) => (256, 128 * 1024 * 1024),
+    }
+}
+
 /// Execute one compute dispatch against the persistent engine.
 pub fn execute_compute_request(req: &ComputeRequest) -> Result<ComputeOutput, ComputeError> {
-    let mut guard = lock_engine();
+    exec_compute::validate_compute(req)?;
+    let (mut guard, precompiled) = ensure_compute_pipeline_for_dispatch(req)?;
     let EngineState {
         ref mut owner,
         ref mut caches,
@@ -1153,8 +1705,9 @@ pub fn execute_compute_request(req: &ComputeRequest) -> Result<ComputeOutput, Co
         ref counters,
         ..
     } = &mut *guard;
-    let result =
-        unsafe { exec_compute::execute_compute_inner(owner, caches, pools, counters, req) };
+    let result = unsafe {
+        exec_compute::execute_compute_inner(owner, caches, pools, counters, req, precompiled)
+    };
     match result {
         Ok(out) => {
             // Same as the draw arm: a dispatch that ran proves the device.
@@ -1162,9 +1715,14 @@ pub fn execute_compute_request(req: &ComputeRequest) -> Result<ComputeOutput, Co
             Ok(out)
         }
         Err(DrawError::DeviceLost(decline)) => {
+            drop(guard);
+            let _life = DEVICE_LIFETIME.write();
+            clear_compute_prewarm_settled();
+            let mut guard = lock_engine();
             guard.counters.device_lost.fetch_add(1, Ordering::Relaxed);
             guard.owner.mark_device_lost();
             guard.flush_device_derived();
+            unsafe { guard.owner.destroy_poisoned_context() };
             if let Err(error) = {
                 let EngineState {
                     ref mut owner,
@@ -2727,6 +3285,7 @@ enum ScatterForm {
 struct ScatterGroup {
     set: ash::vk::DescriptorSet,
     run_count: u32,
+    unit_bytes: u64,
 }
 
 impl GuestCopyPlan {
@@ -2852,7 +3411,7 @@ unsafe fn plan_guest_linear_copies(
 }
 
 /// Whether the compute scatter is on. See [`crate::env::COMPUTE_SCATTER`].
-fn compute_scatter_enabled() -> bool {
+pub(super) fn compute_scatter_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
@@ -2885,7 +3444,7 @@ unsafe fn plan_guest_scatter_dispatches(
     dst: &GuestPageTarget,
     scratch: &pools::BufferSlot,
 ) -> Result<Option<Vec<ScatterGroup>>, DrawError> {
-    use guest_scatter::{build_run_tables, ScatterRun};
+    use guest_scatter::{build_run_tables_auto_bounded, ScatterRun};
     use host_ram::GuestWriteDecline;
     let Some(pipeline) = (unsafe { pools.scatter_pipeline(ctx) }) else {
         return Ok(None);
@@ -2911,7 +3470,7 @@ unsafe fn plan_guest_scatter_dispatches(
     // sitting on the pools for a dispatch that will not be recorded.
     let mut tables = Vec::with_capacity(grouped.len());
     for (buffer, runs) in &grouped {
-        match build_run_tables(
+        match build_run_tables_auto_bounded(
             runs,
             ctx.guest_bind_offset_align,
             ctx.max_storage_buffer_range,
@@ -2920,6 +3479,8 @@ unsafe fn plan_guest_scatter_dispatches(
             // is the tighter, and it is the one that catches a run reaching past
             // what the detile actually wrote rather than merely past the slot.
             dst.window_bytes(),
+            u32::MAX,
+            u64::MAX,
         ) {
             Ok(built) => tables.extend(built.into_iter().map(|t| (*buffer, t))),
             Err(decline) => {
@@ -2956,6 +3517,7 @@ unsafe fn plan_guest_scatter_dispatches(
         groups.push(ScatterGroup {
             set,
             run_count: table.run_count,
+            unit_bytes: table.unit_bytes,
         });
     }
     Ok(Some(groups))
@@ -2985,9 +3547,9 @@ pub(crate) fn run_table_bytes(words: &[u32]) -> &[u8] {
 /// offset; `bind_range` is the table's own length and not the padded stride, so
 /// the shader's bound range never covers a neighbour's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RunTablePlace {
-    bind_offset: u64,
-    bind_range: u64,
+pub(super) struct RunTablePlace {
+    pub(super) bind_offset: u64,
+    pub(super) bind_range: u64,
 }
 
 /// Lay `tables` end to end at `align` and produce the arena's bytes, along with
@@ -3047,7 +3609,7 @@ fn pack_run_tables(tables: &[&[u32]], align: u64) -> (Vec<u8>, Vec<RunTablePlace
 /// # Safety
 ///
 /// `ctx` must be the device `pools` belongs to.
-unsafe fn stage_run_tables(
+pub(super) unsafe fn stage_run_tables(
     ctx: &context::DeviceContext,
     pools: &mut pools::ResourcePools,
     counters: &counters::EngineCounters,
@@ -3063,6 +3625,29 @@ unsafe fn stage_run_tables(
             ctx,
             packed.len() as u64,
             ash::vk::BufferUsageFlags::empty(),
+            counters,
+        )
+    }?;
+    unsafe { pools.write_staging(ctx, &slot, &packed) }?;
+    Ok((slot, places))
+}
+
+/// Like [`stage_run_tables`], but allocates an owned `HOST_VISIBLE` buffer slot
+/// (not tracked in `staging_live`) so a [`pools::CachedScatterPlan`] can retain
+/// its pre-built GPU `RunTable`s across dispatches and dispose them through
+/// `DeferredHandle::Buffer`.
+pub(super) unsafe fn stage_persistent_run_tables(
+    ctx: &context::DeviceContext,
+    pools: &mut pools::ResourcePools,
+    counters: &counters::EngineCounters,
+    tables: &[&[u32]],
+) -> Result<(pools::BufferSlot, Vec<RunTablePlace>), types::DrawError> {
+    let (packed, places) = pack_run_tables(tables, ctx.guest_bind_offset_align);
+    let slot = unsafe {
+        pools.acquire_staging_owned(
+            ctx,
+            packed.len() as u64,
+            ash::vk::BufferUsageFlags::STORAGE_BUFFER,
             counters,
         )
     }?;
@@ -3327,9 +3912,12 @@ unsafe fn copy_image_level0_to_buffer(
                     // pipeline is a fixture of the device. It is already built —
                     // the plan could not have been made otherwise.
                     if let Some(pipeline) = pools.scatter_pipeline(ctx) {
-                        // One bind for the whole run; the handle never changes.
-                        pipeline.bind(&ctx.device, cb);
+                        let mut bound_unit = None;
                         for group in groups {
+                            if bound_unit != Some(group.unit_bytes) {
+                                pipeline.bind_for_unit(&ctx.device, cb, group.unit_bytes);
+                                bound_unit = Some(group.unit_bytes);
+                            }
                             pipeline.dispatch(&ctx.device, cb, group.set, group.run_count);
                         }
                     }
@@ -3911,6 +4499,8 @@ pub fn reset_draw_counters() {
 
 /// Test-only: destroy device, clear recreate budget, rebuild on next draw.
 pub fn test_reset_engine() {
+    let _life = DEVICE_LIFETIME.write();
+    clear_compute_prewarm_settled();
     let mut g = lock_engine();
     // A healthy `DeviceContext` is kept across the reset; only the pools, the
     // caches and the owner's flags are rebuilt.
@@ -3980,10 +4570,13 @@ pub fn device_recreate_count() -> u32 {
 
 /// Mark context poisoned and flush as if device lost (tests that assert recreate cap).
 pub fn test_poison_and_flush() {
+    let _life = DEVICE_LIFETIME.write();
+    clear_compute_prewarm_settled();
     let mut g = lock_engine();
     g.counters.device_lost.fetch_add(1, Ordering::Relaxed);
     g.owner.mark_device_lost();
     g.flush_device_derived();
+    unsafe { g.owner.destroy_poisoned_context() };
 }
 
 #[cfg(test)]
@@ -4461,10 +5054,33 @@ mod guest_page_target_tests {
             scatter: ScatterForm::Dispatches(vec![ScatterGroup {
                 set: ash::vk::DescriptorSet::null(),
                 run_count: 507,
+                unit_bytes: guest_scatter::SCATTER_WORD,
             }]),
         };
         assert_eq!(dispatched.regions(), 1, "the detile, and nothing else");
         assert_eq!(dispatched.dispatches(), 1, "one destination buffer");
+    }
+
+    #[test]
+    fn compute_dirty_debt_forces_guest_writes_reaching_unnamed() {
+        // Arm a disjoint render page in `GUEST_WRITE_PAGES`, then set
+        // `COMPUTE_DIRTY_DEBT`: `guest_writes_reaching` must report `Unnamed`
+        // rather than `Disjoint` so `settle_guest_writes_unless_disjoint` never
+        // skips flushing deferred compute buffers.
+        clear_guest_write_pages();
+        clear_compute_dirty_debt();
+        arm_guest_write_pages(&[0x10_0000]);
+        assert_eq!(
+            guest_writes_reaching(&[0x90_0000]),
+            GuestWriteReach::Disjoint
+        );
+        set_compute_dirty_debt();
+        assert_eq!(
+            guest_writes_reaching(&[0x90_0000]),
+            GuestWriteReach::Unnamed
+        );
+        clear_compute_dirty_debt();
+        clear_guest_write_pages();
     }
 }
 
@@ -4664,5 +5280,50 @@ mod run_table_arena_tests {
         let (packed, places) = pack_run_tables(&[], 256);
         assert!(places.is_empty());
         assert_eq!(packed.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod compute_prewarm_concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn clear_compute_prewarm_settled_bumps_epoch_to_reject_stale_completion() {
+        let digest = digest::Digest128::of_u32_words(&[0x0723_0203, 1, 2, 3, 4]);
+        let start_epoch = {
+            let mut pw = COMPUTE_PREWARM.lock();
+            pw.settled.clear();
+            pw.device_epoch
+        };
+
+        // Simulate a DEVICE_LOST / reset arriving while a background compile
+        // started under `start_epoch` is still running.
+        clear_compute_prewarm_settled();
+        {
+            let mut pw = COMPUTE_PREWARM.lock();
+            assert_ne!(pw.device_epoch, start_epoch);
+            // Worker finishes with old `start_epoch` and checks epoch before marking settled.
+            if pw.device_epoch == start_epoch {
+                pw.settled.insert(digest);
+            }
+            assert!(
+                !pw.settled.contains(&digest),
+                "stale completion from pre-reset device epoch must not mark digest settled"
+            );
+        }
+        clear_compute_prewarm_settled();
+    }
+
+    #[test]
+    fn pipeline_cache_compile_read_blocks_nonblocking_persist_writer() {
+        // Holding an off-lock compile read lock prevents `persist_pipeline_cache`
+        // from acquiring the exclusive cache-data write lock concurrently.
+        let rd = context::pipeline_cache_compile_read();
+        let rd2 = context::pipeline_cache_compile_read();
+        drop(rd2);
+        drop(rd);
+        // After all off-lock compile read guards drop, a subsequent read or
+        // write lock acquires immediately.
+        let _rd3 = context::pipeline_cache_compile_read();
     }
 }

@@ -169,14 +169,13 @@ pub(super) fn parse_global(line: &str) -> Result<LlGlobal, String> {
         .split_once(" = ")
         .ok_or_else(|| format!("native emitter: malformed global: {line}"))?;
     let addrspace = parse_addrspace(rest)?;
-    let typed_init = rest
-        .split_once(" constant ")
-        .map(|(_, typed_init)| typed_init)
-        .or_else(|| {
-            rest.split_once(" global ")
-                .map(|(_, typed_init)| typed_init)
-        })
-        .ok_or_else(|| format!("native emitter: global is not a constant/global: {line}"))?;
+    let (is_constant, typed_init) = if let Some((_, typed_init)) = rest.split_once(" constant ") {
+        (true, typed_init)
+    } else if let Some((_, typed_init)) = rest.split_once(" global ") {
+        (false, typed_init)
+    } else {
+        return Err(format!("native emitter: global is not a constant/global: {line}"));
+    };
     let typed_init = split_top_level(typed_init.trim(), ',')
         .into_iter()
         .next()
@@ -185,6 +184,7 @@ pub(super) fn parse_global(line: &str) -> Result<LlGlobal, String> {
     Ok(LlGlobal {
         name: name.trim().to_string(),
         addrspace,
+        is_constant,
         ty: initializer.ty.clone(),
         initializer: Some(initializer),
     })

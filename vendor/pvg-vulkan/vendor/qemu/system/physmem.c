@@ -1229,6 +1229,9 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
         unsigned long offset;
         long k;
         long nr = BITS_TO_LONGS(pages);
+        bool do_mig = global_dirty_tracking != 0;
+        bool dirty_rate = (global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE) != 0;
+        bool do_code = tcg_enabled();
 
         idx = (start >> TARGET_PAGE_BITS) / DIRTY_MEMORY_BLOCK_SIZE;
         offset = BIT_WORD((start >> TARGET_PAGE_BITS) %
@@ -1246,21 +1249,26 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
                                                   sizeof(bitmap[k]));
 
                     nbits = ctpopl(temp);
-                    qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset], temp);
+                    if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) &
+                                  temp) != temp)) {
+                        qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset], temp);
+                    }
 
-                    if (global_dirty_tracking) {
-                        qatomic_or(
-                                &blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
-                                temp);
-                        if (unlikely(
-                            global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE)) {
+                    if (unlikely(do_mig)) {
+                        if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) &
+                                      temp) != temp)) {
+                            qatomic_or(
+                                    &blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
+                                    temp);
+                        }
+                        if (unlikely(dirty_rate)) {
                             total_dirty_pages += nbits;
                         }
                     }
 
                     num_dirty += nbits;
 
-                    if (tcg_enabled()) {
+                    if (unlikely(do_code)) {
                         qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
                                    temp);
                     }
@@ -1275,6 +1283,161 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
 
         if (xen_enabled()) {
             xen_hvm_modified_memory(start, pages << TARGET_PAGE_BITS);
+        }
+    } else if ((((page * BITS_PER_LONG) << TARGET_PAGE_BITS) == start) &&
+               hpratio > 1 && hpratio <= BITS_PER_LONG &&
+               (hpratio & (hpratio - 1)) == 0 &&
+               BITS_PER_LONG == HOST_LONG_BITS) {
+        /*
+         * Fast word-level expansion when host pages are a power-of-2 multiple
+         * of target pages (e.g., 64 KiB host / 4 KiB target => hpratio == 16).
+         * With KVM_DIRTY_LOG_INITIALLY_SET, untracked guest RAM stays 1 in the
+         * KVM bitmap; hoisting the RCU guard and skipping already-set words
+         * avoids hundreds of thousands of per-page RCU + atomic RMW calls on
+         * every sync.
+         */
+#if HOST_LONG_BITS == 64
+        static const uint64_t expand_16[16] = {
+            0x0000000000000000ULL, 0x000000000000ffffULL,
+            0x00000000ffff0000ULL, 0x00000000ffffffffULL,
+            0x0000ffff00000000ULL, 0x0000ffff0000ffffULL,
+            0x0000ffffffff0000ULL, 0x0000ffffffffffffULL,
+            0xffff000000000000ULL, 0xffff00000000ffffULL,
+            0xffff0000ffff0000ULL, 0xffff0000ffffffffULL,
+            0xffffffff00000000ULL, 0xffffffff0000ffffULL,
+            0xffffffffffff0000ULL, 0xffffffffffffffffULL,
+        };
+#endif
+        unsigned long **blocks[DIRTY_MEMORY_NUM];
+        unsigned long idx;
+        unsigned long offset;
+        unsigned long words_per_block = BITS_TO_LONGS(DIRTY_MEMORY_BLOCK_SIZE);
+        unsigned long pages_per_word = BITS_PER_LONG / hpratio;
+        unsigned long unit_mask = (hpratio == BITS_PER_LONG)
+                                  ? ~0UL
+                                  : ((1UL << hpratio) - 1);
+        unsigned long sub_mask = (1UL << pages_per_word) - 1;
+        unsigned long k;
+        unsigned long nr = BITS_TO_LONGS(pages);
+        bool do_mig = global_dirty_tracking != 0;
+        bool dirty_rate = (global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE) != 0;
+        bool do_code = tcg_enabled();
+
+        idx = (start >> TARGET_PAGE_BITS) / DIRTY_MEMORY_BLOCK_SIZE;
+        offset = BIT_WORD((start >> TARGET_PAGE_BITS) %
+                          DIRTY_MEMORY_BLOCK_SIZE);
+
+        WITH_RCU_READ_LOCK_GUARD() {
+            for (i = 0; i < DIRTY_MEMORY_NUM; i++) {
+                blocks[i] =
+                    qatomic_rcu_read(&ram_list.dirty_memory[i])->blocks;
+            }
+
+            for (k = 0; k < nr; k++) {
+                ram_addr_t rem = pages - (ram_addr_t)k * HOST_LONG_BITS;
+                unsigned long valid_bits = (rem < HOST_LONG_BITS)
+                                           ? (unsigned long)rem
+                                           : HOST_LONG_BITS;
+                unsigned long dst_words = DIV_ROUND_UP(valid_bits,
+                                                       pages_per_word);
+                unsigned long src = ldn_le_p(&bitmap[k], sizeof(bitmap[k]));
+
+                if (valid_bits < HOST_LONG_BITS) {
+                    src &= (1UL << valid_bits) - 1;
+                }
+                if (!src) {
+                    offset += dst_words;
+                    if (offset >= words_per_block) {
+                        offset -= words_per_block;
+                        idx++;
+                    }
+                    continue;
+                }
+
+                nbits = ctpopl(src);
+                if (unlikely(dirty_rate)) {
+                    total_dirty_pages += nbits;
+                }
+                num_dirty += nbits;
+
+                if (src == ~0UL) {
+                    unsigned long w;
+
+                    for (w = 0; w < dst_words; w++) {
+                        if (unlikely(qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) !=
+                                     ~0UL)) {
+                            qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset],
+                                       ~0UL);
+                        }
+                        if (unlikely(do_mig)) {
+                            if (unlikely(qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) !=
+                                         ~0UL)) {
+                                qatomic_or(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
+                                           ~0UL);
+                            }
+                        }
+                        if (unlikely(do_code)) {
+                            qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
+                                       ~0UL);
+                        }
+                        if (++offset >= words_per_block) {
+                            offset = 0;
+                            idx++;
+                        }
+                    }
+                } else {
+                    unsigned long w;
+
+                    for (w = 0; w < dst_words; w++) {
+                        unsigned long sub =
+                            (src >> (w * pages_per_word)) & sub_mask;
+
+                        if (sub) {
+                            unsigned long temp = 0;
+#if HOST_LONG_BITS == 64
+                            if (hpratio == 16 && BITS_PER_LONG == 64) {
+                                temp = (unsigned long)expand_16[sub];
+                            } else
+#endif
+                            if (hpratio == BITS_PER_LONG) {
+                                temp = ~0UL;
+                            } else {
+                                unsigned long b;
+
+                                for (b = 0; b < pages_per_word; b++) {
+                                    if (sub & (1UL << b)) {
+                                        temp |= unit_mask << (b * hpratio);
+                                    }
+                                }
+                            }
+                            if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) &
+                                          temp) != temp)) {
+                                qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset],
+                                           temp);
+                            }
+                            if (unlikely(do_mig)) {
+                                if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) &
+                                              temp) != temp)) {
+                                    qatomic_or(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
+                                               temp);
+                                }
+                            }
+                            if (unlikely(do_code)) {
+                                qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
+                                           temp);
+                            }
+                        }
+                        if (++offset >= words_per_block) {
+                            offset = 0;
+                            idx++;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (xen_enabled()) {
+            xen_hvm_modified_memory(start, pages * qemu_real_host_page_size());
         }
     } else {
         uint8_t clients = tcg_enabled() ? DIRTY_CLIENTS_ALL

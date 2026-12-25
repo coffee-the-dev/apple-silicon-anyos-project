@@ -67,14 +67,20 @@
 use ash::vk;
 
 use super::context::DeviceContext;
-use super::scatter_shader::GUEST_SCATTER_SPIRV;
+use super::scatter_shader::{GUEST_SCATTER_SPIRV, GUEST_SCATTER_VEC4_SPIRV};
 use super::types::DrawError;
 use super::vk_call::{VkCall, VkOp};
 use crate::observe::Decline;
 
-/// Bytes in the word this kernel copies in. Every offset and length a run
-/// carries has to be a whole number of these or the run cannot be expressed.
+/// Bytes in the scalar word kernel (`guest_scatter.comp`). Every offset and
+/// length a run carries has to be a whole number of these or the run cannot be
+/// expressed.
 pub(crate) const SCATTER_WORD: u64 = 4;
+
+/// Bytes in the vectorized `uvec4` kernel (`guest_scatter_vec4.comp`). All
+/// 16 KiB guest page runs are 16-byte aligned and use this 128-bit lane width
+/// for 4x fewer memory instructions.
+pub(crate) const SCATTER_VEC4: u64 = 16;
 
 /// `uvec4` per run: source word, destination word, word count, unused.
 const WORDS_PER_RUN: usize = 4;
@@ -182,6 +188,9 @@ pub(crate) struct RunTable {
     /// `WORDS_PER_RUN` `u32`s per run, ready to be written into a staging slot.
     pub words: Vec<u32>,
     pub run_count: u32,
+    /// Copy lane width in bytes: [`SCATTER_WORD`] (4) or [`SCATTER_VEC4`] (16).
+    /// Determines which scatter/gather compute pipeline reads `words`.
+    pub unit_bytes: u64,
 }
 
 /// Turn one destination buffer's runs into word-indexed tables and the windows
@@ -209,18 +218,109 @@ pub(crate) struct RunTable {
 /// not fit. The cost is one extra dispatch and one extra descriptor set at each
 /// boundary, against the ~200 regions the fallback cost. A single run wider than
 /// `max_range` still refuses, because no partition can help it.
+#[cfg(test)]
 pub(crate) fn build_run_tables(
     runs: &[ScatterRun],
     bind_align: u64,
     max_range: u64,
     src_have: u64,
 ) -> Result<Vec<RunTable>, ScatterDecline> {
+    build_run_tables_bounded(runs, bind_align, max_range, src_have, u32::MAX, u64::MAX)
+}
+
+/// [`build_run_tables`] with explicit bounds on workgroups per dispatch
+/// (`max_runs_per_table`, from `maxComputeWorkGroupCount[0]`) and bytes per
+/// workgroup (`max_run_bytes`, splitting multi-megabyte contiguous runs into
+/// multiple workgroups so large buffers saturate all GPU SMs).
+#[cfg(test)]
+pub(crate) fn build_run_tables_bounded(
+    runs: &[ScatterRun],
+    bind_align: u64,
+    max_range: u64,
+    src_have: u64,
+    max_runs_per_table: u32,
+    max_run_bytes: u64,
+) -> Result<Vec<RunTable>, ScatterDecline> {
+    build_run_tables_with_unit(
+        runs,
+        bind_align,
+        max_range,
+        src_have,
+        max_runs_per_table,
+        max_run_bytes,
+        SCATTER_WORD,
+    )
+}
+
+/// Like [`build_run_tables_bounded`], automatically selecting the 16-byte
+/// `uvec4` lane width ([`SCATTER_VEC4`]) when every run and `src_have` are
+/// 16-byte aligned, and transparently falling back to 4-byte [`SCATTER_WORD`]
+/// for narrower alignment or edge cases where 16-byte base rounding exceeds
+/// `max_range`.
+pub(crate) fn build_run_tables_auto_bounded(
+    runs: &[ScatterRun],
+    bind_align: u64,
+    max_range: u64,
+    src_have: u64,
+    max_runs_per_table: u32,
+    max_run_bytes: u64,
+) -> Result<Vec<RunTable>, ScatterDecline> {
+    let all_vec4_aligned = !runs.is_empty()
+        && src_have % SCATTER_VEC4 == 0
+        && runs.iter().all(|r| {
+            r.src % SCATTER_VEC4 == 0 && r.dst % SCATTER_VEC4 == 0 && r.len % SCATTER_VEC4 == 0
+        });
+    if all_vec4_aligned {
+        match build_run_tables_with_unit(
+            runs,
+            bind_align,
+            max_range,
+            src_have,
+            max_runs_per_table,
+            max_run_bytes,
+            SCATTER_VEC4,
+        ) {
+            Ok(tables) => return Ok(tables),
+            Err(ScatterDecline::RangeTooWide { .. }) => {
+                // Fall back to 4-byte scalar if 16-byte bind rounding pushed a
+                // boundary run slightly past `max_range`.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    build_run_tables_with_unit(
+        runs,
+        bind_align,
+        max_range,
+        src_have,
+        max_runs_per_table,
+        max_run_bytes,
+        SCATTER_WORD,
+    )
+}
+
+fn build_run_tables_with_unit(
+    runs: &[ScatterRun],
+    bind_align: u64,
+    max_range: u64,
+    src_have: u64,
+    max_runs_per_table: u32,
+    max_run_bytes: u64,
+    unit_bytes: u64,
+) -> Result<Vec<RunTable>, ScatterDecline> {
+    debug_assert!(unit_bytes == SCATTER_WORD || unit_bytes == SCATTER_VEC4);
     if runs.is_empty() {
         return Err(ScatterDecline::Empty);
     }
+    let chunk_bytes = if max_run_bytes >= unit_bytes && max_run_bytes < u64::MAX {
+        max_run_bytes - (max_run_bytes % unit_bytes)
+    } else {
+        u64::MAX
+    };
+    let max_runs = max_runs_per_table.max(1);
+    let mut expanded: Vec<ScatterRun> = Vec::with_capacity(runs.len());
     for run in runs {
-        if run.src % SCATTER_WORD != 0 || run.dst % SCATTER_WORD != 0 || run.len % SCATTER_WORD != 0
-        {
+        if run.src % unit_bytes != 0 || run.dst % unit_bytes != 0 || run.len % unit_bytes != 0 {
             return Err(ScatterDecline::Unaligned {
                 src: run.src,
                 dst: run.dst,
@@ -234,30 +334,39 @@ pub(crate) fn build_run_tables(
                 have: src_have,
             });
         }
+        if run.len > chunk_bytes {
+            let mut off = 0u64;
+            while off < run.len {
+                let piece = (run.len - off).min(chunk_bytes);
+                expanded.push(ScatterRun {
+                    src: run.src + off,
+                    dst: run.dst + off,
+                    len: piece,
+                });
+                off += piece;
+            }
+        } else {
+            expanded.push(*run);
+        }
     }
     // Destination order, which is not the order the guest's page plan hands them
     // over — that is window order. The sweep below needs the former and the
     // dispatch does not care about either, because every run carries its own two
     // indices.
-    let mut order: Vec<&ScatterRun> = runs.iter().collect();
-    order.sort_unstable_by_key(|r| r.dst);
+    expanded.sort_unstable_by_key(|r| r.dst);
 
-    let align = bind_align.max(1);
+    // Both `bind_align` (a Vulkan power-of-two alignment) and `unit_bytes` (4 or
+    // 16) are powers of two, so `.max(unit_bytes)` satisfies both constraints
+    // and keeps `(run.dst - base)` an exact multiple of `unit_bytes`.
+    let align = bind_align.max(unit_bytes);
     // One window is the overwhelmingly common case — the partition below only
-    // splits at a `max_range` boundary, which a driven boot met on 6 % of its
-    // writebacks — so this reserves for that and grows on the rare split.
+    // splits at a `max_range` or `max_runs` boundary — so this reserves for that
+    // and grows on the rare split.
     let mut tables: Vec<RunTable> = Vec::with_capacity(1);
     let mut open: Option<(u64, Vec<u32>, u64)> = None;
-    // Every run contributes exactly [`WORDS_PER_RUN`] words and a window holds
-    // at most all of them, so this is the exact upper bound and the push loop
-    // below cannot reallocate. It was reallocating six times per table on a
-    // ~13-run gather, growing a `Vec::new()` to fifty words, and this rail plans
-    // ~21 000 tables a second — see [`super::gather_phase`].
-    let words_cap = runs.len() * WORDS_PER_RUN;
-    for run in order {
+    let words_cap = expanded.len().min(max_runs as usize) * WORDS_PER_RUN;
+    for run in &expanded {
         let end = run.dst.saturating_add(run.len);
-        // `align` is at least 16 and always a power of two, so the rounded-down
-        // base stays a whole number of words and every relative index is exact.
         let fresh_base = run.dst - run.dst % align;
         if end - fresh_base > max_range {
             // Not a partitioning problem: no base this run can be indexed from
@@ -268,13 +377,17 @@ pub(crate) fn build_run_tables(
             });
         }
         let base = match &open {
-            Some((base, _, _)) if end - *base <= max_range => *base,
+            Some((base, words, _))
+                if end - *base <= max_range && (words.len() / WORDS_PER_RUN) < max_runs as usize =>
+            {
+                *base
+            }
             Some(_) => {
                 // Closing here and not at the top of the next iteration, so a
                 // window is emitted exactly once and the `open` slot never holds
                 // two.
                 let (base, words, hi) = open.take().expect("just matched Some");
-                tables.push(finish_table(base, words, hi)?);
+                tables.push(finish_table(base, words, hi, unit_bytes)?);
                 fresh_base
             }
             None => fresh_base,
@@ -282,14 +395,14 @@ pub(crate) fn build_run_tables(
         let (_, words, hi) = open.get_or_insert_with(|| (base, Vec::with_capacity(words_cap), 0));
         // Every one of these divisions is exact and every result is bounded by
         // the `max_range` check above, so the truncating casts cannot lose a bit.
-        words.push((run.src / SCATTER_WORD) as u32);
-        words.push(((run.dst - base) / SCATTER_WORD) as u32);
-        words.push((run.len / SCATTER_WORD) as u32);
+        words.push((run.src / unit_bytes) as u32);
+        words.push(((run.dst - base) / unit_bytes) as u32);
+        words.push((run.len / unit_bytes) as u32);
         words.push(0);
         *hi = (*hi).max(end);
     }
     if let Some((base, words, hi)) = open.take() {
-        tables.push(finish_table(base, words, hi)?);
+        tables.push(finish_table(base, words, hi, unit_bytes)?);
     }
     Ok(tables)
 }
@@ -316,11 +429,26 @@ pub(crate) fn build_run_tables(
 ///
 /// `dst_have` bounds the device-local slot the runs write into, taking the place
 /// of `src_have`'s bound on the scratch.
+#[cfg(test)]
 pub(crate) fn build_gather_run_tables(
     runs: &[ScatterRun],
     bind_align: u64,
     max_range: u64,
     dst_have: u64,
+) -> Result<Vec<RunTable>, ScatterDecline> {
+    build_gather_run_tables_bounded(runs, bind_align, max_range, dst_have, u32::MAX, u64::MAX)
+}
+
+/// [`build_gather_run_tables`] with explicit workgroup-count and per-workgroup
+/// byte bounds, matching [`build_run_tables_bounded`].
+#[cfg(test)]
+pub(crate) fn build_gather_run_tables_bounded(
+    runs: &[ScatterRun],
+    bind_align: u64,
+    max_range: u64,
+    dst_have: u64,
+    max_runs_per_table: u32,
+    max_run_bytes: u64,
 ) -> Result<Vec<RunTable>, ScatterDecline> {
     let exchanged: Vec<ScatterRun> = runs
         .iter()
@@ -330,7 +458,14 @@ pub(crate) fn build_gather_run_tables(
             len: r.len,
         })
         .collect();
-    let mut tables = build_run_tables(&exchanged, bind_align, max_range, dst_have)?;
+    let mut tables = build_run_tables_bounded(
+        &exchanged,
+        bind_align,
+        max_range,
+        dst_have,
+        max_runs_per_table,
+        max_run_bytes,
+    )?;
     for table in &mut tables {
         for run in table.words.chunks_exact_mut(WORDS_PER_RUN) {
             run.swap(0, 1);
@@ -339,8 +474,71 @@ pub(crate) fn build_gather_run_tables(
     Ok(tables)
 }
 
+/// Like [`build_gather_run_tables_bounded`], selecting the 16-byte `uvec4`
+/// lane width ([`SCATTER_VEC4`]) when every run and `dst_have` are 16-byte
+/// aligned, and falling back to 4-byte [`SCATTER_WORD`] otherwise.
+pub(crate) fn build_gather_run_tables_auto_bounded(
+    runs: &[ScatterRun],
+    bind_align: u64,
+    max_range: u64,
+    dst_have: u64,
+    max_runs_per_table: u32,
+    max_run_bytes: u64,
+) -> Result<Vec<RunTable>, ScatterDecline> {
+    let exchanged: Vec<ScatterRun> = runs
+        .iter()
+        .map(|r| ScatterRun {
+            src: r.dst,
+            dst: r.src,
+            len: r.len,
+        })
+        .collect();
+    let mut tables = build_run_tables_auto_bounded(
+        &exchanged,
+        bind_align,
+        max_range,
+        dst_have,
+        max_runs_per_table,
+        max_run_bytes,
+    )?;
+    for table in &mut tables {
+        for run in table.words.chunks_exact_mut(WORDS_PER_RUN) {
+            run.swap(0, 1);
+        }
+    }
+    Ok(tables)
+}
+
+/// Produce the exact scatter run tables matching a set of full-window gather
+/// run tables by exchanging each entry's `src` and `dst` word indices. Avoids
+/// re-sorting tens of thousands of guest runs for writable compute buffers
+/// whose full window is scattered back after dispatch.
+pub(crate) fn invert_gather_tables_to_scatter(gather_tables: &[RunTable]) -> Vec<RunTable> {
+    gather_tables
+        .iter()
+        .map(|t| {
+            let mut words = t.words.clone();
+            for run in words.chunks_exact_mut(WORDS_PER_RUN) {
+                run.swap(0, 1);
+            }
+            RunTable {
+                bind_offset: t.bind_offset,
+                bind_range: t.bind_range,
+                words,
+                run_count: t.run_count,
+                unit_bytes: t.unit_bytes,
+            }
+        })
+        .collect()
+}
+
 /// Close one window into a table, once no further run will join it.
-fn finish_table(bind_offset: u64, words: Vec<u32>, hi: u64) -> Result<RunTable, ScatterDecline> {
+fn finish_table(
+    bind_offset: u64,
+    words: Vec<u32>,
+    hi: u64,
+    unit_bytes: u64,
+) -> Result<RunTable, ScatterDecline> {
     let run_count =
         u32::try_from(words.len() / WORDS_PER_RUN).map_err(|_| ScatterDecline::RangeTooWide {
             range: (words.len() / WORDS_PER_RUN) as u64,
@@ -351,6 +549,7 @@ fn finish_table(bind_offset: u64, words: Vec<u32>, hi: u64) -> Result<RunTable, 
         bind_range: hi - bind_offset,
         words,
         run_count,
+        unit_bytes,
     })
 }
 
@@ -370,9 +569,11 @@ fn finish_table(bind_offset: u64, words: Vec<u32>, hi: u64) -> Result<RunTable, 
 #[derive(Clone, Copy)]
 pub(crate) struct ScatterPipeline {
     module: vk::ShaderModule,
+    module_vec4: vk::ShaderModule,
     pub(super) dsl: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
+    pub(super) pipeline_vec4: vk::Pipeline,
 }
 
 impl ScatterPipeline {
@@ -389,6 +590,21 @@ impl ScatterPipeline {
             )
         }
         .map_err(|e| DrawError::VkCall(VkCall::new(VkOp::ScatterCreateShaderModule, e)))?;
+        let module_vec4 = match unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&GUEST_SCATTER_VEC4_SPIRV),
+                None,
+            )
+        } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { device.destroy_shader_module(module, None) };
+                return Err(DrawError::VkCall(VkCall::new(
+                    VkOp::ScatterCreateShaderModule,
+                    e,
+                )));
+            }
+        };
         // Every binding is a plain storage buffer, which is the one descriptor
         // type `desc_arena`'s blocks are sized for in quantity.
         let bindings = [BINDING_SRC, BINDING_DST, BINDING_RUNS].map(|b| {
@@ -406,7 +622,10 @@ impl ScatterPipeline {
         } {
             Ok(dsl) => dsl,
             Err(e) => {
-                unsafe { device.destroy_shader_module(module, None) };
+                unsafe {
+                    device.destroy_shader_module(module_vec4, None);
+                    device.destroy_shader_module(module, None);
+                }
                 return Err(DrawError::VkCall(VkCall::new(
                     VkOp::ScatterCreateSetLayout,
                     e,
@@ -430,6 +649,7 @@ impl ScatterPipeline {
             Err(e) => {
                 unsafe {
                     device.destroy_descriptor_set_layout(dsl, None);
+                    device.destroy_shader_module(module_vec4, None);
                     device.destroy_shader_module(module, None);
                 }
                 return Err(DrawError::VkCall(VkCall::new(
@@ -439,20 +659,37 @@ impl ScatterPipeline {
             }
         };
         let entry = c"main";
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(entry);
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(layout)];
-        let pipeline =
-            match unsafe { device.create_compute_pipelines(ctx.pipeline_cache, &info, None) } {
-                Ok(p) => p[0],
-                Err((_, e)) => {
+        let infos = [
+            vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(entry),
+                )
+                .layout(layout),
+            vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module_vec4)
+                        .name(entry),
+                )
+                .layout(layout),
+        ];
+        let (pipeline, pipeline_vec4) =
+            match unsafe { device.create_compute_pipelines(ctx.pipeline_cache, &infos, None) } {
+                Ok(p) => (p[0], p[1]),
+                Err((partial, e)) => {
                     unsafe {
+                        for p in partial {
+                            if p != vk::Pipeline::null() {
+                                device.destroy_pipeline(p, None);
+                            }
+                        }
                         device.destroy_pipeline_layout(layout, None);
                         device.destroy_descriptor_set_layout(dsl, None);
+                        device.destroy_shader_module(module_vec4, None);
                         device.destroy_shader_module(module, None);
                     }
                     return Err(DrawError::VkCall(VkCall::new(
@@ -463,9 +700,11 @@ impl ScatterPipeline {
             };
         Ok(Self {
             module,
+            module_vec4,
             dsl,
             layout,
             pipeline,
+            pipeline_vec4,
         })
     }
 
@@ -477,9 +716,11 @@ impl ScatterPipeline {
     /// No submitted command buffer may still reference this pipeline.
     pub(crate) unsafe fn destroy(self, device: &ash::Device) {
         unsafe {
+            device.destroy_pipeline(self.pipeline_vec4, None);
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.dsl, None);
+            device.destroy_shader_module(self.module_vec4, None);
             device.destroy_shader_module(self.module, None);
         }
     }
@@ -557,8 +798,24 @@ impl ScatterPipeline {
     /// # Safety
     ///
     /// `cb` must be recording.
-    pub(crate) unsafe fn bind(&self, device: &ash::Device, cb: vk::CommandBuffer) {
-        unsafe { device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+    /// Bind whichever variant (`uvec4` for 16-byte tables, scalar `uint` for
+    /// 4-byte tables) matches a planned [`RunTable::unit_bytes`].
+    ///
+    /// # Safety
+    ///
+    /// `cb` must be recording.
+    pub(crate) unsafe fn bind_for_unit(
+        &self,
+        device: &ash::Device,
+        cb: vk::CommandBuffer,
+        unit_bytes: u64,
+    ) {
+        let pipe = if unit_bytes == SCATTER_VEC4 {
+            self.pipeline_vec4
+        } else {
+            self.pipeline
+        };
+        unsafe { device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe) };
     }
 
     /// Bind the set, push the run count and dispatch one workgroup per run.
@@ -880,5 +1137,156 @@ mod tests {
             let end = u64::from(w[1]) * SCATTER_WORD + u64::from(w[2]) * SCATTER_WORD;
             assert!(end <= t.bind_range, "run {i} lands inside the bound window");
         }
+    }
+
+    #[test]
+    fn bounded_run_tables_chunk_large_runs_and_respect_max_runs_per_table() {
+        let runs = [run(0, 0x1_0000, 1024 * 1024)];
+        let tables = build_run_tables_bounded(&runs, ALIGN, MAX, 1024 * 1024, 3, 256 * 1024)
+            .expect("chunked plan");
+        assert_eq!(tables.len(), 2, "4 chunks with cap 3 split into 3 + 1");
+        assert_eq!(tables[0].run_count, 3);
+        assert_eq!(tables[1].run_count, 1);
+        let mut covered = 0u64;
+        for t in &tables {
+            for w in t.words.chunks_exact(WORDS_PER_RUN) {
+                covered += u64::from(w[2]) * SCATTER_WORD;
+            }
+        }
+        assert_eq!(covered, 1024 * 1024);
+    }
+
+    #[test]
+    fn inverted_gather_tables_match_scatter_tables_word_for_word() {
+        let gather_runs = [
+            run(0x8_0000_0000, 0, 512 * 1024),
+            run(0x8_0010_0000, 512 * 1024, 512 * 1024),
+        ];
+        let scatter_runs: Vec<ScatterRun> = gather_runs
+            .iter()
+            .map(|r| ScatterRun {
+                src: r.dst,
+                dst: r.src,
+                len: r.len,
+            })
+            .collect();
+        let gather =
+            build_gather_run_tables_bounded(&gather_runs, ALIGN, MAX, 1024 * 1024, 3, 256 * 1024)
+                .expect("gather");
+        let inverted = invert_gather_tables_to_scatter(&gather);
+        let direct =
+            build_run_tables_bounded(&scatter_runs, ALIGN, MAX, 1024 * 1024, 3, 256 * 1024)
+                .expect("scatter");
+        assert_eq!(inverted, direct);
+    }
+
+    #[test]
+    fn auto_planner_selects_vec4_for_16b_aligned_runs_and_preserves_bytes() {
+        let high = 8 * 1024 * 1024 * 1024u64;
+        let runs = [
+            run(high, 0, 16384),
+            run(high + 65536, 16384, 16384),
+            run(high + 32768, 32768, 16384),
+        ];
+        let tables = build_gather_run_tables_auto_bounded(
+            &runs,
+            4, // smaller than 16: planner must align base to 16
+            MAX,
+            49152,
+            u32::MAX,
+            u64::MAX,
+        )
+        .expect("vec4 gather plan");
+        assert_eq!(tables.len(), 1);
+        let t = &tables[0];
+        assert_eq!(t.unit_bytes, SCATTER_VEC4);
+        assert_eq!(t.bind_offset % SCATTER_VEC4, 0);
+        assert_eq!(t.run_count, 3);
+        let mut decoded: Vec<(u64, u64, u64)> = t
+            .words
+            .chunks_exact(WORDS_PER_RUN)
+            .map(|w| {
+                (
+                    t.bind_offset + u64::from(w[0]) * t.unit_bytes,
+                    u64::from(w[1]) * t.unit_bytes,
+                    u64::from(w[2]) * t.unit_bytes,
+                )
+            })
+            .collect();
+        decoded.sort_unstable();
+        let mut expected: Vec<(u64, u64, u64)> = runs.iter().map(|r| (r.src, r.dst, r.len)).collect();
+        expected.sort_unstable();
+        assert_eq!(decoded, expected);
+
+        let inv = invert_gather_tables_to_scatter(&tables);
+        assert_eq!(inv[0].unit_bytes, SCATTER_VEC4);
+        let flipped: Vec<ScatterRun> = runs
+            .iter()
+            .map(|r| ScatterRun {
+                src: r.dst,
+                dst: r.src,
+                len: r.len,
+            })
+            .collect();
+        let direct =
+            build_run_tables_auto_bounded(&flipped, 4, MAX, 49152, u32::MAX, u64::MAX)
+                .expect("vec4 scatter plan");
+        assert_eq!(inv, direct);
+    }
+
+    #[test]
+    fn auto_planner_falls_back_to_scalar_word_for_non_16b_aligned_runs_or_extent() {
+        for (bad_run, have) in [
+            (run(4, 0, 16), 32),
+            (run(0, 4, 16), 32),
+            (run(0, 0, 12), 32),
+            (run(0, 0, 16), 20), // src_have not multiple of 16
+        ] {
+            let t = one(build_run_tables_auto_bounded(
+                &[bad_run],
+                ALIGN,
+                MAX,
+                have,
+                u32::MAX,
+                u64::MAX,
+            )
+            .expect("scalar fallback"));
+            assert_eq!(t.unit_bytes, SCATTER_WORD);
+            assert_eq!(u64::from(t.words[0]) * SCATTER_WORD, bad_run.src);
+            assert_eq!(
+                t.bind_offset + u64::from(t.words[1]) * SCATTER_WORD,
+                bad_run.dst
+            );
+            assert_eq!(u64::from(t.words[2]) * SCATTER_WORD, bad_run.len);
+        }
+    }
+
+    #[test]
+    fn auto_planner_splits_4gib_boundary_and_chunks_in_vec4_mode() {
+        let far = 4 * 1024 * 1024 * 1024u64;
+        let runs = [run(0, 0, 512 * 1024), run(512 * 1024, far, 256 * 1024)];
+        let tables = build_run_tables_auto_bounded(
+            &runs,
+            ALIGN,
+            MAX,
+            768 * 1024,
+            u32::MAX,
+            256 * 1024,
+        )
+        .expect("chunked split vec4 plan");
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| t.unit_bytes == SCATTER_VEC4));
+        assert_eq!(tables[0].run_count, 2);
+        assert_eq!(tables[1].run_count, 1);
+        let total_bytes: u64 = tables
+            .iter()
+            .flat_map(|t| {
+                let u = t.unit_bytes;
+                t.words
+                    .chunks_exact(WORDS_PER_RUN)
+                    .map(move |w| u64::from(w[2]) * u)
+            })
+            .sum();
+        assert_eq!(total_bytes, 768 * 1024);
     }
 }

@@ -18,7 +18,7 @@ impl Emitter {
             }
         };
         let parsed_source_ty = self.resolve_type(&gep.source_ty)?;
-        if let LlValue::Local(base_name) = &gep.base.value {
+        if let LlValue::Local(base_name) | LlValue::Global(base_name) = &gep.base.value {
             if let Some(raw_base) = self.raw_offsets.get(base_name).cloned() {
                 let base_storage = self.pointer_storage_for(&gep.base.value, addrspace)?;
                 let raw = self.apply_raw_gep(raw_base, &parsed_source_ty, &gep.indices)?;
@@ -26,9 +26,27 @@ impl Emitter {
                 let pointee = gep_pointee(&parsed_source_ty, &gep.indices)?;
                 self.pointer_pointees
                     .insert(name.to_string(), pointee.clone());
-                if !self.pointer_phi_values.is_empty() {
+                let all_zero_indices = gep
+                    .indices
+                    .iter()
+                    .all(|idx| const_index(Some(idx)) == Some(0));
+                if all_zero_indices {
+                    if let Some(is_null) = self.pointer_nullness.get(base_name).copied() {
+                        self.record_pointer_nullness(name.to_string(), is_null);
+                    } else if !self.pointer_phi_values.is_empty() {
+                        let is_null = self.const_bool(false)?;
+                        self.record_pointer_nullness(name.to_string(), is_null);
+                    }
+                } else if !self.pointer_phi_values.is_empty() {
                     let is_null = self.const_bool(false)?;
                     self.record_pointer_nullness(name.to_string(), is_null);
+                } else if let Some(is_null) = self.pointer_nullness.get(base_name).copied() {
+                    let known_non_null = self.const_bool(false)?;
+                    if is_null == known_non_null {
+                        self.record_pointer_nullness(name.to_string(), known_non_null);
+                    }
+                }
+                if !self.pointer_phi_values.is_empty() {
                     self.materialize_raw_byte_index(name, &raw, true, instructions)?;
                     if self.raw_pointer_word_aligned(&raw) {
                         self.materialize_raw_word_index(name, &raw, true, instructions)?;
@@ -45,6 +63,8 @@ impl Emitter {
                 }
                 return Ok(self.values.get(name).map(|(id, _)| *id));
             }
+        }
+        if let LlValue::Local(base_name) = &gep.base.value {
             if self.unmodeled_pointers.contains(base_name) {
                 let (root, mut deferred_indices) = self
                     .deferred_unmodeled_geps

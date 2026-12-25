@@ -17,6 +17,7 @@
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
 #include "qemu/aio.h"
+#include "qemu/rcu.h"
 #include "qemu/thread.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_device.h"
@@ -269,6 +270,13 @@ static int64_t pvg_vulkan_pci_guest_written_pages(void *ctx, uint64_t token,
     PVGVGPUPCIState *s = ctx;
 
     return pvg_vulkan_dirty_written_since(s->dirty, token, since_gen, out, max);
+}
+
+static int pvg_vulkan_pci_harvest_guest_writes(void *ctx)
+{
+    PVGVGPUPCIState *s = ctx;
+
+    return pvg_vulkan_dirty_harvest_sync(s->dirty) ? 1 : 0;
 }
 
 static void pvg_vulkan_pci_bh(void *opaque);
@@ -580,6 +588,7 @@ static void *pvg_vulkan_pci_drain_thread(void *opaque)
 {
     PVGVGPUPCIState *s = opaque;
 
+    rcu_register_thread();
     for (;;) {
         int rc;
 
@@ -601,6 +610,7 @@ static void *pvg_vulkan_pci_drain_thread(void *opaque)
         }
         qemu_bh_schedule(s->action_bh);
     }
+    rcu_unregister_thread();
     return NULL;
 }
 
@@ -618,6 +628,7 @@ static void *pvg_vulkan_pci_heartbeat_thread(void *opaque)
 {
     PVGVGPUPCIState *s = opaque;
 
+    rcu_register_thread();
     qemu_mutex_lock(&s->heartbeat_mutex);
     while (!s->heartbeat_stopping) {
         qemu_cond_timedwait(&s->heartbeat_cond, &s->heartbeat_mutex,
@@ -636,6 +647,7 @@ static void *pvg_vulkan_pci_heartbeat_thread(void *opaque)
         qemu_mutex_lock(&s->heartbeat_mutex);
     }
     qemu_mutex_unlock(&s->heartbeat_mutex);
+    rcu_unregister_thread();
     return NULL;
 }
 
@@ -924,6 +936,7 @@ static void pvg_vulkan_pci_realize(PCIDevice *pdev, Error **errp)
         .untrack_guest_writes = pvg_vulkan_pci_untrack_guest_writes,
         .guest_write_gen = pvg_vulkan_pci_guest_write_gen,
         .guest_written_pages = pvg_vulkan_pci_guest_written_pages,
+        .harvest_guest_writes = pvg_vulkan_pci_harvest_guest_writes,
     };
     s->dirty = pvg_vulkan_dirty_new();
 

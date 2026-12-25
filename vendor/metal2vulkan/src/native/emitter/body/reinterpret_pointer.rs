@@ -251,7 +251,7 @@ impl Emitter {
             .insert(result_name.to_string(), storage);
         self.pointer_pointees
             .insert(result_name.to_string(), pointee);
-        if let LlValue::Local(source_name) = &stored.value {
+        if let LlValue::Local(source_name) | LlValue::Global(source_name) = &stored.value {
             if let Some(raw) = self.raw_offsets.get(source_name).cloned() {
                 self.raw_offsets.insert(result_name.to_string(), raw);
             }

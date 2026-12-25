@@ -136,6 +136,9 @@ fn options_for_air(
     if san_ll.contains("air.compile.denorms_disable") {
         options.denorm_flush_to_zero_f32 = true;
     }
+    if san_ll.contains("air.compile.fast_math_disable") {
+        options.fast_math_disable = true;
+    }
     // AIR's simdgroup ABI is 32 lanes. Vulkan implementations may expose wider native subgroups
     // (MoltenVK commonly exposes 64), so subgroup reductions/scans must retain 32-lane partitions
     // instead of silently adopting the driver's width.

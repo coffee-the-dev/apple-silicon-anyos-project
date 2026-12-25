@@ -1131,11 +1131,28 @@ fn preflight_compute_translations<M: HostMemory + HostOps>(
             imageblock_dimensions,
             pipeline_ref,
         );
+        let ready = if cached {
+            if let Some(shader) = crate::runtime::m2v_cache::cached_kernel_ready(
+                air,
+                local_size,
+                imageblock_dimensions,
+            ) {
+                crate::backend::vulkan::engine::enqueue_compute_pipeline_prewarm(
+                    std::sync::Arc::clone(&shader.words),
+                    pipeline_ref,
+                    true,
+                )
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         note_preflight_part(
             PreflightPart::Cache,
             cache_started.elapsed().as_nanos() as u64,
         );
-        if !cached {
+        if !ready {
             pending = true;
         }
     }
@@ -1291,10 +1308,34 @@ fn walk_stream<M: HostMemory + HostOps>(
                 });
             }
             SEGMENT_TYPE_COMPUTE => {
-                let mut compute = crate::runtime::compute_session::ComputeSegment::default();
+                let mut dispatch_count = 0usize;
+                walk_segment_records(stream, &seg, |_op, cmd| {
+                    if let Ok(decoded) = compute::decode(cmd) {
+                        if matches!(
+                            decoded.kind,
+                            ComputeKind::DispatchThreadgroups
+                                | ComputeKind::DispatchThreads
+                                | ComputeKind::DispatchThreadgroupsIndirect
+                                | ComputeKind::DispatchThreadsIndirect
+                        ) {
+                            dispatch_count += 1;
+                        }
+                    }
+                });
+                let mut compute = crate::runtime::compute_session::ComputeSegment {
+                    segment_id: state.next_compute_segment_id(),
+                    remaining_dispatches: dispatch_count,
+                    ..crate::runtime::compute_session::ComputeSegment::default()
+                };
                 walk_segment_records(stream, &seg, |op, cmd| {
                     handle_compute_record(state, host, task_id, op, cmd, out, &mut compute)
                 });
+                // Unconditionally scatter any intra-segment deferred resident
+                // compute buffer writes back to guest RAM before exiting this
+                // compute segment (even if an earlier dispatch refused/failed),
+                // so subsequent events, blits, renders, CPU reads, and
+                // completion stamps always observe coherent guest RAM.
+                compute_exec::finish_compute_segment(state, &mut compute);
                 if let Some(st) = crate::runtime::compute_session::finish_session(
                     &mut compute.session,
                     state,
@@ -1494,6 +1535,14 @@ fn answer_compute_pipeline_info<M: HostMemory + HostOps>(
         info.static_threadgroup_memory,
         info.supports_indirect_command_buffers as u8,
     ));
+    #[cfg(feature = "backend-vulkan")]
+    compute_exec::prewarm_compute_pipeline_from_info(
+        state,
+        host,
+        task_id,
+        pipeline_ref,
+        info.max_total_threads,
+    );
 }
 
 fn handle_event_record(state: &mut DeviceState, task_id: u32, cmd_bytes: &[u8]) {

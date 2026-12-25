@@ -1680,3 +1680,924 @@ entry:
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
 }
+
+#[test]
+fn native_air_fast_math_disable_emits_no_contraction_decorations() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %src = getelementptr inbounds half, ptr addrspace(1) %in, i64 %idx
+  %v = load half, ptr addrspace(1) %src, align 2
+  %a = fadd half %v, 0xH4000
+  %b = fadd half %a, 0xHC000
+  %dst = getelementptr inbounds half, ptr addrspace(1) %out, i64 %idx
+  store half %b, ptr addrspace(1) %dst, align 2
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.compile_options = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!6 = !{!"air.compile.fast_math_disable"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_fast_math_disable_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.lines()
+            .filter(|line| line.contains("OpDecorate") && line.contains("NoContraction"))
+            .count()
+            >= 2,
+        "expected NoContraction decorations on fp ops:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_without_fast_math_disable_omits_no_contraction() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %src = getelementptr inbounds half, ptr addrspace(1) %in, i64 %idx
+  %v = load half, ptr addrspace(1) %src, align 2
+  %a = fadd half %v, 0xH4000
+  %b = fadd half %a, 0xHC000
+  %dst = getelementptr inbounds half, ptr addrspace(1) %out, i64 %idx
+  store half %b, ptr addrspace(1) %dst, align 2
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_without_fast_math_disable_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        !asm.contains("NoContraction"),
+        "expected zero NoContraction decorations without fast_math_disable:\n{asm}"
+    );
+    assert!(
+        !asm.contains("DenormPreserve"),
+        "expected zero DenormPreserve execution modes without fast_math_disable:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_fast_math_disable_f16_emits_denorm_preserve_16() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %src = getelementptr inbounds <4 x half>, ptr addrspace(1) %in, i64 %idx
+  %v = load <4 x half>, ptr addrspace(1) %src, align 8
+  %d = fsub <4 x half> %v, <half 0xH3C00, half 0xH3C00, half 0xH3C00, half 0xH3C00>
+  %sq = fmul <4 x half> %d, %d
+  %acc = tail call <4 x half> @air.fma.v4f16(<4 x half> %d, <4 x half> %d, <4 x half> %sq)
+  %dst = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i64 %idx
+  store <4 x half> %acc, ptr addrspace(1) %dst, align 8
+  ret void
+}
+
+declare <4 x half> @air.fma.v4f16(<4 x half>, <4 x half>, <4 x half>)
+
+!air.kernel = !{!0}
+!air.compile_options = !{!6, !7}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!6 = !{!"air.compile.denorms_disable"}
+!7 = !{!"air.compile.fast_math_disable"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_fast_math_disable_f16_denorm_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.contains("OpCapability DenormPreserve"),
+        "expected DenormPreserve capability for fast_math_disable + half:\n{asm}"
+    );
+    assert!(
+        asm.contains("DenormPreserve 16"),
+        "expected OpExecutionMode DenormPreserve 16 for fast_math_disable + half:\n{asm}"
+    );
+    assert!(
+        !asm.contains("DenormPreserve 32"),
+        "must not emit DenormPreserve 32:\n{asm}"
+    );
+    assert!(
+        !asm.contains("DenormFlushToZero"),
+        "must not emit DenormFlushToZero:\n{asm}"
+    );
+    assert!(
+        asm.lines()
+            .filter(|line| line.contains("OpDecorate") && line.contains("NoContraction"))
+            .count()
+            >= 3,
+        "expected NoContraction decorations on fp ops:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_fast_math_disable_f32_only_omits_denorm_preserve() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %src = getelementptr inbounds float, ptr addrspace(1) %in, i64 %idx
+  %v = load float, ptr addrspace(1) %src, align 4
+  %a = fadd float %v, 2.000000e+00
+  %b = fsub float %a, 2.000000e+00
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx
+  store float %b, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.compile_options = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!6 = !{!"air.compile.fast_math_disable"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_fast_math_disable_f32_only_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.lines()
+            .filter(|line| line.contains("OpDecorate") && line.contains("NoContraction"))
+            .count()
+            >= 2,
+        "expected NoContraction decorations on fp32 ops:\n{asm}"
+    );
+    assert!(
+        !asm.contains("DenormPreserve"),
+        "f32-only module must not emit DenormPreserve:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_mul_hi_lowers_to_extended_mul_without_int64() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %pa = getelementptr inbounds i32, ptr addrspace(1) %a, i32 %tid
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %b, i32 %tid
+  %va = load i32, ptr addrspace(1) %pa, align 4
+  %vb = load i32, ptr addrspace(1) %pb, align 4
+  %u = tail call i32 @air.mul_hi.u.i32(i32 %va, i32 %vb)
+  %s = tail call i32 @air.mul_hi.s.i32(i32 %va, i32 %vb)
+  %r = xor i32 %u, %s
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %tid
+  store i32 %r, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+declare i32 @air.mul_hi.u.i32(i32, i32)
+declare i32 @air.mul_hi.s.i32(i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_mul_hi_extended_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpUMulExtended"), "{asm}");
+    assert!(asm.contains("OpSMulExtended"), "{asm}");
+    assert!(!asm.contains("OpCapability Int64"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_kernel_promotes_small_addrspace2_constant_array_to_workgroup() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@lookup_table = internal unnamed_addr addrspace(2) constant [8 x float] [float -3.000000e+00, float -2.000000e+00, float -1.000000e+00, float 0.000000e+00, float 1.000000e+00, float 2.000000e+00, float 3.000000e+00, float 4.000000e+00], align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 7
+  %idx64 = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [8 x float], ptr addrspace(2) @lookup_table, i64 0, i64 %idx64
+  %val = load float, ptr addrspace(2) %ptr, align 4
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %val, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_promote_small_const_array_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        !asm.lines()
+            .any(|line| line.contains("OpVariable") && line.contains(" Private")),
+        "small addrspace(2) constant array should not leave a Private variable:\n{asm}"
+    );
+    assert!(
+        asm.lines()
+            .any(|line| line.contains("OpVariable") && line.contains(" Workgroup")),
+        "small addrspace(2) constant array should promote to Workgroup:\n{asm}"
+    );
+    assert!(
+        asm.contains("OpControlBarrier"),
+        "promoted Workgroup constant array must emit an entry-block barrier:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_kernel_skips_oversized_and_overbudget_addrspace2_constant_array_promotion() {
+    let oversized_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@oversized_table = internal unnamed_addr addrspace(2) constant [1025 x float] zeroinitializer, align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 1023
+  %idx64 = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [1025 x float], ptr addrspace(2) @oversized_table, i64 0, i64 %idx64
+  %val = load float, ptr addrspace(2) %ptr, align 4
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %val, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let overbudget_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@existing_tg = internal unnamed_addr addrspace(3) global [4096 x float] undef, align 4
+@small_const = internal unnamed_addr addrspace(2) constant [8 x float] [float 1.000000e+00, float 2.000000e+00, float 3.000000e+00, float 4.000000e+00, float 5.000000e+00, float 6.000000e+00, float 7.000000e+00, float 8.000000e+00], align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 7
+  %idx64 = zext i32 %idx to i64
+  %cptr = getelementptr inbounds [8 x float], ptr addrspace(2) @small_const, i64 0, i64 %idx64
+  %cval = load float, ptr addrspace(2) %cptr, align 4
+  %tptr = getelementptr inbounds [4096 x float], ptr addrspace(3) @existing_tg, i64 0, i64 %idx64
+  store float %cval, ptr addrspace(3) %tptr, align 4
+  %tval = load float, ptr addrspace(3) %tptr, align 4
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %tval, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_skip_const_array_limits_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (label, ll) in [("oversized", oversized_ll), ("overbudget", overbudget_ll)] {
+        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect(label);
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(
+            asm.lines()
+                .any(|line| line.contains("OpVariable") && line.contains(" Private")),
+            "{label} constant array must remain Private:\n{asm}"
+        );
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+}
+
+#[test]
+fn native_kernel_skips_mutable_global_and_fragment_skips_addrspace2_promotion() {
+    let mutable_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@mutable_table = internal addrspace(0) global [4 x float] zeroinitializer, align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 3
+  %idx64 = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [4 x float], ptr @mutable_table, i64 0, i64 %idx64
+  store float 1.000000e+00, ptr %ptr, align 4
+  %val = load float, ptr %ptr, align 4
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %val, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let fragment_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@frag_lut = internal unnamed_addr addrspace(2) constant [4 x float] [float 0.25, float 0.5, float 0.75, float 1.0], align 4
+
+define <4 x float> @frag(<4 x float> %pos) {
+entry:
+  %x = extractelement <4 x float> %pos, i64 0
+  %xi = bitcast float %x to i32
+  %idx = and i32 %xi, 3
+  %idx64 = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [4 x float], ptr addrspace(2) @frag_lut, i64 0, i64 %idx64
+  %v = load float, ptr addrspace(2) %ptr, align 4
+  %r0 = insertelement <4 x float> undef, float %v, i64 0
+  %r1 = insertelement <4 x float> %r0, float %v, i64 1
+  %r2 = insertelement <4 x float> %r1, float %v, i64 2
+  %r3 = insertelement <4 x float> %r2, float 1.000000e+00, i64 3
+  ret <4 x float> %r3
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_skip_mutable_and_frag_promotion_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (label, stage, ll) in [
+        ("mutable", Stage::Kernel, mutable_ll),
+        ("fragment", Stage::Fragment, fragment_ll),
+    ] {
+        let spv = crate::translate_sanitized_native(ll, stage, &tmp).expect(label);
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(
+            !asm.lines()
+                .any(|line| line.contains("OpVariable") && line.contains(" Workgroup")),
+            "{label} shader must not promote global to Workgroup:\n{asm}"
+        );
+        assert!(
+            asm.lines()
+                .any(|line| line.contains("OpVariable") && line.contains(" Private")),
+            "{label} shader must retain Private global:\n{asm}"
+        );
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+}
+
+#[test]
+fn native_kernel_promotes_const_array_alongside_loop_zero_init_workgroup_array() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@scratch = internal unnamed_addr addrspace(3) global [512 x float] undef, align 4
+@weights = internal unnamed_addr addrspace(2) constant [8 x float] [float 1.0, float 2.0, float 3.0, float 4.0, float 5.0, float 6.0, float 7.0, float 8.0], align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 7
+  %idx64 = zext i32 %idx to i64
+  %wp = getelementptr inbounds [8 x float], ptr addrspace(2) @weights, i64 0, i64 %idx64
+  %w = load float, ptr addrspace(2) %wp, align 4
+  %sp = getelementptr inbounds [512 x float], ptr addrspace(3) @scratch, i64 0, i64 %idx64
+  %s = load float, ptr addrspace(3) %sp, align 4
+  %sum = fadd float %w, %s
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %sum, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_promote_const_and_loop_zero_init_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        !asm.lines()
+            .any(|line| line.contains("OpVariable") && line.contains(" Private")),
+        "expected Private constant array to promote alongside loop-zeroed Workgroup array:\n{asm}"
+    );
+    assert_eq!(
+        asm.lines()
+            .filter(|line| line.contains("OpVariable") && line.contains(" Workgroup"))
+            .count(),
+        2,
+        "expected both scratch and promoted constant array in Workgroup storage:\n{asm}"
+    );
+    assert!(
+        asm.lines()
+            .any(|line| line.contains("OpLoopMerge") && line.ends_with(" DontUnroll")),
+        "expected synthetic zero-init loop to retain DontUnroll:\n{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_loop_unroll_metadata_emits_loop_control_flags() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  br label %l_enable
+
+l_enable:
+  %i0 = phi i32 [ 0, %entry ], [ %i0_next, %l_enable ]
+  %acc0 = phi i32 [ 0, %entry ], [ %acc0_next, %l_enable ]
+  %acc0_next = add i32 %acc0, %i0
+  %i0_next = add i32 %i0, 1
+  %c0 = icmp ult i32 %i0_next, 4
+  br i1 %c0, label %l_enable, label %l_full, !llvm.loop !10
+
+l_full:
+  %i1 = phi i32 [ 0, %l_enable ], [ %i1_next, %l_full ]
+  %acc1 = phi i32 [ %acc0_next, %l_enable ], [ %acc1_next, %l_full ]
+  %acc1_next = add i32 %acc1, %i1
+  %i1_next = add i32 %i1, 1
+  %c1 = icmp ult i32 %i1_next, 4
+  br i1 %c1, label %l_full, label %l_disable, !llvm.loop !12
+
+l_disable:
+  %i2 = phi i32 [ 0, %l_full ], [ %i2_next, %l_disable ]
+  %acc2 = phi i32 [ %acc1_next, %l_full ], [ %acc2_next, %l_disable ]
+  %acc2_next = add i32 %acc2, %i2
+  %i2_next = add i32 %i2, 1
+  %c2 = icmp ult i32 %i2_next, 4
+  br i1 %c2, label %l_disable, label %l_plain, !llvm.loop !14
+
+l_plain:
+  %i3 = phi i32 [ 0, %l_disable ], [ %i3_next, %l_plain ]
+  %acc3 = phi i32 [ %acc2_next, %l_disable ], [ %acc3_next, %l_plain ]
+  %acc3_next = add i32 %acc3, %i3
+  %i3_next = add i32 %i3, 1
+  %c3 = icmp ult i32 %i3_next, 4
+  br i1 %c3, label %l_plain, label %exit, !llvm.loop !16
+
+exit:
+  %idx64 = zext i32 %tid to i64
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %acc3_next, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!10 = distinct !{!10, !11, !17}
+!11 = !{!"llvm.loop.unroll.enable"}
+!12 = distinct !{!12, !13, !17}
+!13 = !{!"llvm.loop.unroll.full"}
+!14 = distinct !{!14, !15, !17}
+!15 = !{!"llvm.loop.unroll.disable"}
+!16 = distinct !{!16, !17}
+!17 = !{!"llvm.loop.mustprogress"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_loop_unroll_metadata_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let unroll_count = asm
+        .lines()
+        .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" Unroll"))
+        .count();
+    let dont_unroll_count = asm
+        .lines()
+        .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" DontUnroll"))
+        .count();
+    let none_count = asm
+        .lines()
+        .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" None"))
+        .count();
+    assert_eq!(unroll_count, 2, "expected 2 Unroll loops:\n{asm}");
+    assert_eq!(dont_unroll_count, 1, "expected 1 DontUnroll loop:\n{asm}");
+    assert_eq!(none_count, 1, "expected 1 None loop:\n{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_air_nested_inner_unroll_does_not_leak_to_enclosing_outer_loop() {
+    // Nested loops where an inner Unroll latch exits directly to the enclosing outer header
+    // (both single-latch and multi-latch outer). The inner loop must keep Unroll while the
+    // enclosing outer loop stays None.
+    let single_outer_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %n_ptr, i32 %tid) {
+entry:
+  %n = load i32, ptr addrspace(2) %n_ptr, align 4
+  br label %bb1
+
+bb1:
+  %i = phi i32 [ 0, %entry ], [ %i_next, %outer_latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc_in, %outer_latch ]
+  %i_next = add i32 %i, 1
+  %outer_done = icmp uge i32 %i, %n
+  br i1 %outer_done, label %exit, label %bb2
+
+bb2:
+  %j = phi i32 [ 0, %bb1 ], [ %j_next, %bb2 ]
+  %acc_in = phi i32 [ %acc, %bb1 ], [ %acc_step, %bb2 ]
+  %acc_step = add i32 %acc_in, %j
+  %j_next = add i32 %j, 1
+  %inner_cont = icmp ult i32 %j_next, 4
+  br i1 %inner_cont, label %bb2, label %outer_latch, !llvm.loop !10
+
+outer_latch:
+  br label %bb1
+
+exit:
+  %idx64 = zext i32 %tid to i64
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %acc, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"n_ptr"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!10 = distinct !{!10, !11}
+!11 = !{!"llvm.loop.unroll.enable"}
+"#;
+    let multi_outer_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %n_ptr, i32 %tid) {
+entry:
+  %n = load i32, ptr addrspace(2) %n_ptr, align 4
+  br label %bb1
+
+bb1:
+  %i = phi i32 [ 0, %entry ], [ %i_next, %bb2_after ], [ %i_next, %bb_alt ]
+  %acc = phi i32 [ 0, %entry ], [ %acc_in, %bb2_after ], [ %acc_alt, %bb_alt ]
+  %i_next = add i32 %i, 1
+  %outer_done = icmp uge i32 %i, %n
+  br i1 %outer_done, label %exit, label %dispatch
+
+dispatch:
+  %bit = and i32 %i, 1
+  %take_inner = icmp eq i32 %bit, 0
+  br i1 %take_inner, label %bb2, label %bb_alt
+
+bb_alt:
+  %acc_alt = add i32 %acc, 7
+  br label %bb1
+
+bb2:
+  %j = phi i32 [ 0, %dispatch ], [ %j_next, %bb2 ]
+  %acc_in = phi i32 [ %acc, %dispatch ], [ %acc_step, %bb2 ]
+  %acc_step = add i32 %acc_in, %j
+  %j_next = add i32 %j, 1
+  %inner_cont = icmp ult i32 %j_next, 4
+  br i1 %inner_cont, label %bb2, label %bb2_after, !llvm.loop !10
+
+bb2_after:
+  br label %bb1
+
+exit:
+  %idx64 = zext i32 %tid to i64
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %acc, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"n_ptr"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!10 = distinct !{!10, !11}
+!11 = !{!"llvm.loop.unroll.enable"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_nested_loop_unroll_ownership_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (label, ll) in [
+        ("single_outer", single_outer_ll),
+        ("multi_outer", multi_outer_ll),
+    ] {
+        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect(label);
+        let asm = disassemble(&spv).expect("disassemble");
+        let unroll_count = asm
+            .lines()
+            .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" Unroll"))
+            .count();
+        let none_count = asm
+            .lines()
+            .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" None"))
+            .count();
+        assert_eq!(unroll_count, 1, "{label}: only inner loop must be Unroll:\n{asm}");
+        assert_eq!(none_count, 1, "{label}: enclosing outer loop must stay None:\n{asm}");
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+}
+
+#[test]
+fn native_air_loop_unroll_metadata_handles_comments_nested_tuples_and_conflicts() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  br label %l_nested
+
+l_nested:
+  %i0 = phi i32 [ 0, %entry ], [ %i0_next, %l_nested ]
+  %acc0 = phi i32 [ 0, %entry ], [ %acc0_next, %l_nested ]
+  %acc0_next = add i32 %acc0, %i0
+  %i0_next = add i32 %i0, 1
+  %c0 = icmp ult i32 %i0_next, 4
+  br i1 %c0, label %l_nested, label %l_conflict, !llvm.loop !20
+
+l_conflict:
+  %i1 = phi i32 [ 0, %l_nested ], [ %i1_next, %l_conflict ]
+  %acc1 = phi i32 [ %acc0_next, %l_nested ], [ %acc1_next, %l_conflict ]
+  %acc1_next = add i32 %acc1, %i1
+  %i1_next = add i32 %i1, 1
+  %c1 = icmp ult i32 %i1_next, 4
+  br i1 %c1, label %l_conflict, label %exit, !llvm.loop !30
+
+exit:
+  %idx64 = zext i32 %tid to i64
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx64
+  store i32 %acc1_next, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!20 = distinct !{!20, !"note = !{ignored}", !21} ; trailing comment
+!21 = !{!22}
+!22 = !{!"llvm.loop.unroll.enable"} ; leaf comment
+!30 = distinct !{!30, !31, !22}
+!31 = !{!"llvm.loop.unroll.enable", !"llvm.loop.unroll.disable"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_loop_metadata_edge_cases_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let unroll_count = asm
+        .lines()
+        .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" Unroll"))
+        .count();
+    let none_count = asm
+        .lines()
+        .filter(|line| line.contains("OpLoopMerge") && line.ends_with(" None"))
+        .count();
+    assert_eq!(unroll_count, 1, "nested tuple with comments must emit Unroll:\n{asm}");
+    assert_eq!(none_count, 1, "conflicting enable+disable must stay None:\n{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_kernel_skips_padded_vec3_and_struct_overbudget_const_array_promotion() {
+    // [340 x <3 x float>] has 16-byte aligned element stride = 5440 bytes (> 4 KiB cap), even
+    // though packed elem_size * count is only 4080 bytes.
+    let vec3_oversized_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+@vec3_table = internal unnamed_addr addrspace(2) constant [340 x <3 x float>] zeroinitializer, align 16
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 255
+  %idx64 = zext i32 %idx to i64
+  %ptr = getelementptr inbounds [340 x <3 x float>], ptr addrspace(2) @vec3_table, i64 0, i64 %idx64
+  %v = load <3 x float>, ptr addrspace(2) %ptr, align 16
+  %x = extractelement <3 x float> %v, i64 0
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %x, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    // Existing Workgroup [512 x { i8, <4 x float> }] occupies 512 * 32 = 16 KiB (not 512 * 17),
+    // so adding a small constant array would exceed the 16 KiB budget.
+    let struct_overbudget_ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+%Padded = type { i8, <4 x float> }
+@existing_tg = internal unnamed_addr addrspace(3) global [512 x %Padded] undef, align 16
+@small_const = internal unnamed_addr addrspace(2) constant [4 x float] [float 1.0, float 2.0, float 3.0, float 4.0], align 4
+
+define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = and i32 %tid, 3
+  %idx64 = zext i32 %idx to i64
+  %cp = getelementptr inbounds [4 x float], ptr addrspace(2) @small_const, i64 0, i64 %idx64
+  %cv = load float, ptr addrspace(2) %cp, align 4
+  %tp = getelementptr inbounds [512 x %Padded], ptr addrspace(3) @existing_tg, i64 0, i64 %idx64, i32 1
+  %tv = load <4 x float>, ptr addrspace(3) %tp, align 16
+  %tx = extractelement <4 x float> %tv, i64 0
+  %sum = fadd float %cv, %tx
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
+  store float %sum, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_padded_layout_limits_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (label, ll) in [
+        ("vec3_oversized", vec3_oversized_ll),
+        ("struct_overbudget", struct_overbudget_ll),
+    ] {
+        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect(label);
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(
+            asm.lines()
+                .any(|line| line.contains("OpVariable") && line.contains(" Private")),
+            "{label}: padded layout must block Workgroup promotion:\n{asm}"
+        );
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+}

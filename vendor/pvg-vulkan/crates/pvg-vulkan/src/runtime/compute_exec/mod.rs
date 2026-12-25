@@ -826,6 +826,7 @@ fn apply_record_inner<M: HostMemory + HostOps>(
         | Kind::DispatchThreads
         | Kind::DispatchThreadgroupsIndirect
         | Kind::DispatchThreadsIndirect => {
+            seg.remaining_dispatches = seg.remaining_dispatches.saturating_sub(1);
             if seg.block.is_some() {
                 return Some(ComputeStatus::Unsupported("dispatch_in_sequencing_block"));
             }
@@ -835,7 +836,7 @@ fn apply_record_inner<M: HostMemory + HostOps>(
                     state, host, task_id, &seg.acc, cmd, sess,
                 ));
             }
-            Some(execute_dispatch(state, host, task_id, &seg.acc, cmd))
+            Some(execute_dispatch_in_segment(state, host, task_id, seg, cmd))
         }
         // Five kinds the product answers by doing nothing, each counted
         // separately. `None` here is also what every state-accumulating record
@@ -903,9 +904,12 @@ fn apply_record_inner<M: HostMemory + HostOps>(
         | Kind::ControlStartElse
         | Kind::ControlEndIf
         | Kind::ExecuteCommandsInBuffer
-        | Kind::ExecuteCommandsInBufferIndirect => Some(
-            crate::runtime::compute_session::apply_sequencing(state, host, task_id, cmd, seg),
-        ),
+        | Kind::ExecuteCommandsInBufferIndirect => {
+            flush_segment_dirty_compute_buffers(seg);
+            Some(crate::runtime::compute_session::apply_sequencing(
+                state, host, task_id, cmd, seg,
+            ))
+        }
         Kind::Unknown => None,
     }
 }
@@ -1032,6 +1036,59 @@ pub(crate) fn load_compute_pipeline<M: HostMemory + HostOps>(
     }
 }
 
+/// Quietly snapshot a compute pipeline's AIR bytes and enqueue non-blocking
+/// background `m2v` + Vulkan `vkCreateComputePipelines` pre-warming when the
+/// guest queries pipeline limits (`0x1c2` / `CmdGetComputeInfo`).
+///
+/// Must NEVER block the drain thread or emit fail logs on speculative/mock
+/// pipeline refs: normal dispatch still validates and reports every failure.
+#[cfg(feature = "backend-vulkan")]
+pub(crate) fn prewarm_compute_pipeline_from_info<M: HostMemory + HostOps>(
+    state: &DeviceState,
+    host: &M,
+    task_id: u32,
+    pipeline_ref: u32,
+    max_total_threads: u64,
+) {
+    if pipeline_ref == 0 {
+        return;
+    }
+    let Ok(tg_x) = u32::try_from(max_total_threads) else {
+        return;
+    };
+    if tg_x == 0 {
+        return;
+    }
+    let Ok((_entry, desc)) =
+        objects::resolve_descriptor(state, host, task_id, pipeline_ref, &[OBJECT_TYPE_TYPE7])
+    else {
+        return;
+    };
+    let Ok(ResourceDescriptor::ComputePipeline(cp)) = decode_type7_descriptor(&desc) else {
+        return;
+    };
+    if cp.kernel_func_ref == 0
+        || matches!(
+            cp.texture_write_rounding_mode,
+            Some(crate::runtime::decode::resource::TextureWriteRoundingMode::TowardZero)
+        )
+        || !matches!(
+            classify_stage_input(cp.stage_input.as_ref()),
+            StageInputVerdict::Absent
+        )
+    {
+        return;
+    }
+    let Some(mtlb) = crate::runtime::mtlb::load_mtlb_quiet(state, host, task_id, cp.kernel_func_ref)
+    else {
+        return;
+    };
+    let Ok(air) = crate::runtime::mtlb::extract_air(&mtlb) else {
+        return;
+    };
+    crate::runtime::m2v_cache::prewarm_kernel_async(air, [tg_x, 1, 1], None, pipeline_ref);
+}
+
 /// Read `len` bytes from a type-1 buffer at `offset` (product + session helpers).
 pub(crate) fn read_buffer_window<M: HostMemory + HostOps>(
     state: &DeviceState,
@@ -1075,6 +1132,9 @@ pub(crate) fn read_buffer_window<M: HostMemory + HostOps>(
     let gva = base
         .checked_add(offset)
         .ok_or(ComputeStatus::MissingBuffer("compute_buf_win_gva_overflow"))?;
+    crate::runtime::render_writeback::settle_guest_writes(
+        crate::runtime::render_writeback::SettleSite::BufferGuestRead,
+    );
     let mut bytes = vec![0u8; len];
     gva_mem::read_task_gva_by_id(
         host,
@@ -1102,15 +1162,25 @@ pub(crate) struct StagedBuffer {
     pub pages: std::collections::HashSet<u64>,
 }
 
-pub(crate) fn stage_buffer<M: HostMemory + HostOps>(
+/// Validated guest backing for one compute buffer binding, before reading any
+/// guest payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedComputeBufferBacking {
+    base_gva: u64,
+    size: u64,
+    gva: u64,
+    want: usize,
+}
+
+fn resolve_compute_buffer_backing<M: HostMemory + HostOps>(
     state: &DeviceState,
     host: &M,
     task_id: u32,
     bind: &ComputeBufferBind,
-) -> Result<StagedBuffer, ComputeStatus> {
+) -> Result<ResolvedComputeBufferBacking, ComputeStatus> {
     // Eight distinct checks answer with `MissingBuffer`; the status carries
     // which one, so the caller's line and this one name the same slug.
-    let miss = |st: ComputeStatus, detail: String| -> Result<StagedBuffer, ComputeStatus> {
+    let miss = |st: ComputeStatus, detail: String| -> Result<ResolvedComputeBufferBacking, ComputeStatus> {
         crate::observe::fail(format!(
             "compute_stage_buf fail reason={} ref={} off={:#x} {detail}",
             st.reason(),
@@ -1177,6 +1247,29 @@ pub(crate) fn stage_buffer<M: HostMemory + HostOps>(
             format!("base={base_gva:#x} size={size:#x}"),
         );
     };
+    Ok(ResolvedComputeBufferBacking {
+        base_gva,
+        size,
+        gva,
+        want,
+    })
+}
+
+pub(crate) fn stage_buffer<M: HostMemory + HostOps>(
+    state: &DeviceState,
+    host: &M,
+    task_id: u32,
+    bind: &ComputeBufferBind,
+) -> Result<StagedBuffer, ComputeStatus> {
+    let ResolvedComputeBufferBacking {
+        base_gva,
+        size,
+        gva,
+        want,
+    } = resolve_compute_buffer_backing(state, host, task_id, bind)?;
+    crate::runtime::render_writeback::settle_guest_writes(
+        crate::runtime::render_writeback::SettleSite::BufferGuestRead,
+    );
     let mut bytes = vec![0u8; want];
     if let Err(e) = gva_mem::read_task_gva_by_id(
         host,
@@ -1214,6 +1307,133 @@ pub(crate) fn stage_buffer<M: HostMemory + HostOps>(
         bytes,
         pages,
     })
+}
+
+/// One resolved compute buffer binding prior to interval-overlap coalescing.
+#[cfg(feature = "backend-vulkan")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedComputeBind {
+    binding: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    alloc_size: u64,
+    offset: u64,
+    span: u64,
+    writable: bool,
+    source_index: usize,
+}
+
+/// Connected interval of overlapping bindings sharing one guest `MTLBuffer`
+/// (`buffer_ref`), all legally addressable from `start_offset` under
+/// `bind_align` and `max_range`.
+#[cfg(feature = "backend-vulkan")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoalescedBufferWindow {
+    buffer_ref: u32,
+    base_gva: u64,
+    alloc_size: u64,
+    start_offset: u64,
+    span: u64,
+    members: Vec<ResolvedComputeBind>,
+}
+
+/// Merge overlapping bindings of the same guest `buffer_ref` into one backing
+/// window when every member's relative offset satisfies `bind_align` and the
+/// merged span fits in `max_range`.
+///
+/// Disjoint bindings stay separate (no gap bytes gathered), and unaligned
+/// sub-offsets split into their own window starting at offset 0 so every
+/// Vulkan descriptor offset remains legal.
+#[cfg(feature = "backend-vulkan")]
+fn coalesce_compute_buffer_windows(
+    binds: &[ResolvedComputeBind],
+    bind_align: u64,
+    max_range: u64,
+) -> Vec<CoalescedBufferWindow> {
+    let align = bind_align.max(1);
+    let mut ref_order: Vec<u32> = Vec::new();
+    for b in binds {
+        if !ref_order.contains(&b.buffer_ref) {
+            ref_order.push(b.buffer_ref);
+        }
+    }
+    let mut windows = Vec::with_capacity(binds.len());
+    for buffer_ref in ref_order {
+        let mut group: Vec<ResolvedComputeBind> = binds
+            .iter()
+            .filter(|b| b.buffer_ref == buffer_ref)
+            .cloned()
+            .collect();
+        group.sort_by_key(|b| (b.offset, b.binding));
+        let mut ref_windows: Vec<CoalescedBufferWindow> = Vec::new();
+        for member in group {
+            let member_end = member.offset.saturating_add(member.span);
+            // Scan all open windows for this `buffer_ref` (at most 31 buffer
+            // slots) so an intervening unaligned offset (e.g. a `setBytes`
+            // sub-allocation at offset 12 between offset 0 and offset 100 MiB)
+            // never splits two aligned overlapping bindings into separate
+            // backings that would break aliasing or clobber on scatter.
+            if let Some(w) = ref_windows.iter_mut().find(|w| {
+                let w_end = w.start_offset.saturating_add(w.span);
+                let merged_end = w_end.max(member_end);
+                let merged_span = merged_end.saturating_sub(w.start_offset);
+                member.base_gva == w.base_gva
+                    && member.offset < w_end
+                    && (member.offset - w.start_offset).is_multiple_of(align)
+                    && merged_span <= max_range
+                    && host_alloc_len(merged_span).is_some()
+            }) {
+                let w_end = w.start_offset.saturating_add(w.span);
+                w.span = w_end.max(member_end) - w.start_offset;
+                w.members.push(member);
+            } else {
+                ref_windows.push(CoalescedBufferWindow {
+                    buffer_ref: member.buffer_ref,
+                    base_gva: member.base_gva,
+                    alloc_size: member.alloc_size,
+                    start_offset: member.offset,
+                    span: member.span,
+                    members: vec![member],
+                });
+            }
+        }
+        windows.extend(ref_windows);
+    }
+    windows
+}
+
+/// Compute the inclusive page-index slice inside a coalesced window's resolved
+/// `gpas` vector covering `[base_gva + member_offset .. base_gva + member_offset + member_span)`.
+///
+/// Returns `None` if `member_span == 0`, if the member lies outside the window,
+/// or if the computed page indices exceed `gpas_len` — signaling the caller to
+/// fail closed via `DeviceState::note_host_wrote_guest_ram`.
+#[cfg(feature = "backend-vulkan")]
+fn written_window_page_range(
+    base_gva: u64,
+    win_start_offset: u64,
+    member_offset: u64,
+    member_span: u64,
+    page_shift: u32,
+    gpas_len: usize,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    if member_span == 0 || member_offset < win_start_offset {
+        return None;
+    }
+    let page_size = 1u64.checked_shl(page_shift)?;
+    let page_mask = page_size - 1;
+    let win_gva = base_gva.checked_add(win_start_offset)?;
+    let member_gva = base_gva.checked_add(member_offset)?;
+    let member_last = member_gva.checked_add(member_span - 1)?;
+    let win_page_base = win_gva & !page_mask;
+    let first_page = member_gva & !page_mask;
+    let last_page = member_last & !page_mask;
+    let first_idx = usize::try_from((first_page.checked_sub(win_page_base)?) >> page_shift).ok()?;
+    let last_idx = usize::try_from((last_page.checked_sub(win_page_base)?) >> page_shift).ok()?;
+    if first_idx > last_idx || last_idx >= gpas_len {
+        return None;
+    }
+    Some(first_idx..=last_idx)
 }
 
 enum TextureWriteback {
@@ -3331,6 +3551,78 @@ fn u32_dim(v: u64) -> Result<u32, ComputeStatus> {
     }
 }
 
+/// Flush any intra-segment deferred dirty resident compute buffers back to
+/// guest RAM and clear the segment's dirty epoch marker.
+pub(crate) fn flush_segment_dirty_compute_buffers(
+    seg: &mut crate::runtime::compute_session::ComputeSegment,
+) {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        if let Err(e) = crate::backend::vulkan::engine::flush_dirty_compute_buffers() {
+            crate::observe::Emit::decline("compute_segment_dirty_flush", &e).fail_once(0);
+        }
+        seg.dirty_epoch_base = None;
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    {
+        seg.dirty_epoch_base = None;
+    }
+}
+
+/// Unconditionally settle any deferred compute-buffer writes and drain retired
+/// resident compute buffers when a `SEGMENT_TYPE_COMPUTE` command encoder ends.
+pub fn finish_compute_segment(
+    state: &mut DeviceState,
+    seg: &mut crate::runtime::compute_session::ComputeSegment,
+) {
+    flush_segment_dirty_compute_buffers(seg);
+    #[cfg(feature = "backend-vulkan")]
+    if !state.retired_compute_buffers.is_empty() {
+        let ids = std::mem::take(&mut state.retired_compute_buffers);
+        crate::backend::vulkan::engine::evict_compute_buffers(&ids);
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    let _ = state;
+}
+
+/// Execute a direct or indirect dispatch inside an active `ComputeSegment`.
+fn execute_dispatch_in_segment<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    seg: &mut crate::runtime::compute_session::ComputeSegment,
+    cmd: &ComputeCommand,
+) -> ComputeStatus {
+    #[cfg(all(feature = "backend-metal", target_os = "macos"))]
+    {
+        execute_dispatch_metal(state, host, task_id, &seg.acc, cmd, None)
+    }
+    #[cfg(feature = "backend-vulkan")]
+    {
+        let segment_id = seg.segment_id;
+        let remaining_dispatches = seg.remaining_dispatches;
+        let mut dirty_epoch_base = seg.dirty_epoch_base;
+        let mut harvested_for_segment = seg.harvested_for_segment;
+        let mut harvest_ok = seg.harvest_ok;
+        let status = execute_dispatch_linux(
+            state,
+            host,
+            task_id,
+            &seg.acc,
+            cmd,
+            segment_id,
+            remaining_dispatches,
+            &mut dirty_epoch_base,
+            &mut harvested_for_segment,
+            &mut harvest_ok,
+        );
+        seg.dirty_epoch_base = dirty_epoch_base;
+        seg.harvested_for_segment = harvested_for_segment;
+        seg.harvest_ok = harvest_ok;
+        status
+    }
+}
+
 /// Execute a direct or indirect dispatch against the current compute accum state.
 pub fn execute_dispatch<M: HostMemory + HostOps>(
     state: &mut DeviceState,
@@ -3345,7 +3637,21 @@ pub fn execute_dispatch<M: HostMemory + HostOps>(
     }
     #[cfg(feature = "backend-vulkan")]
     {
-        execute_dispatch_linux(state, host, task_id, acc, cmd)
+        let mut dirty_epoch_base = None;
+        let mut harvested_for_segment = false;
+        let mut harvest_ok = false;
+        execute_dispatch_linux(
+            state,
+            host,
+            task_id,
+            acc,
+            cmd,
+            0,
+            0,
+            &mut dirty_epoch_base,
+            &mut harvested_for_segment,
+            &mut harvest_ok,
+        )
     }
 }
 
@@ -3417,7 +3723,21 @@ pub fn execute_tile_dispatch<M: HostMemory + HostOps>(
         },
         ..ComputeCommand::default()
     };
-    execute_dispatch_linux(state, host, task_id, &acc, &cmd)
+    let mut dirty_epoch_base = None;
+    let mut harvested_for_segment = false;
+    let mut harvest_ok = false;
+    execute_dispatch_linux(
+        state,
+        host,
+        task_id,
+        &acc,
+        &cmd,
+        0,
+        0,
+        &mut dirty_epoch_base,
+        &mut harvested_for_segment,
+        &mut harvest_ok,
+    )
 }
 
 /// Nested dispatch onto an open multi-record control-flow session encoder.
@@ -3816,17 +4136,33 @@ fn resolve_dispatch_dims<M: HostMemory + HostOps>(
 /// storage using the encoder's explicit width/height. That storage extent is
 /// independent of LocalSize; live macOS uses a 32x32 tile with 20x20 threads.
 #[cfg(feature = "backend-vulkan")]
+#[allow(clippy::too_many_arguments)]
 fn execute_dispatch_linux<M: HostMemory + HostOps>(
     state: &mut DeviceState,
     host: &mut M,
     task_id: u32,
     acc: &ComputeAccum,
     cmd: &ComputeCommand,
+    segment_id: u64,
+    remaining_dispatches: usize,
+    dirty_epoch_base: &mut Option<u64>,
+    harvested_for_segment: &mut bool,
+    harvest_ok: &mut bool,
 ) -> ComputeStatus {
     use crate::backend::vulkan::engine::{
-        self as vk_engine, ComputeBufferResource, ComputeRequest, ComputeSampledImageResource,
-        ComputeStorageImageResource, DrawError,
+        self as vk_engine, ComputeBufferResidency, ComputeBufferResource, ComputeRequest,
+        ComputeSampledImageResource, ComputeStorageImageResource, DrawError,
     };
+
+    // Drain any lifecycle-retired resident compute buffers and guest-write
+    // tracking tokens before observing or executing this dispatch.
+    if !state.retired_compute_buffers.is_empty() {
+        let ids = std::mem::take(&mut state.retired_compute_buffers);
+        vk_engine::evict_compute_buffers(&ids);
+    }
+    for token in state.retired_guest_write_tokens.drain(..) {
+        host.untrack_guest_writes(token);
+    }
 
     if acc.pipeline_ref == 0 {
         return ComputeStatus::MissingPipeline("compute_vk_pipeline_ref_zero");
@@ -3854,6 +4190,18 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         ));
         return ComputeStatus::Unsupported("linux_stage_in");
     }
+    // Indirect dispatch arguments are read from guest RAM by CPU; flush any
+    // earlier deferred compute-buffer writes in this segment first.
+    if matches!(
+        cmd.kind,
+        Kind::DispatchThreadgroupsIndirect | Kind::DispatchThreadsIndirect
+    ) && dirty_epoch_base.is_some()
+    {
+        if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+            crate::observe::Emit::decline("compute_indirect_dirty_flush", &e).fail_once(0);
+        }
+        *dirty_epoch_base = None;
+    }
     // Dims first (cheap; proves sentinel recovery without m2v/vk).
     let DispatchDims {
         grid,
@@ -3877,32 +4225,10 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         return ComputeStatus::BadGrid("compute_vk_zero_dims");
     };
 
-    // Stage buffers first (page_shift-correct). Texture staging follows kernel
-    // translation because sampled-vs-storage access is a SPIR-V interface fact.
-    // The translation cache keeps warm dispatches cheap; no Vulkan work occurs
-    // until every declared resource has staged successfully.
-    let mut staged_bufs: Vec<StagedBuffer> = Vec::new();
-    for b in &acc.buffers {
-        match stage_buffer(state, host, task_id, b) {
-            Ok(s) => staged_bufs.push(s),
-            Err(e) => {
-                // `st={e:?}` alone was not greppable: the Debug spelling was
-                // the only handle on which of stage_buffer's eight checks
-                // refused. `reason=` names it.
-                crate::observe::fail(format!(
-                    "compute_linux stage_buf fail reason={} pipe={} idx={} ref={} off={:#x} class={}",
-                    e.reason(),
-                    acc.pipeline_ref,
-                    b.index,
-                    b.buffer_ref,
-                    b.offset,
-                    e.class()
-                ));
-                return e;
-            }
-        }
-    }
-    // MTLB → AIR → SPIR-V (LocalSize = threadgroup dims).
+    // Translate and reflect the kernel BEFORE touching any buffer or texture
+    // backing so unused buffer bindings are skipped without walking guest page
+    // tables or copying memory, and read-only vs writable access is known up
+    // front. The translation cache keeps warm dispatches cheap.
     let Some(mtlb) = load_mtlb(state, host, task_id, kernel_func_ref, load_rail) else {
         return ComputeStatus::MissingMtlb("compute_vk_mtlb_load");
     };
@@ -3948,32 +4274,33 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         }
     };
 
-    let mut buffer_accesses = Vec::with_capacity(staged_bufs.len());
+    let mut used_binds: Vec<(usize, &ComputeBufferBind, bool)> =
+        Vec::with_capacity(acc.buffers.len());
     let mut buffer_readonly_count = 0usize;
     let mut buffer_writable_count = 0usize;
     let mut buffer_unused_count = 0usize;
-    for s in &staged_bufs {
+    for (src_idx, b) in acc.buffers.iter().enumerate() {
         use crate::runtime::spirv_bind::BufferAccess;
-        match crate::runtime::spirv_bind::buffer_access(&spirv, s.bind.index) {
+        match crate::runtime::spirv_bind::buffer_access(&spirv, b.index) {
             Some(BufferAccess::ReadOnly) => {
                 buffer_readonly_count += 1;
-                buffer_accesses.push((s.bind.index, false));
+                used_binds.push((src_idx, b, false));
             }
             Some(BufferAccess::Writable) => {
                 buffer_writable_count += 1;
-                buffer_accesses.push((s.bind.index, true));
+                used_binds.push((src_idx, b, true));
             }
             Some(BufferAccess::PointerEscape) => {
                 crate::observe::fail(format!(
                     "compute_linux buffer_access fail reason=spirv_pointer_escape pipe={} idx={} ref={}",
-                    acc.pipeline_ref, s.bind.index, s.bind.buffer_ref
+                    acc.pipeline_ref, b.index, b.buffer_ref
                 ));
                 return ComputeStatus::Unsupported("buffer_spirv_pointer_escape");
             }
             Some(BufferAccess::AmbiguousBinding) => {
                 crate::observe::fail(format!(
                     "compute_linux buffer_access fail reason=spirv_ambiguous_binding pipe={} idx={} ref={}",
-                    acc.pipeline_ref, s.bind.index, s.bind.buffer_ref
+                    acc.pipeline_ref, b.index, b.buffer_ref
                 ));
                 return ComputeStatus::Unsupported("buffer_spirv_ambiguous_binding");
             }
@@ -3981,10 +4308,307 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
                 buffer_unused_count += 1;
                 crate::observe::line(format!(
                     "compute_linux buffer_unused pipe={} idx={} ref={}",
-                    acc.pipeline_ref, s.bind.index, s.bind.buffer_ref
+                    acc.pipeline_ref, b.index, b.buffer_ref
                 ));
             }
         }
+    }
+
+    // Resolve guest descriptors for used buffers only, coalesce overlapping
+    // offsets of the same `MTLBuffer`, and resolve each window through the
+    // cached zero-copy `bound_buffers` / `VK_EXT_external_memory_host` rail.
+    // Only when the zero-copy rail declines (e.g. a synthetic host without
+    // stable `map_pages` aliases or an unmapped span) do we fall back to CPU
+    // `stage_buffer` + `writeback_buffer`.
+    let mut resolved_binds: Vec<ResolvedComputeBind> = Vec::with_capacity(used_binds.len());
+    for (src_idx, b, writable) in &used_binds {
+        match resolve_compute_buffer_backing(state, host, task_id, b) {
+            Ok(backing) => {
+                // Narrow statically bounded read-only `constant T&` object binds
+                // only when BOTH AIR reflection reports `BufferExtent::Object`
+                // AND the lowered SPIR-V StorageBuffer block is structurally
+                // fixed-size (no `OpTypeRuntimeArray` / `OpPtrAccessChain`).
+                let mut span = backing.want as u64;
+                if !*writable && crate::runtime::spirv_bind::buffer_is_fixed_size(&spirv, b.index)
+                {
+                    if let Some(extent) = crate::runtime::spirv_bind::reflected_buffer_extent(
+                        &kernel_shader.reflection,
+                        b.index,
+                    ) {
+                        if extent > 0 && extent < span {
+                            span = extent;
+                        }
+                    }
+                }
+                resolved_binds.push(ResolvedComputeBind {
+                    binding: b.index,
+                    buffer_ref: b.buffer_ref,
+                    base_gva: backing.base_gva,
+                    alloc_size: backing.size,
+                    offset: b.offset,
+                    span,
+                    writable: *writable,
+                    source_index: *src_idx,
+                });
+            }
+            Err(e) => {
+                crate::observe::fail(format!(
+                    "compute_linux stage_buf fail reason={} pipe={} idx={} ref={} off={:#x} class={}",
+                    e.reason(),
+                    acc.pipeline_ref,
+                    b.index,
+                    b.buffer_ref,
+                    b.offset,
+                    e.class()
+                ));
+                return e;
+            }
+        }
+    }
+    let (offset_align, max_storage_range) = vk_engine::storage_buffer_limits();
+    let coalesced_windows =
+        coalesce_compute_buffer_windows(&resolved_binds, offset_align, max_storage_range);
+    let mut storage_buffers: Vec<ComputeBufferResource> = Vec::with_capacity(used_binds.len());
+    let mut cpu_staged_bufs: Vec<StagedBuffer> = Vec::new();
+    // Exact guest physical page slices covered by writable `GuestRuns` buffers,
+    // paired with their residency owner tag (`Some(resident_id)` or `None` for
+    // transient windows), recorded via `state.note_host_wrote_page_slices` before
+    // GPU submission so disjoint witnesses stay vouched while overlapping or
+    // shared-IOSurface witnesses are soundly invalidated.
+    let mut written_guest_page_ranges: Vec<(
+        Option<u64>,
+        std::sync::Arc<Vec<u64>>,
+        std::ops::RangeInclusive<usize>,
+    )> = Vec::new();
+    // Resident entries that were writable in this dispatch: `(resident_id, full_resident_gpas)`.
+    let mut writable_resident_entries: Vec<(u64, std::sync::Arc<Vec<u64>>)> = Vec::new();
+    let mut pinned_residents: Vec<crate::runtime::compute_buffer_witness::PinnedResident> =
+        Vec::new();
+    let mut needs_pre_dispatch_flush = false;
+    let mut unknown_written_pages = false;
+    let page_shift = state.page_shift;
+    sync_harvest_compute_segment(
+        &state.compute_buffer_witness,
+        host,
+        task_id,
+        &coalesced_windows,
+        segment_id,
+        harvested_for_segment,
+        harvest_ok,
+    );
+    for win in coalesced_windows {
+        let cap = (win.start_offset.saturating_add(win.span) < win.alloc_size).then_some(win.span);
+        if let Some(resolved) = crate::runtime::draw::resolve_bound_buffer_runs(
+            state,
+            host,
+            task_id,
+            win.buffer_ref,
+            win.base_gva,
+            win.start_offset,
+            win.span,
+            cap,
+        ) {
+            let mut win_write_range: Option<std::ops::RangeInclusive<usize>> = None;
+            for member in &win.members {
+                if member.writable {
+                    match written_window_page_range(
+                        win.base_gva,
+                        win.start_offset,
+                        member.offset,
+                        member.span,
+                        page_shift,
+                        resolved.gpas.len(),
+                    ) {
+                        Some(range) => {
+                            win_write_range = Some(match win_write_range {
+                                None => range,
+                                Some(prev) => {
+                                    (*prev.start().min(range.start()))
+                                        ..=(*prev.end().max(range.end()))
+                                }
+                            });
+                        }
+                        None => unknown_written_pages = true,
+                    }
+                }
+            }
+
+            // Consult `ComputeBufferWitness` for scattered guest-RAM windows
+            // (and small/single-run sub-slices of an already-resident superset).
+            let is_single_run = resolved.source.pages.as_deref().is_some_and(|p| {
+                p.len() == 1 && p[0].window_offset == 0 && p[0].guest.requested() == win.span
+            });
+            let observe = if resolved
+                .source
+                .pages
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+            {
+                state.compute_buffer_witness.observe_window(
+                    host,
+                    &state.host_writes,
+                    crate::runtime::compute_buffer_witness::ObserveParams {
+                        task_id,
+                        buffer_ref: win.buffer_ref,
+                        base_gva: win.base_gva,
+                        start_offset: win.start_offset,
+                        end: win.start_offset.saturating_add(win.span),
+                        offset_align,
+                        page_shift,
+                        gpas: &resolved.gpas,
+                        source: &resolved.source,
+                        segment_id,
+                        harvest_ok: *harvest_ok,
+                        allow_enroll: !is_single_run,
+                        pinned: &pinned_residents,
+                    },
+                )
+            } else {
+                None
+            };
+
+            if let Some(outcome) = observe {
+                if !outcome.evicted_ids.is_empty() {
+                    if dirty_epoch_base.is_some() {
+                        if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+                            crate::observe::Emit::decline("compute_evict_dirty_flush", &e)
+                                .fail_once(0);
+                        }
+                        *dirty_epoch_base = None;
+                    }
+                    vk_engine::evict_compute_buffers(&outcome.evicted_ids);
+                }
+                for tok in outcome.retired_tokens {
+                    host.untrack_guest_writes(tok);
+                }
+                if !pinned_residents
+                    .iter()
+                    .any(|pin| pin.resident_id == outcome.resident_id)
+                {
+                    pinned_residents.push(crate::runtime::compute_buffer_witness::PinnedResident {
+                        resident_id: outcome.resident_id,
+                        generation: outcome.generation,
+                        base_generation: outcome.base_generation,
+                        vouched: outcome.vouched,
+                        patch_runs: outcome.patch_runs.clone(),
+                    });
+                }
+                if !outcome.vouched {
+                    if let Some(base_epoch) = *dirty_epoch_base {
+                        if state
+                            .host_writes
+                            .wrote_any_since(base_epoch, &outcome.resident_gpas)
+                            .wrote()
+                        {
+                            needs_pre_dispatch_flush = true;
+                        }
+                    }
+                }
+                let residency = ComputeBufferResidency {
+                    resident_id: outcome.resident_id,
+                    generation: outcome.generation,
+                    base_generation: outcome.base_generation,
+                    vouched: outcome.vouched,
+                    patch_runs: outcome.patch_runs,
+                };
+                for member in &win.members {
+                    storage_buffers.push(
+                        ComputeBufferResource::from_guest_runs(
+                            member.binding,
+                            outcome.resident_source.clone(),
+                            outcome.base_delta + (member.offset - win.start_offset),
+                            member.span,
+                            member.writable,
+                        )
+                        .with_residency(residency.clone()),
+                    );
+                }
+                if let Some(range) = win_write_range {
+                    written_guest_page_ranges.push((
+                        Some(outcome.resident_id),
+                        resolved.gpas,
+                        range,
+                    ));
+                    if !writable_resident_entries
+                        .iter()
+                        .any(|(id, _)| *id == outcome.resident_id)
+                    {
+                        writable_resident_entries
+                            .push((outcome.resident_id, outcome.resident_gpas));
+                    }
+                }
+            } else {
+                // Non-resident (zero-copy Rail 1 or transient Rail 2): if an
+                // earlier deferred write in this segment touched any of these
+                // pages, flush before dispatching so this window reads coherent
+                // guest RAM.
+                if let Some(base_epoch) = *dirty_epoch_base {
+                    if state
+                        .host_writes
+                        .wrote_any_since(base_epoch, &resolved.gpas)
+                        .wrote()
+                    {
+                        needs_pre_dispatch_flush = true;
+                    }
+                }
+                for member in &win.members {
+                    storage_buffers.push(ComputeBufferResource::from_guest_runs(
+                        member.binding,
+                        resolved.source.clone(),
+                        member.offset - win.start_offset,
+                        member.span,
+                        member.writable,
+                    ));
+                }
+                if let Some(range) = win_write_range {
+                    written_guest_page_ranges.push((None, resolved.gpas, range));
+                }
+            }
+        } else {
+            if dirty_epoch_base.is_some() {
+                if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+                    crate::observe::Emit::decline("compute_stage_buf_dirty_flush", &e)
+                        .fail_once(0);
+                }
+                *dirty_epoch_base = None;
+            }
+            for member in &win.members {
+                let b = &acc.buffers[member.source_index];
+                match stage_buffer(state, host, task_id, b) {
+                    Ok(mut s) => {
+                        let bytes = std::mem::take(&mut s.bytes);
+                        storage_buffers.push(ComputeBufferResource::from_bytes(
+                            member.binding,
+                            bytes,
+                            member.writable,
+                        ));
+                        cpu_staged_bufs.push(s);
+                    }
+                    Err(e) => {
+                        crate::observe::fail(format!(
+                            "compute_linux stage_buf fail reason={} pipe={} idx={} ref={} off={:#x} class={}",
+                            e.reason(),
+                            acc.pipeline_ref,
+                            b.index,
+                            b.buffer_ref,
+                            b.offset,
+                            e.class()
+                        ));
+                        return e;
+                    }
+                }
+            }
+        }
+    }
+    storage_buffers.sort_by_key(|b| b.binding);
+
+    // Flush any deferred compute-buffer writes before staging textures (which
+    // may read guest RAM via CPU or alias buffer-backed textures).
+    if !acc.textures.is_empty() && dirty_epoch_base.is_some() {
+        if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+            crate::observe::Emit::decline("compute_stage_tex_dirty_flush", &e).fail_once(0);
+        }
+        *dirty_epoch_base = None;
     }
 
     let mut staged_tex: Vec<StagedTexture> = Vec::new();
@@ -4105,7 +4729,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     crate::observe::line(format!(
         "compute_linux stage_ok pipe={} nbuf={} bro={} brw={} bunused={} ntex={} sampled={} storage={} swo={} imageblock={} grid=[{grid_x},{grid_y},{grid_z}] tg=[{tg_x},{tg_y},{tg_z}] encode=engine",
         acc.pipeline_ref,
-        staged_bufs.len(),
+        acc.buffers.len(),
         buffer_readonly_count,
         buffer_writable_count,
         buffer_unused_count,
@@ -4116,20 +4740,6 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         acc.imageblock.is_some() as u8,
     ));
 
-    let mut storage_buffers = Vec::with_capacity(buffer_accesses.len());
-    for s in &mut staged_bufs {
-        let Some((_, writable)) = buffer_accesses
-            .iter()
-            .find(|(binding, _)| *binding == s.bind.index)
-        else {
-            continue;
-        };
-        storage_buffers.push(ComputeBufferResource {
-            binding: s.bind.index,
-            bytes: std::mem::take(&mut s.bytes),
-            writable: *writable,
-        });
-    }
     let mut sampled_images = Vec::with_capacity(sampled_count);
     let mut storage_images = Vec::with_capacity(storage_count);
     let mut storage_formats = Vec::with_capacity(storage_count);
@@ -4403,6 +5013,16 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         }
     }
 
+    if needs_pre_dispatch_flush && dirty_epoch_base.is_some() {
+        if let Err(e) = vk_engine::flush_dirty_compute_buffers() {
+            crate::observe::Emit::decline("compute_overlap_dirty_flush", &e).fail_once(0);
+        }
+        *dirty_epoch_base = None;
+    }
+
+    let defer_scatter =
+        remaining_dispatches > 0 && staged_tex.is_empty() && cpu_staged_bufs.is_empty();
+
     let req = ComputeRequest {
         spirv,
         entry: "main".into(),
@@ -4411,6 +5031,7 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         sampled_images,
         samplers,
         storage_images,
+        defer_scatter,
     };
     let compute_capture_dir = capture_compute_request(
         acc.pipeline_ref,
@@ -4429,6 +5050,30 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
         engine_done.store(true, std::sync::atomic::Ordering::Release);
         out
     };
+    // Record the exact guest physical pages that writable `GuestRuns` buffers
+    // can touch *before* submitting to the GPU (or direct host-run scatter).
+    // Doing this up front preserves the fail-closed host-write contract even if
+    // the engine fails, times out, or loses the device after partially writing
+    // guest RAM, while scoping invalidation strictly to the written GPAs so
+    // disjoint UI/sampled textures keep their `gather_witness` and
+    // `gva_store_witness` vouches intact.
+    let epoch_before = state.host_writes.epoch();
+    let has_writable_guest_runs = req
+        .storage_buffers
+        .iter()
+        .any(|b| b.writable && matches!(b.content, vk_engine::BufferContent::GuestRuns(_)));
+    if has_writable_guest_runs {
+        if unknown_written_pages || written_guest_page_ranges.is_empty() {
+            state.note_host_wrote_guest_ram();
+        } else {
+            let slices: Vec<&[u64]> = written_guest_page_ranges
+                .iter()
+                .map(|(_, gpas, range)| &gpas[range.clone()])
+                .collect();
+            state.note_host_wrote_page_slices(&slices);
+        }
+    }
+    let epoch_after = state.host_writes.epoch();
     let out_result = run_engine(&req);
     let out = match out_result {
         Ok(o) => o,
@@ -4443,26 +5088,63 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
             return ComputeStatus::MetalFailed("compute_vk_engine_run");
         }
     };
-    if out.buffers.len() != buffer_writable_count || out.images.len() != storage_count {
+    if out.buffers.len() + out.buffers_landed_in_guest.len() != buffer_writable_count
+        || out.images.len() != storage_count
+    {
         crate::observe::fail(format!(
-            "compute_linux readback count mismatch pipe={} buf={}/{} img={}/{}",
+            "compute_linux readback count mismatch pipe={} buf={}+{}/{} img={}/{}",
             acc.pipeline_ref,
             out.buffers.len(),
+            out.buffers_landed_in_guest.len(),
             buffer_writable_count,
             out.images.len(),
             storage_count
         ));
         return ComputeStatus::MetalFailed("compute_vk_readback_count");
     }
+    // Track deferred dirty window across dispatches in this segment.
+    if defer_scatter && has_writable_guest_runs {
+        dirty_epoch_base.get_or_insert(epoch_before);
+    } else if !defer_scatter {
+        *dirty_epoch_base = None;
+    }
+    // Advance `pages_epoch` for resident buffers that were written directly in
+    // their `DEVICE_LOCAL` slot by this dispatch, provided no *other* writable
+    // window in this dispatch aliased any page of that resident buffer.
+    if has_writable_guest_runs
+        && !unknown_written_pages
+        && !out.resident_buffers_updated.is_empty()
+    {
+        if written_guest_page_ranges.len() == 1 {
+            for &rid in &out.resident_buffers_updated {
+                state
+                    .compute_buffer_witness
+                    .note_gpu_written(rid, epoch_after);
+            }
+        } else {
+            let non_overlapping = non_overlapping_updated_residents(
+                &written_guest_page_ranges,
+                &writable_resident_entries,
+                &out.resident_buffers_updated,
+            );
+            for rid in non_overlapping {
+                state
+                    .compute_buffer_witness
+                    .note_gpu_written(rid, epoch_after);
+            }
+        }
+    }
     if let Some(base) = compute_capture_dir.as_deref() {
         capture_compute_output(acc.pipeline_ref, base, &req, &out);
     }
     let vk_engine::ComputeOutput {
         buffers: output_buffers,
+        buffers_landed_in_guest: _,
+        resident_buffers_updated: _,
         images: output_images,
     } = out;
     for buffer in output_buffers {
-        let Some(s) = staged_bufs
+        let Some(s) = cpu_staged_bufs
             .iter_mut()
             .find(|staged| staged.bind.index == buffer.binding)
         else {
@@ -4514,13 +5196,121 @@ fn execute_dispatch_linux<M: HostMemory + HostOps>(
     crate::observe::line(format!(
         "compute_linux ok pipe={} wg=[{wg_x},{wg_y},{wg_z}] nbuf={} bro={} brw={} bunused={} ntex={}",
         acc.pipeline_ref,
-        staged_bufs.len(),
+        acc.buffers.len(),
         buffer_readonly_count,
         buffer_writable_count,
         buffer_unused_count,
         staged_tex.len(),
     ));
     ComputeStatus::Ok
+}
+
+/// Synchronously fold the hypervisor dirty bitmap and re-arm stage-2 write
+/// protection once per `SEGMENT_TYPE_COMPUTE` command encoder (or on every
+/// standalone dispatch when `segment_id == 0`) BEFORE consulting
+/// `ComputeBufferWitness`.
+#[cfg(feature = "backend-vulkan")]
+fn sync_harvest_compute_segment<H: HostOps>(
+    witness: &crate::runtime::compute_buffer_witness::ComputeBufferWitness,
+    host: &mut H,
+    task_id: u32,
+    windows: &[CoalescedBufferWindow],
+    segment_id: u64,
+    harvested_for_segment: &mut bool,
+    harvest_ok: &mut bool,
+) {
+    if windows.is_empty() || (segment_id != 0 && *harvested_for_segment) {
+        return;
+    }
+    let needs_harvest = witness.has_cross_segment_candidate(
+        task_id,
+        segment_id,
+        windows
+            .iter()
+            .map(|w| (w.base_gva, w.start_offset, w.start_offset.saturating_add(w.span))),
+    );
+    if !needs_harvest {
+        // No window in this dispatch can match a cross-segment resident entry
+        // (empty witness, unrelated task/GVA/span, or every matching entry was
+        // already validated/enrolled in this segment). Keep
+        // `*harvested_for_segment` unchanged so a later dispatch in the same
+        // segment that DOES reference a cross-segment resident buffer will
+        // still run the synchronous harvest before `observe_window`.
+        *harvest_ok = false;
+        return;
+    }
+    *harvest_ok = host.harvest_guest_writes();
+    if *harvest_ok {
+        crate::runtime::drain::note_store_route("cbw_sync_harvest_ok");
+    } else {
+        crate::runtime::drain::note_store_route("cbw_sync_harvest_fail");
+    }
+    *harvested_for_segment = segment_id != 0;
+}
+
+/// Return the subset of `updated_ids` whose resident `DEVICE_LOCAL` buffer had
+/// zero GPA overlap with any *other* writable window in the same dispatch.
+///
+/// Only non-overlapping updated resident buffers may advance their witness
+/// `pages_epoch` to `epoch_after`: if a second writable window (transient or
+/// another resident buffer) aliased any page of `rid`'s full `resident_gpas`,
+/// leaving `rid` at `epoch_before` guarantees the next dispatch sees
+/// `HostWriteVerdict::Overlap` and re-gathers fresh bytes from guest RAM.
+#[cfg(feature = "backend-vulkan")]
+fn non_overlapping_updated_residents(
+    written_guest_page_ranges: &[(
+        Option<u64>,
+        std::sync::Arc<Vec<u64>>,
+        std::ops::RangeInclusive<usize>,
+    )],
+    writable_resident_entries: &[(u64, std::sync::Arc<Vec<u64>>)],
+    updated_ids: &[u64],
+) -> Vec<u64> {
+    use crate::runtime::host_writes::PageHashBuilder;
+    use std::collections::{HashMap, HashSet};
+
+    // Map each written GPA to its owner tag (`resident_id` for resident
+    // windows, or a unique negative/high synthetic tag for each non-resident
+    // writable window). A GPA touched by two distinct tags marks both tags
+    // conflicting.
+    let mut owner_by_gpa: HashMap<u64, u64, PageHashBuilder> =
+        HashMap::with_hasher(PageHashBuilder);
+    let mut conflicting_tags: HashSet<u64, PageHashBuilder> =
+        HashSet::with_hasher(PageHashBuilder);
+
+    for (idx, (res_opt, gpas, range)) in written_guest_page_ranges.iter().enumerate() {
+        let tag = res_opt.unwrap_or(u64::MAX - idx as u64);
+        for &gpa in &gpas[range.clone()] {
+            match owner_by_gpa.insert(gpa, tag) {
+                Some(prev) if prev != tag => {
+                    conflicting_tags.insert(prev);
+                    conflicting_tags.insert(tag);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut safe = Vec::with_capacity(updated_ids.len());
+    for &rid in updated_ids {
+        if conflicting_tags.contains(&rid) {
+            continue;
+        }
+        // Also verify that NO page anywhere in `rid`'s full resident page list
+        // (even outside the sub-slice written by `rid`) was written by another
+        // writable window in this dispatch.
+        let Some((_, full_gpas)) = writable_resident_entries.iter().find(|(id, _)| *id == rid)
+        else {
+            continue;
+        };
+        let aliased_by_other = full_gpas
+            .iter()
+            .any(|gpa| owner_by_gpa.get(gpa).is_some_and(|&owner| owner != rid));
+        if !aliased_by_other {
+            safe.push(rid);
+        }
+    }
+    safe
 }
 
 /// Save one live compute request before it enters Vulkan.
@@ -4619,13 +5409,17 @@ fn capture_compute_request(
     }
     for (index, buffer) in req.storage_buffers.iter().enumerate() {
         let name = format!("buffer-{index}-binding-{}.bin", buffer.binding);
+        let all_bytes = buffer.content.cpu_bytes();
+        let start = buffer.offset as usize;
+        let end = start.saturating_add(buffer.range as usize).min(all_bytes.len());
+        let slice = &all_bytes[start..end];
         metadata.push_str(&format!(
             "buffer[{index}] binding={} bytes={} writable={} file={name}\n",
             buffer.binding,
-            buffer.bytes.len(),
+            slice.len(),
             buffer.writable as u8
         ));
-        if let Err(error) = write(&name, &buffer.bytes) {
+        if let Err(error) = write(&name, slice) {
             crate::observe::fail(format!(
                 "compute_capture reason=buffer_write_failed pipe={pipeline_ref} index={index} err={error}"
             ));

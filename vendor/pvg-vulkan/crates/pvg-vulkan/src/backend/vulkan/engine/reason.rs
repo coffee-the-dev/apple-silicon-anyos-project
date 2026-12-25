@@ -195,6 +195,13 @@ pub enum DrawReason {
     SwapchainLacksTransferDst,
     /// The surface advertises no formats at all.
     SwapchainNoSurfaceFormat,
+    /// A compute storage buffer binding asks for more bytes than the device's
+    /// `maxStorageBufferRange` allows in a single descriptor.
+    StorageBufferRangeExceedsLimit {
+        binding: u32,
+        range: u64,
+        max_range: u64,
+    },
     /// The surface advertises no composite-alpha mode.
     SwapchainNoCompositeAlpha,
 }
@@ -249,6 +256,7 @@ impl crate::observe::Decline for DrawReason {
             Self::QueueCannotPresent { .. } => "queue_cannot_present",
             Self::SwapchainLacksTransferDst => "swapchain_lacks_transfer_dst",
             Self::SwapchainNoSurfaceFormat => "swapchain_no_surface_format",
+            Self::StorageBufferRangeExceedsLimit { .. } => "storage_buffer_range_exceeds_limit",
             Self::SwapchainNoCompositeAlpha => "swapchain_no_composite_alpha",
         }
     }
@@ -302,6 +310,11 @@ impl std::fmt::Display for DrawReason {
             | Self::NoDeviceLocalMemoryForGuestGather { memory_type_bits } => {
                 write!(f, " memory_type_bits={memory_type_bits:#x}")
             }
+            Self::StorageBufferRangeExceedsLimit {
+                binding,
+                range,
+                max_range,
+            } => write!(f, " binding={binding} range={range} max_range={max_range}"),
             Self::QueueCannotPresent { queue_family } => write!(f, " queue_family={queue_family}"),
             Self::IntegerAttachmentBlendUnsupported { slot }
             | Self::IntegerAttachmentLoadSeedUnsupported { slot } => write!(f, " slot={slot}"),
@@ -433,6 +446,11 @@ mod tests {
         DrawReason::IntegerAttachmentLoadSeedUnsupported { slot: 0 },
         DrawReason::FillModeNonSolidUnsupported,
         DrawReason::DepthClampUnsupported,
+        DrawReason::StorageBufferRangeExceedsLimit {
+            binding: 0,
+            range: 0,
+            max_range: 0,
+        },
     ];
 
     /// The rule this enum exists to enforce: two checks sharing a slug means a

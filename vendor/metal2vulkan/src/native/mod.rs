@@ -57,6 +57,7 @@ pub use emit_tiers::{
     emit_vulkan_spirv_all_buffers_raw_with_workgroup, emit_vulkan_spirv_construct_tree,
     emit_vulkan_spirv_inline_sroa, emit_vulkan_spirv_inline_sroa_raw,
     emit_vulkan_spirv_inline_sroa_raw_cfg_restructure,
+    emit_vulkan_spirv_inline_sroa_raw_with_workgroup,
     emit_vulkan_spirv_with_primitive_phi_metadata,
 };
 pub(crate) use emit_tiers::{
@@ -67,7 +68,9 @@ pub(crate) use emit_tiers::{
     emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar,
     emit_vulkan_spirv_construct_tree_with_sidecar,
     emit_vulkan_spirv_inline_sroa_raw_cfg_restructure_with_sidecar,
-    emit_vulkan_spirv_inline_sroa_raw_with_sidecar, emit_vulkan_spirv_inline_sroa_with_sidecar,
+    emit_vulkan_spirv_inline_sroa_raw_with_sidecar,
+    emit_vulkan_spirv_inline_sroa_raw_with_workgroup_with_sidecar,
+    emit_vulkan_spirv_inline_sroa_with_sidecar,
     emit_vulkan_spirv_with_primitive_phi_metadata_sidecar, emit_vulkan_spirv_with_sidecar,
 };
 use emitter::Emitter;

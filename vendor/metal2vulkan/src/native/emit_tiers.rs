@@ -211,6 +211,37 @@ pub(crate) fn emit_vulkan_spirv_inline_sroa_raw_with_sidecar(
     finalize_emission(Emitter::new(parsed), buffer_layouts)
 }
 
+/// Like [`emit_vulkan_spirv_inline_sroa_raw`], but ALSO models threadgroup (`addrspace(3)`) buffer
+/// params and module-scope `addrspace(3)` globals as raw `[N x u32]` word arrays. Needed when an
+/// inlined helper accesses a shared threadgroup global through conflicting scalar/vector element
+/// types (e.g. `half`, `<4 x half>`, and `i32` views of the same scratch array). Adopt-if-validates
+/// (retry tier), so floor-safe by construction.
+pub fn emit_vulkan_spirv_inline_sroa_raw_with_workgroup(san_ll: &str) -> Result<Vec<u8>, String> {
+    let kern = meta::parse_air_kernel_meta(san_ll);
+    let entry_name = meta::entry_name(san_ll, "kernel");
+    Ok(emit_vulkan_spirv_inline_sroa_raw_with_workgroup_with_sidecar(
+        san_ll,
+        kern.as_ref(),
+        entry_name.as_deref(),
+        kern.as_ref().map(|meta| &meta.buffer_layouts),
+    )?
+    .into_bytes())
+}
+
+pub(crate) fn emit_vulkan_spirv_inline_sroa_raw_with_workgroup_with_sidecar(
+    san_ll: &str,
+    kern: Option<&meta::KernMeta>,
+    entry_name: Option<&str>,
+    buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
+    let inlined = inline::inline_nonrecursive_internal_calls(san_ll);
+    let sroad = sroa::promote_entry_allocas_and_fold_aggregates(&inlined);
+    let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(&sroad);
+    let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    mark_all_device_buffers_raw(&mut parsed, true);
+    finalize_emission(Emitter::new(parsed), buffer_layouts)
+}
+
 /// Like [`emit_vulkan_spirv_inline_sroa_raw`], but ALSO enables the R2 cross-arm restructure
 /// (`with_cfg_restructure`) so a function whose (inlined+raw) CFG `structured_plan` rejects gets its
 /// cross-arm shared regions privatized and its returns unified before emission — the raw byte model
@@ -405,8 +436,8 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_relooper_feed_with_sidecar(
 
 /// Mark every device/constant (`addrspace(1)`/`addrspace(2)`) buffer pointer param of every function
 /// raw in `parsed.raw_buffer_params`. With `include_workgroup`, also marks threadgroup
-/// (`addrspace(3)`) buffer params (the second-tier escalation — see
-/// [`emit_vulkan_spirv_all_buffers_raw_with_workgroup`]).
+/// (`addrspace(3)`) buffer params and module-scope `addrspace(3)` globals (the second-tier
+/// escalation — see [`emit_vulkan_spirv_all_buffers_raw_with_workgroup`]).
 fn mark_all_device_buffers_raw(parsed: &mut LlModule, include_workgroup: bool) {
     let keys: Vec<(String, String)> = parsed
         .functions
@@ -421,5 +452,12 @@ fn mark_all_device_buffers_raw(parsed: &mut LlModule, include_workgroup: bool) {
         .collect();
     for key in keys {
         parsed.raw_buffer_params.insert(key);
+    }
+    if include_workgroup {
+        for global in &parsed.globals {
+            if global.addrspace == 3 {
+                parsed.raw_workgroup_globals.insert(global.name.clone());
+            }
+        }
     }
 }

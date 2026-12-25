@@ -553,6 +553,23 @@ bool kvm_dirty_ring_enabled(void);
 
 uint32_t kvm_dirty_ring_size(void);
 
+/**
+ * BQL-free dirty-bitmap sync and manual-protect clear over KVM's primary
+ * system address-space listener (`&address_space_memory`). Safe off the BQL
+ * from an RCU-registered thread when KVM bitmap logging is active without a
+ * dirty ring; uses only `kvm_slots_lock()` and RCU (never walks the non-RCU
+ * `memory_listeners` list or invokes non-KVM listeners).
+ */
+typedef struct KVMDirtyClearRange {
+    hwaddr start;
+    uint64_t size;
+} KVMDirtyClearRange;
+
+bool kvm_sync_dirty_log_bql_free(void);
+bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size);
+bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
+                                         size_t count);
+
 void kvm_mark_guest_state_protected(void);
 
 /**

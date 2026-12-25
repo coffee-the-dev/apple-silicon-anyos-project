@@ -158,6 +158,7 @@ impl TirBlock {
         self.terminator = TirTerminator::Br(target.to_string());
         self.ret = RetEmit::FromText;
         self.switch = None;
+        self.loop_md = None;
     }
 
     /// A fresh block named `name` carrying ONLY this block's terminator (and its typed `ret`/`switch`
@@ -173,6 +174,7 @@ impl TirBlock {
             terminator: self.terminator.clone(),
             ret: self.ret.clone(),
             switch: self.switch.clone(),
+            loop_md: self.loop_md,
         }
     }
 
@@ -187,6 +189,7 @@ impl TirBlock {
             self.terminator = term;
             self.ret = ret_emit(term_line);
             self.switch = switch_emit(term_line);
+            self.loop_md = parse_loop_metadata_id(term_line);
         }
     }
 
@@ -601,6 +604,9 @@ pub(super) struct TirBlock {
     /// graph instead of re-lexing the line — the structured `TirTerminator::Switch` carries only labels +
     /// case constant TOKENS, not the selector/constant TYPES emission needs.
     pub(super) switch: Option<crate::native::parse::LlSwitch>,
+    /// Numeric metadata node id from a trailing `, !llvm.loop !N` attachment on this block's
+    /// terminator (used to map AIR loop unroll hints onto SPIR-V `OpLoopMerge` `LoopControl`).
+    pub(super) loop_md: Option<u32>,
 }
 
 /// A function parsed once into typed blocks, with every resolvable SSA result's type carried on the

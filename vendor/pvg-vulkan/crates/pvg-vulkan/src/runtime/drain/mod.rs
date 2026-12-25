@@ -2229,6 +2229,14 @@ fn reply_compute_info<H: HostMemory + HostOps>(
     crate::observe::off(format!(
         "get_compute_info ok task={task_id} pipe={pipeline_ref} key_table_len={key_table_len} count={count} wrote={wrote} gva={reply_gva:#x}"
     ));
+    #[cfg(feature = "backend-vulkan")]
+    crate::runtime::compute_exec::prewarm_compute_pipeline_from_info(
+        state,
+        host,
+        task_id,
+        pipeline_ref,
+        compute_pipeline_info().max_total_threads,
+    );
     true
 }
 
@@ -2795,10 +2803,28 @@ fn fill_display_descriptor_profile<H: HostMemory + HostOps>(
     page_size: u64,
     compat: bool,
 ) {
+    fill_display_descriptor_profile_hz(
+        host,
+        gpa,
+        index,
+        page_size,
+        compat,
+        crate::model::configured_display_refresh_hz(),
+    );
+}
+
+fn fill_display_descriptor_profile_hz<H: HostMemory + HostOps>(
+    host: &mut H,
+    gpa: u64,
+    index: u32,
+    page_size: u64,
+    compat: bool,
+    refresh_hz: u32,
+) {
     if gpa == 0 {
         return;
     }
-    let Some(refresh) = display_refresh_hz_1616(DISPLAY_REFRESH_HZ) else {
+    let Some(refresh) = display_refresh_hz_1616(refresh_hz) else {
         return;
     };
     let psz = page_size as usize;
@@ -3042,6 +3068,18 @@ fn enqueue_present_scanout<H: HostOps>(
     width: u32,
     height: u32,
 ) {
+    let headless_discard = !state.present.window_active
+        && crate::env::switch(crate::env::HEADLESS_DISCARD_SCANOUT) == crate::env::Switch::On;
+    enqueue_present_scanout_with_discard(state, host, width, height, headless_discard);
+}
+
+fn enqueue_present_scanout_with_discard<H: HostOps>(
+    state: &mut DeviceState,
+    host: &mut H,
+    width: u32,
+    height: u32,
+    headless_discard: bool,
+) {
     // Two presentation paths, selected by the live window link:
     //
     // - Window active (x86 default): no CPU `ScanoutUpdate`. QEMU runs
@@ -3059,7 +3097,12 @@ fn enqueue_present_scanout<H: HostOps>(
     //   paint while the guest keeps presenting (live class: arm64 boot
     //   serial-20260723-221445, console stuck on the 15% progress bar while
     //   gen 38 presented the login wallpaper).
-    if !state.present.window_active {
+    //
+    // - Headless discard (`PVG_VULKAN_HEADLESS_DISCARD_SCANOUT=1` with
+    //   `window_active == false`): no display consumer exists (e.g. headless CI
+    //   under `-display none`), so skip `ScanoutUpdate` and self-ack at the
+    //   `device_drain` tail just like the window-active path.
+    if !state.present.window_active && !headless_discard {
         host.enqueue(HostAction::scanout_gen(
             state.present.frame_mapping,
             width,
@@ -4751,6 +4794,12 @@ fn process_child_packet<H: HostMemory + HostOps>(
                 && u64::from(object_list_size).is_multiple_of(entry_len)
                 && u32::try_from(list_pfn).is_ok()
                 && u32::try_from(list_count).is_ok();
+            if list_shape {
+                note_bb_retired(
+                    "bb_retire_set_obj_and_place",
+                    state.retire_bound_buffers_for_task(task_id),
+                );
+            }
             let list_applied = list_shape
                 && state.set_object_list(task_id, list_pfn as u32, list_count as u32);
             let placement_pages = crate::runtime::gva_mem::task_gva_page_gpas(
@@ -5493,8 +5542,73 @@ pub fn signal_display_present_complete<H: HostMemory + HostOps>(
 /// Safari measured its own `requestAnimationFrame` at exactly 125 Hz. 120 Hz is
 /// 8333 µs and is simply not expressible on an integer-millisecond grid, so the
 /// units are part of the fix rather than incidental to it.
+#[cfg(test)]
 pub(crate) const DISPLAY_VBL_MIN_INTERVAL_US: u64 =
     1_000_000 / crate::model::DISPLAY_REFRESH_HZ as u64;
+
+/// Active VBL cadence interval in microseconds derived from
+/// [`crate::model::configured_display_refresh_hz`].
+pub(crate) fn display_vbl_min_interval_us() -> u64 {
+    1_000_000 / crate::model::configured_display_refresh_hz() as u64
+}
+
+/// Active refresh rate (Hz) for the opt-in legacy refresh transport
+/// (`PVG_VULKAN_TAHOE_LEGACY_VBL_AB=1`).
+///
+/// Defaults to 60 Hz when `PVG_VULKAN_DISPLAY_REFRESH_HZ` is unset (preserving
+/// `pg_native_vblank()` cadence for interactive guests) and honors explicit
+/// overrides such as `PVG_VULKAN_DISPLAY_REFRESH_HZ=15` in headless runs.
+pub(crate) fn legacy_vbl_refresh_hz() -> u32 {
+    crate::env::read_u32_clamped(
+        crate::env::DISPLAY_REFRESH_HZ,
+        60,
+        crate::model::DISPLAY_REFRESH_HZ_MIN,
+        crate::model::DISPLAY_REFRESH_HZ_MAX,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signal_legacy_vbl_at<H: HostMemory + HostOps>(
+    host: &mut H,
+    gpa: u64,
+    display_index: u32,
+    intr_disp: &std::sync::atomic::AtomicU32,
+    page_size: usize,
+    last_us: &std::sync::atomic::AtomicU64,
+    sequence_ctr: &std::sync::atomic::AtomicU32,
+    now_us: u64,
+    legacy_hz: u32,
+) -> bool {
+    let hz = legacy_hz.clamp(
+        crate::model::DISPLAY_REFRESH_HZ_MIN,
+        crate::model::DISPLAY_REFRESH_HZ_MAX,
+    );
+    let legacy_interval_us: u64 = 1_000_000 / u64::from(hz);
+    let last = last_us.load(std::sync::atomic::Ordering::Acquire);
+    if now_us.saturating_sub(last) >= legacy_interval_us
+        && last_us
+            .compare_exchange_weak(
+                last,
+                now_us,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    {
+        let sequence = sequence_ctr
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        shared_w32(host, gpa, 0x200, sequence, page_size);
+        intr_disp.fetch_or(
+            1u32 << (display_index & 0x1f),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+        host.enqueue(HostAction::irq_gfx());
+        return true;
+    }
+    false
+}
 
 /// Atomically claim the next display VBL for either the locked or lock-free
 /// poll path. A single shared timestamp makes the cadence independent of device
@@ -5516,15 +5630,23 @@ pub(crate) const DISPLAY_VBL_MIN_INTERVAL_US: u64 =
 /// held the lock) resyncs the phase to `now_ms` so we never unleash a burst of
 /// back-dated VBLs.
 pub(crate) fn claim_display_vbl(last_us: &std::sync::atomic::AtomicU64, now_us: u64) -> bool {
+    claim_display_vbl_with_interval(last_us, now_us, display_vbl_min_interval_us())
+}
+
+pub(crate) fn claim_display_vbl_with_interval(
+    last_us: &std::sync::atomic::AtomicU64,
+    now_us: u64,
+    interval: u64,
+) -> bool {
     let last = last_us.load(std::sync::atomic::Ordering::Acquire);
     let gap = now_us.saturating_sub(last);
-    if gap < DISPLAY_VBL_MIN_INTERVAL_US {
+    if gap < interval {
         return false;
     }
-    let next = if gap >= 2 * DISPLAY_VBL_MIN_INTERVAL_US {
+    let next = if gap >= 2 * interval {
         now_us
     } else {
-        last + DISPLAY_VBL_MIN_INTERVAL_US
+        last + interval
     };
     last_us
         .compare_exchange(
@@ -5909,30 +6031,22 @@ pub(crate) fn signal_display_refresh_classes<H: HostMemory + HostOps>(
             std::sync::atomic::AtomicU32::new(0);
         static REPORTED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        const LEGACY_INTERVAL_US: u64 = 1_000_000 / 60;
-        let last = LAST_US.load(std::sync::atomic::Ordering::Acquire);
-        if now_us.saturating_sub(last) >= LEGACY_INTERVAL_US
-            && LAST_US
-                .compare_exchange_weak(
-                    last,
-                    now_us,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                )
-                .is_ok()
+        let legacy_hz = legacy_vbl_refresh_hz();
+        if signal_legacy_vbl_at(
+            host,
+            gpa,
+            display_index,
+            intr_disp,
+            page_size,
+            &LAST_US,
+            &SEQUENCE,
+            now_us,
+            legacy_hz,
+        ) && !REPORTED.swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            let sequence = SEQUENCE
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                .wrapping_add(1);
-            shared_w32(host, gpa, 0x200, sequence, page_size);
-            intr_disp.fetch_or(
-                1u32 << (display_index & 0x1f),
-                std::sync::atomic::Ordering::AcqRel,
-            );
-            host.enqueue(HostAction::irq_gfx());
-            if !REPORTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                crate::observe::off("display_refresh mode=legacy_vbl_ab hz=60");
-            }
+            crate::observe::off(format!(
+                "display_refresh mode=legacy_vbl_ab hz={legacy_hz}"
+            ));
         }
         note_vbl(VBL_NOT_ENABLED, now_ms);
         return;

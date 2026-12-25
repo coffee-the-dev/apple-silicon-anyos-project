@@ -21,7 +21,14 @@
 extern "C" {
 #endif
 
-/* v18: PVGVgpuHostOps.dmabuf_for_pages and every PVG_VULKAN_DMABUF_* removed.
+/* v19: PVGVgpuHostOps.harvest_guest_writes — synchronous off-BQL dirty-bitmap
+ *      harvest + write-protection re-arm for consumers executing on the async
+ *      drain worker (e.g. active-ring / zero-MMIO compute submissions).
+ *      Returns 1 when the harvest completed and write protection was re-armed
+ *      before publishing new generations, or 0 when synchronous off-BQL
+ *      harvesting is unsupported on the active accelerator (caller must fail
+ *      closed).
+ * v18: PVGVgpuHostOps.dmabuf_for_pages and every PVG_VULKAN_DMABUF_* removed.
  *      v17's spans replaced the mechanism outright: guest pages reach the host
  *      GPU by importing the RAMBlock mapping QEMU already holds, on Linux,
  *      Windows and macOS alike, rather than through a Linux-only udmabuf fd.
@@ -91,7 +98,7 @@ extern "C" {
  *     thread so IRQ pulses reach the guest mid-drain — ack fast).
  * v6: PVGVgpuHostOps.is_ram_gpa (reject non-RAM PFNs on mapper / map_pages paths).
  * v5: PVGVgpuQemuCreateInfo.guest_page_shift (12 = x86 Tahoe, 14 = arm64e). */
-#define PVG_VULKAN_QEMU_ABI_VERSION 18u
+#define PVG_VULKAN_QEMU_ABI_VERSION 19u
 
 #define PVG_VULKAN_QEMU_OK 0
 #define PVG_VULKAN_QEMU_ERR_ARGS 1
@@ -355,6 +362,16 @@ typedef struct PVGVgpuHostOps {
      */
     int64_t (*guest_written_pages)(void *ctx, uint64_t token, uint64_t since_gen,
                                    uint64_t *out, size_t max);
+    /*
+     * Synchronously fold the hypervisor dirty bitmap into every tracked set
+     * and re-arm write protection before publishing updated generations.
+     *
+     * Safe to invoke from the async drain thread (does not acquire the BQL).
+     * Returns 1 when a synchronous harvest completed, or 0 when unsupported on
+     * this host/accelerator (callers must fail closed rather than vouching
+     * across segment boundaries).
+     */
+    int (*harvest_guest_writes)(void *ctx);
 } PVGVgpuHostOps;
 
 /*

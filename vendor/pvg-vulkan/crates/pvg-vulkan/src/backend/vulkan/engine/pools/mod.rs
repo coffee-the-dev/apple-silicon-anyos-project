@@ -170,6 +170,76 @@ pub(crate) fn readback_leases_outstanding() -> usize {
     READBACK_LEASES_OUT.load(Ordering::Acquire)
 }
 
+/// One pre-staged GPU gather or scatter dispatch belonging to a
+/// [`CachedScatterPlan`].
+#[derive(Clone, Copy)]
+pub(crate) struct CachedScatterDispatch {
+    pub guest_buf: vk::Buffer,
+    pub guest_offset: u64,
+    pub guest_range: u64,
+    pub slot_offset: u64,
+    pub slot_range: u64,
+    pub runs_offset: u64,
+    pub runs_range: u64,
+    pub run_count: u32,
+    pub unit_bytes: u64,
+}
+
+/// Pre-built GPU `RunTable`s staged into a persistent `HOST_VISIBLE` buffer so
+/// repeated gathers or scatters of the same resident compute buffer pay zero
+/// CPU run-sorting, zero `bind_guest_ram` loops, and zero `RunTable` uploads.
+pub(crate) struct CachedScatterPlan {
+    pub runs_slot: BufferSlot,
+    pub dispatches: Vec<CachedScatterDispatch>,
+    pub regions: u64,
+}
+
+/// One resident `DEVICE_LOCAL` compute buffer retained across dispatches in
+/// [`ResourcePools::compute_buffer_cache`].
+pub(crate) struct ResidentComputeBuffer {
+    /// Owned `DEVICE_LOCAL` buffer slot (NOT tracked in `gather_live`).
+    pub slot: BufferSlot,
+    /// Logical byte span of the resident window (`<= slot.size`).
+    pub span: u64,
+    /// Last content generation populated or updated in `slot` (`0` = unpopulated).
+    pub generation: u64,
+    /// Backing guest-RAM runs kept alive so `Arc::ptr_eq` verifies cached plans
+    /// without ABA hazards and deferred flushes can always scatter safely.
+    pub pages: std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>,
+    /// Cached full-window gather plan (guest RAM -> `slot`).
+    pub gather_plan: Option<CachedScatterPlan>,
+    /// Cached full-window scatter plan (`slot` -> guest RAM).
+    pub full_scatter_plan: Option<CachedScatterPlan>,
+    /// Cached single sub-range scatter plan keyed by `(write_start, write_end)`.
+    pub partial_scatter_plan: Option<((u64, u64), CachedScatterPlan)>,
+    /// Sorted, non-overlapping byte intervals `[lo, hi)` within `[0, span)`
+    /// written on GPU by deferred-scatter dispatches and not yet scattered to
+    /// guest RAM.
+    pub dirty_ranges: Vec<(u64, u64)>,
+    /// `idle_clock_ms` at last touch, for idle-drain aging.
+    pub last_touch_ms: u64,
+}
+
+/// Merge `[lo, hi)` (`lo < hi`) into a sorted, disjoint interval list.
+pub(crate) fn merge_dirty_range(ranges: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    ranges.push((lo, hi));
+    ranges.sort_unstable_by_key(|&(a, _)| a);
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (s, e) = ranges[read];
+        if write > 0 && s <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(e);
+        } else {
+            ranges[write] = (s, e);
+            write += 1;
+        }
+    }
+    ranges.truncate(write);
+}
+
 pub(crate) struct ResourcePools {
     /// Size-bucketed free host-visible buffers (TRANSFER_SRC | VERTEX | INDEX | STORAGE).
     staging_free: HashMap<u64, Vec<BufferSlot>>,
@@ -186,6 +256,16 @@ pub(crate) struct ResourcePools {
     /// `gather_guest_buffer_window` exists to avoid.
     gather_free: HashMap<u64, Vec<BufferSlot>>,
     gather_live: Vec<BufferSlot>,
+    /// Resident `DEVICE_LOCAL` compute buffers keyed by `resident_id`, keeping
+    /// large scattered buffers in GPU VRAM across consecutive dispatches along
+    /// with cached `RunTable` gather/scatter plans and deferred dirty ranges.
+    pub(crate) compute_buffer_cache: HashMap<u64, ResidentComputeBuffer>,
+    /// Total logical bytes currently held in `compute_buffer_cache`.
+    pub(crate) compute_buffer_cache_bytes: u64,
+    /// True when one or more async writable dispatches in an active
+    /// `SEGMENT_TYPE_COMPUTE` skipped `retire_all()` and still owe a fence
+    /// settle at segment end or flush.
+    pub(crate) compute_segment_writes_pending: bool,
     /// Buffer binds the command buffer now recording has already staged or
     /// gathered, keyed by the content that produced them.
     ///
@@ -460,6 +540,12 @@ pub(crate) struct ResourcePools {
     /// therefore frees the handle on the last fence that could be reading it,
     /// not on the whole ring going idle.
     graveyard: Vec<(SlotMask, DeferredHandle)>,
+    /// Handles displaced during the recording of `self.cur` (between
+    /// `begin_entry` and `finish_entry_async`, before `self.cur` is in
+    /// `open_slot_mask()`). Flushed into [`Self::dispose`] inside
+    /// `finish_entry_async` once `self.cur` is parked in the ring, or destroyed
+    /// on teardown / aborted recording.
+    cur_entry_disposals: Vec<DeferredHandle>,
     /// Resident-target recycle pool: images displaced from the identity registry
     /// (generation bump / geometry change / LRU), held by (geometry, format) for
     /// reuse instead of destroyed. Kills the per-frame `vkCreateImage`+
@@ -781,6 +867,10 @@ pub(crate) enum DeferredHandle {
     /// still reference the displaced image, so it only rejoins the free list
     /// once `in_flight == 0`.
     RecycleTarget(FreeTargetImage),
+    /// A standalone or slab-backed buffer slot (such as an evicted resident
+    /// compute buffer or cached scatter `RunTable` slot) released once no open
+    /// command buffer can still reference it.
+    Buffer(BufferSlot),
     Framebuffer(vk::Framebuffer),
     Pipeline(vk::Pipeline),
     PipelineLayout(vk::PipelineLayout),
@@ -826,6 +916,7 @@ impl ResourcePools {
                     device.free_memory(img.memory, None);
                 }
             }
+            DeferredHandle::Buffer(slot) => release_buffer_slot(device, &mut self.slabs, slot),
             DeferredHandle::Framebuffer(fb) => device.destroy_framebuffer(fb, None),
             DeferredHandle::Pipeline(p) => device.destroy_pipeline(p, None),
             DeferredHandle::PipelineLayout(pl) => device.destroy_pipeline_layout(pl, None),
@@ -3127,20 +3218,34 @@ pub(super) unsafe fn read_back_slot(
     map_op: VkOp,
     invalidate_op: VkOp,
 ) -> Result<Vec<u8>, DrawError> {
-    if !slot_span_fits(len, slot.size) {
+    read_back_slot_range(ctx, slot, 0, len, map_op, invalidate_op)
+}
+
+/// Copy `[offset .. offset + len)` out of a readback or staging slot,
+/// invalidating first when the slot's memory is not coherent.
+pub(super) unsafe fn read_back_slot_range(
+    ctx: &DeviceContext,
+    slot: &BufferSlot,
+    offset: u64,
+    len: u64,
+    map_op: VkOp,
+    invalidate_op: VkOp,
+) -> Result<Vec<u8>, DrawError> {
+    let end = offset.checked_add(len).unwrap_or(u64::MAX);
+    if !slot_span_fits(end, slot.size) {
         return Err(DrawError::DrawExecution(
             super::draw_execution::DrawExecutionDecline::ReadBackBeyondSlot {
-                len,
+                len: end,
                 slot_size: slot.size,
             },
         ));
     }
     let persistent = slot.mapped != 0;
-    let ptr = if persistent {
+    let base_ptr = if persistent {
         slot.mapped as *const u8
     } else {
         ctx.device
-            .map_memory(slot.memory, 0, len, vk::MemoryMapFlags::empty())
+            .map_memory(slot.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
             .map_err(|e| DrawError::VkCall(VkCall::new(map_op, e)))? as *const u8
     };
     // Unmapping is only ours to do when the mapping is ours; a persistent one
@@ -3154,9 +3259,187 @@ pub(super) unsafe fn read_back_slot(
         release(ctx);
         return Err(e);
     }
-    let out = super::exec_compute::copy_mapped_output(ptr, len as usize);
+    let out = super::exec_compute::copy_mapped_output(base_ptr.add(offset as usize), len as usize);
     release(ctx);
     Ok(out)
+}
+
+/// Scatter `[write_start .. write_end)` directly from a mapped Vulkan slot
+/// (starting at `slot_offset` within `slot`) into guest-RAM `runs` covering
+/// `[0 .. total_len)` without allocating an intermediate `Vec<u8>`.
+///
+/// Used on the CPU fallback rail when `VK_EXT_external_memory_host` is
+/// unavailable or disabled (or for an unaligned sub-slice staged at slot
+/// offset 0), eliminating the full-buffer heap allocation and double copy.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn scatter_slot_to_runs(
+    ctx: &DeviceContext,
+    slot: &BufferSlot,
+    runs: &[types::GuestRun],
+    total_len: u64,
+    slot_offset: u64,
+    write_start: u64,
+    write_end: u64,
+    map_op: VkOp,
+    invalidate_op: VkOp,
+) -> Result<(), DrawError> {
+    let end = write_end.min(total_len);
+    if write_start >= end {
+        return Ok(());
+    }
+    let write_len = end - write_start;
+    let slot_end = slot_offset.checked_add(write_len).unwrap_or(u64::MAX);
+    if !slot_span_fits(slot_end, slot.size) {
+        return Err(DrawError::DrawExecution(
+            super::draw_execution::DrawExecutionDecline::ReadBackBeyondSlot {
+                len: slot_end,
+                slot_size: slot.size,
+            },
+        ));
+    }
+    let persistent = slot.mapped != 0;
+    let base_ptr = if persistent {
+        slot.mapped as *const u8
+    } else {
+        ctx.device
+            .map_memory(slot.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            .map_err(|e| DrawError::VkCall(VkCall::new(map_op, e)))? as *const u8
+    };
+    let release = |ctx: &DeviceContext| {
+        if !persistent {
+            ctx.device.unmap_memory(slot.memory);
+        }
+    };
+    if let Err(e) = invalidate_slot_for_read(ctx, slot, invalidate_op) {
+        release(ctx);
+        return Err(e);
+    }
+    copy_range_to_runs(
+        base_ptr.add(slot_offset as usize),
+        runs,
+        total_len,
+        write_start,
+        end,
+    );
+    release(ctx);
+    Ok(())
+}
+
+/// Copy `[read_start .. read_end)` from guest-RAM `runs` covering
+/// `[0 .. total_len)` into a contiguous destination buffer starting at
+/// `dst_base`. Returns the number of bytes actually copied.
+///
+/// Split out so the run-clipping arithmetic is testable without a Vulkan
+/// device.
+///
+/// # Safety
+///
+/// `dst_base` must be writable for at least `read_end.min(total_len).saturating_sub(read_start)`
+/// bytes, and every `run.host_ptr` in `runs` must be readable for at least `run.len` bytes.
+pub(super) unsafe fn copy_runs_range_to_ptr(
+    dst_base: *mut u8,
+    runs: &[types::GuestRun],
+    total_len: u64,
+    read_start: u64,
+    read_end: u64,
+) -> usize {
+    let end = read_end.min(total_len);
+    if read_start >= end {
+        return 0;
+    }
+    let mut cursor = 0u64;
+    let mut copied = 0usize;
+    for run in runs {
+        if cursor >= end {
+            break;
+        }
+        let avail = total_len.saturating_sub(cursor);
+        let run_len = run.len.min(avail);
+        let run_end = cursor.saturating_add(run_len);
+        let clip_lo = cursor.max(read_start);
+        let clip_hi = run_end.min(end);
+        if clip_lo < clip_hi {
+            let n = (clip_hi - clip_lo) as usize;
+            let src_off = (clip_lo - cursor) as usize;
+            let dst_off = (clip_lo - read_start) as usize;
+            std::ptr::copy_nonoverlapping(
+                (run.host_ptr as *const u8).add(src_off),
+                dst_base.add(dst_off),
+                n,
+            );
+            copied = copied.max(dst_off + n);
+        }
+        cursor = run_end;
+    }
+    copied
+}
+
+/// Copy `write_end - write_start` linear bytes starting at `src_write_start`
+/// into `[write_start .. write_end)` of guest-RAM `runs` covering `[0 .. total_len)`.
+///
+/// Split out so the run-clipping arithmetic is testable without a Vulkan
+/// device.
+///
+/// # Safety
+///
+/// `src_write_start` must be readable for at least
+/// `write_end.min(total_len).saturating_sub(write_start)` bytes, and every
+/// `run.host_ptr` in `runs` must be writable for at least `run.len` bytes.
+pub(super) unsafe fn copy_range_to_runs(
+    src_write_start: *const u8,
+    runs: &[types::GuestRun],
+    total_len: u64,
+    write_start: u64,
+    write_end: u64,
+) {
+    let end = write_end.min(total_len);
+    if write_start >= end {
+        return;
+    }
+    let mut cursor = 0u64;
+    for run in runs {
+        if cursor >= end {
+            break;
+        }
+        let avail = total_len.saturating_sub(cursor);
+        let run_len = run.len.min(avail);
+        let run_end = cursor.saturating_add(run_len);
+        let clip_lo = cursor.max(write_start);
+        let clip_hi = run_end.min(end);
+        if clip_lo < clip_hi {
+            let n = (clip_hi - clip_lo) as usize;
+            let src_off = (clip_lo - write_start) as usize;
+            let dst_off = (clip_lo - cursor) as usize;
+            std::ptr::copy_nonoverlapping(
+                src_write_start.add(src_off),
+                (run.host_ptr as *mut u8).add(dst_off),
+                n,
+            );
+        }
+        cursor = run_end;
+    }
+}
+
+/// Make CPU writes to a mapped `slot` visible to the GPU.
+///
+/// A no-op on `HOST_COHERENT` memory (`MemoryClass::Upload` and coherent
+/// `Readback` types) and `vkFlushMappedMemoryRanges(WHOLE_SIZE)` when a
+/// `MemoryClass::Readback` slot landed on a cached non-coherent type.
+pub(super) unsafe fn flush_slot_for_write(
+    ctx: &DeviceContext,
+    slot: &BufferSlot,
+    flush_op: VkOp,
+) -> Result<(), DrawError> {
+    if slot.coherent {
+        return Ok(());
+    }
+    let range = vk::MappedMemoryRange::default()
+        .memory(slot.memory)
+        .offset(0)
+        .size(vk::WHOLE_SIZE);
+    ctx.device
+        .flush_mapped_memory_ranges(&[range])
+        .map_err(|e| DrawError::VkCall(VkCall::new(flush_op, e)))
 }
 
 /// Make the GPU's writes to `slot` visible to a host read of its mapping.

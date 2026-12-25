@@ -5,13 +5,16 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitmap.h"
 #include "qemu/thread.h"
 #include "qemu/rcu.h"
 #include "exec/target_page.h"
 #include "system/address-spaces.h"
+#include "system/kvm.h"
 #include "system/memory.h"
 #include "system/physmem.h"
 #include "system/ram_addr.h"
+#include "system/ramlist.h"
 
 #include "pvg-vulkan-dirty.h"
 
@@ -32,6 +35,7 @@ typedef struct PVGVgpuDirtySlice {
      * page loop, which is the harvest's inner loop. */
     bool logged;
     bool needs_log;
+    bool hp_aligned;
 } PVGVgpuDirtySlice;
 
 /* A tracked page set: one mapping incarnation's guest storage. */
@@ -52,6 +56,16 @@ typedef struct PVGVgpuDirtySet {
 } PVGVgpuDirtySet;
 
 struct PVGVgpuDirty {
+    /*
+     * Serializes full harvests (both BQL MMIO harvests and off-BQL synchronous
+     * drain harvests) so `slices`, `logged`, and the sync -> evaluate -> clear
+     * -> publish sequence never interleave across threads.
+     *
+     * Strict lock order (acyclic):
+     *   BQL -> device lock -> harvest_lock -> { lock, kvm_slots_lock, RCU }.
+     * Neither BQL nor the Rust device lock is ever acquired under harvest_lock.
+     */
+    QemuMutex harvest_lock;
     QemuMutex lock;
     GHashTable *sets;       /* token -> PVGVgpuDirtySet* */
     uint64_t next_token;
@@ -102,6 +116,7 @@ PVGVgpuDirty *pvg_vulkan_dirty_new(void)
 {
     PVGVgpuDirty *d = g_new0(PVGVgpuDirty, 1);
 
+    qemu_mutex_init(&d->harvest_lock);
     qemu_mutex_init(&d->lock);
     d->sets = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
                                     pvg_vulkan_dirty_set_free);
@@ -129,6 +144,7 @@ void pvg_vulkan_dirty_free(PVGVgpuDirty *d)
     g_hash_table_destroy(d->sets);
     g_free(d->slices);
     qemu_mutex_destroy(&d->lock);
+    qemu_mutex_destroy(&d->harvest_lock);
     g_free(d);
 }
 
@@ -141,20 +157,50 @@ static int pvg_vulkan_dirty_cmp_u64(const void *a, const void *b)
 }
 
 /*
- * One guest page a harvest found written, with the geometry it was tracked at.
- * The size travels with the page because the clear must cover the whole guest
- * page and the two pathways do not share a page shift.
+ * One guest page a harvest found written, with the slice index and geometry it
+ * was tracked at. The size travels with the page because the clear must cover
+ * the whole guest page and the two pathways do not share a page shift.
  */
 typedef struct PVGVgpuDirtyWritten {
+    int slice_idx;
     uint64_t gpa;
     uint64_t page_size;
 } PVGVgpuDirtyWritten;
+
+/*
+ * Per-set harvest evaluation snapshot captured in Phase B and committed in
+ * Phase D *after* Phase C clears the dirty bitmap and re-arms stage-2 write
+ * protection.
+ */
+typedef struct PVGVgpuDirtyEval {
+    uint64_t token;
+    guint hit_start;
+    guint hit_len;
+    bool any;
+    bool unlogged;
+} PVGVgpuDirtyEval;
+
+/*
+ * One coalesced host-page-aligned range to clear in Phase C. Kept so Phase C
+ * can clear `DIRTY_MEMORY_VGA` under a single RCU read lock, submit a single
+ * batched `KVM_CLEAR_DIRTY_LOG` ioctl per KVM memslot, and roll back every
+ * cleared `DIRTY_MEMORY_VGA` range if KVM clearing fails.
+ */
+typedef struct PVGVgpuDirtyCoalesced {
+    int slice_idx;
+    uint64_t aligned_start;
+    ram_addr_t ram_start;
+    uint64_t len;
+} PVGVgpuDirtyCoalesced;
 
 static int pvg_vulkan_dirty_cmp_written(gconstpointer a, gconstpointer b)
 {
     const PVGVgpuDirtyWritten *x = a;
     const PVGVgpuDirtyWritten *y = b;
 
+    if (x->slice_idx != y->slice_idx) {
+        return x->slice_idx < y->slice_idx ? -1 : 1;
+    }
     if (x->gpa != y->gpa) {
         return x->gpa < y->gpa ? -1 : 1;
     }
@@ -285,7 +331,7 @@ int64_t pvg_vulkan_dirty_written_since(PVGVgpuDirty *d, uint64_t token,
      * be compared against a page stamp, and both mean the same thing to the
      * caller as an unknown token does.
      */
-    if (!s || s->gen == 0 || since_gen == 0) {
+    if (!s || s->gen == 0 || since_gen == 0 || since_gen > s->gen) {
         qemu_mutex_unlock(&d->lock);
         return -1;
     }
@@ -333,11 +379,12 @@ static bool pvg_vulkan_dirty_ram_range(Int128 start, Int128 len,
     sl = &d->slices[scan->n++];
     sl->logged = false;
     sl->needs_log = false;
+    sl->hp_aligned = false;
     /*
-     * Dropping const: the FlatView hands out a const view of a region this
-     * harvest goes on to read a dirty bitmap for, turn logging on for, and
-     * clear bits in, all of which are non-const operations on a region the
-     * caller holds the BQL over.
+     * Dropping const: the pinned FlatView holds a reference to every
+     * MemoryRegion in its ranges for the duration of the harvest, and
+     * `flatview_unref()` defers `memory_region_unref()` via `call_rcu()` under
+     * the BQL.
      */
     sl->mr = (MemoryRegion *)mr;
     sl->gpa = int128_get64(start);
@@ -385,14 +432,14 @@ static bool pvg_vulkan_dirty_ram_range(Int128 start, Int128 len,
  * Growth is amortized and the steady state reallocates nothing, because the
  * table is owned across harvests and the flat view's shape does not churn.
  */
-static int pvg_vulkan_dirty_ram_slices(PVGVgpuDirty *d)
+static FlatView *pvg_vulkan_dirty_ram_slices(PVGVgpuDirty *d, int *out_n)
 {
     PVGVgpuDirtyRamScan scan = { d, 0 };
+    FlatView *fv = address_space_get_flatview(&address_space_memory);
 
-    RCU_READ_LOCK_GUARD();
-    flatview_for_each_range(address_space_to_flatview(&address_space_memory),
-                            pvg_vulkan_dirty_ram_range, &scan);
-    return scan.n;
+    flatview_for_each_range(fv, pvg_vulkan_dirty_ram_range, &scan);
+    *out_n = scan.n;
+    return fv;
 }
 
 /* Which slice holds `gpa`, or -1. Slices are few and ordered, so a linear
@@ -411,238 +458,561 @@ static int pvg_vulkan_dirty_slice_of(const PVGVgpuDirtySlice *slices, int n,
 }
 
 /*
- * Was any target page of the guest page at `gpa` written?
+ * Was any target page in `[ram_start, ram_start + len)` marked dirty in
+ * `DIRTY_MEMORY_VGA`?
  *
- * A pure read of the bitmap, deliberately: the answer must be the same for
- * every set holding the page, so nothing is consumed here. Clearing happens
- * once, after every set has been evaluated.
+ * Pure bitmap read using a caller-hoisted `DirtyMemoryBlocks *` under
+ * `RCU_READ_LOCK_GUARD()`, deliberately non-consuming so every set sharing a
+ * page observes the same result. Clearing happens once in Phase C, after every
+ * set has been evaluated, and *before* Phase D publishes new generations.
+ *
+ * Fails closed (`true`) when `blocks` is NULL or `len == 0`.
  */
-static bool pvg_vulkan_dirty_page_written(const PVGVgpuDirtySlice *sl,
-                                          uint64_t gpa, uint64_t page_size)
+static bool pvg_vulkan_dirty_range_written(const DirtyMemoryBlocks *blocks,
+                                           ram_addr_t ram_start, uint64_t len,
+                                           int target_bits,
+                                           uint64_t target_size)
 {
-    size_t target = qemu_target_page_size();
-    ram_addr_t base = sl->ram_addr + (gpa - sl->gpa);
-    uint64_t off;
+    unsigned long page, end, idx, offset, base;
 
-    for (off = 0; off < page_size; off += target) {
-        if (physical_memory_get_dirty_flag(base + off, DIRTY_MEMORY_VGA)) {
+    if (!blocks || len == 0) {
+        return true;
+    }
+    page = (unsigned long)(ram_start >> target_bits);
+    end = (unsigned long)(QEMU_ALIGN_UP(ram_start + len, target_size) >>
+                          target_bits);
+
+    /*
+     * Fast path: a single host page (e.g., 64 KiB = 16 target pages on arm64)
+     * fits inside a single aligned `unsigned long` word of `DIRTY_MEMORY_VGA`,
+     * avoiding an out-of-line `find_next_bit()` call per tracked page.
+     */
+    if (likely(end > page && end - page <= BITS_PER_LONG)) {
+        unsigned long nbits = end - page;
+        unsigned long shift = page & (BITS_PER_LONG - 1);
+
+        if (likely(shift + nbits <= BITS_PER_LONG)) {
+            unsigned long w_idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+            unsigned long w_off =
+                (page % DIRTY_MEMORY_BLOCK_SIZE) / BITS_PER_LONG;
+            unsigned long mask = (nbits == BITS_PER_LONG)
+                                 ? ~0UL
+                                 : (((1UL << nbits) - 1) << shift);
+
+            return (qatomic_read(&blocks->blocks[w_idx][w_off]) & mask) != 0;
+        }
+    }
+
+    idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+    offset = page % DIRTY_MEMORY_BLOCK_SIZE;
+    base = page - offset;
+
+    while (page < end) {
+        unsigned long next = MIN(end, base + DIRTY_MEMORY_BLOCK_SIZE);
+        unsigned long num = next - base;
+        unsigned long found = find_next_bit(blocks->blocks[idx], num, offset);
+
+        if (found < num) {
             return true;
         }
+        page = next;
+        idx++;
+        offset = 0;
+        base += DIRTY_MEMORY_BLOCK_SIZE;
     }
     return false;
 }
 
-void pvg_vulkan_dirty_harvest(PVGVgpuDirty *d)
+/*
+ * Atomically clear `DIRTY_MEMORY_VGA` bits for `[ram_start, ram_start + len)`
+ * using a caller-hoisted `DirtyMemoryBlocks *` under `RCU_READ_LOCK_GUARD()`.
+ */
+static void pvg_vulkan_dirty_clear_vga_blocks(DirtyMemoryBlocks *blocks,
+                                              ram_addr_t ram_start,
+                                              uint64_t len, int target_bits,
+                                              uint64_t target_size)
 {
-    PVGVgpuDirtySlice *slices;
-    g_autoptr(GArray) written = NULL;
-    g_autoptr(GArray) hit = NULL;
-    GHashTableIter it;
-    gpointer key, val;
-    int n, i;
-    guint w;
+    unsigned long page, end;
 
-    if (!d) {
+    if (!blocks || len == 0) {
         return;
     }
+    page = (unsigned long)(ram_start >> target_bits);
+    end = (unsigned long)(QEMU_ALIGN_UP(ram_start + len, target_size) >>
+                          target_bits);
+
+    while (page < end) {
+        unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+        unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
+        unsigned long chunk =
+            MIN(end - page, DIRTY_MEMORY_BLOCK_SIZE - offset);
+
+        bitmap_test_and_clear_atomic(blocks->blocks[idx], offset, chunk);
+        page += chunk;
+    }
+}
+
+static bool pvg_vulkan_dirty_harvest_common(PVGVgpuDirty *d, bool with_bql,
+                                            bool force)
+{
+    FlatView *fv = NULL;
+    PVGVgpuDirtySlice *slices;
+    g_autoptr(GArray) written = NULL;
+    g_autoptr(GArray) all_hits = NULL;
+    g_autoptr(GArray) evals = NULL;
+    g_autoptr(GArray) coalesced = NULL;
+    g_autoptr(GArray) kvm_ranges = NULL;
+    GHashTableIter it;
+    gpointer key, val;
+    uint64_t this_harvest;
+    uint64_t host_page;
+    uint64_t target_size;
+    int target_bits;
+    bool any_needs_log = false;
+    bool clear_ok = true;
+    bool use_kvm_batch;
+    int n, i;
+    guint w, e, c;
+
+    if (!d) {
+        return false;
+    }
+    if (!with_bql) {
+        /*
+         * Off-BQL harvesting is safe ONLY on KVM bitmap mode without dirty
+         * ring (`kvm_sync_dirty_log_bql_free` / `kvm_clear_dirty_log_bql_free`
+         * use only `kvm_slots_lock()` + RCU). HVF's dirty-page fault handler
+         * splits `memory_region_set_dirty` and `hvf_unprotect_dirty_range`
+         * under BQL, so an off-BQL clear can race between them and leave a
+         * page RW with dirty bit 0; HVF and all other accelerators fail closed.
+         */
+        if (!kvm_enabled() || kvm_dirty_ring_enabled()) {
+            return false;
+        }
+    }
+
+    qemu_mutex_lock(&d->harvest_lock);
 
     qemu_mutex_lock(&d->lock);
-    if (g_hash_table_size(d->sets) == 0 || d->reads_since_harvest == 0) {
+    if (g_hash_table_size(d->sets) == 0 ||
+        (!force && d->reads_since_harvest == 0)) {
         qemu_mutex_unlock(&d->lock);
-        return;
+        qemu_mutex_unlock(&d->harvest_lock);
+        return true;
+    }
+    /*
+     * Advance `d->harvests` BEFORE Phase A so any set tracked concurrently
+     * during this harvest receives `arm_at = this_harvest + 1 > this_harvest`
+     * and cannot arm on a sync that ran before it existed.
+     *
+     * Clear `reads_since_harvest` BEFORE the sync so concurrent generation
+     * reads during the sync are not lost — and ONLY on non-forced (MMIO)
+     * harvests, so a forced off-BQL compute harvest never suppresses a pending
+     * BQL MMIO harvest that render witnesses depend on.
+     */
+    this_harvest = ++d->harvests;
+    if (!force) {
+        d->reads_since_harvest = 0;
     }
     qemu_mutex_unlock(&d->lock);
 
-    n = pvg_vulkan_dirty_ram_slices(d);
+    host_page = qemu_real_host_page_size();
+    target_bits = qemu_target_page_bits();
+    target_size = qemu_target_page_size();
+    use_kvm_batch = kvm_enabled() && !kvm_dirty_ring_enabled();
+
+    fv = pvg_vulkan_dirty_ram_slices(d, &n);
     slices = d->slices;
     /*
      * Whether this device was already recording writes to each range when the
-     * sync below ran. Answered once per range rather than per page: the page
-     * loop runs over every page of every tracked set, and a hash lookup there
-     * is the harvest's inner loop.
-     *
-     * A range that is not logged yet is one whose bits mean nothing, so its
-     * pages read as written below and it is queued for logging afterwards.
-     * Enabling is deferred past the clear pass because memory_region_set_log()
-     * is a MemoryRegion transaction that rebuilds the flat view, which would
-     * leave this slice table describing a view that no longer exists.
+     * sync below ran. `d->logged` is mutated only in Phase E under
+     * `d->harvest_lock` (and torn down after the drain thread joins).
      */
     for (i = 0; i < n; i++) {
         slices[i].logged = g_hash_table_contains(d->logged, slices[i].mr);
+        slices[i].hp_aligned =
+            QEMU_IS_ALIGNED(slices[i].gpa, host_page) &&
+            QEMU_IS_ALIGNED(slices[i].offset, host_page) &&
+            QEMU_IS_ALIGNED(slices[i].ram_addr, host_page);
     }
 
-    /* One sync for every logged region, then only reads. */
-    memory_global_dirty_log_sync(false);
-
-    written = g_array_new(FALSE, FALSE, sizeof(PVGVgpuDirtyWritten));
     /*
-     * Indices of the current set's written pages. Held across the generation
-     * update because the value to stamp them with is the generation this
-     * harvest produces, which is not known until every page has been read.
-     * Reused between sets so the harvest allocates once, not once per mapping.
+     * Phase A: pull hypervisor dirty bits into QEMU's DIRTY_MEMORY_VGA.
+     * Off-BQL uses KVM's BQL-free slot sync directly (never touches QEMU's
+     * non-RCU `memory_listeners` queue or invokes non-KVM listeners).
      */
-    hit = g_array_new(FALSE, FALSE, sizeof(size_t));
+    if (with_bql) {
+        memory_global_dirty_log_sync(false);
+    } else if (!kvm_sync_dirty_log_bql_free()) {
+        flatview_unref(fv);
+        qemu_mutex_unlock(&d->harvest_lock);
+        return false;
+    }
+
+    /*
+     * Phase B: evaluate every set eligible for `this_harvest` against
+     * `DIRTY_MEMORY_VGA` at host-page-aligned clear granularity, snapshotting
+     * hit indices without modifying `s->gen` / `s->page_gen` yet.
+     *
+     * Checking the exact host-page-aligned granule that Phase C will clear
+     * prevents sub-host-page asymmetry on 64 KiB hosts (where clearing one
+     * 16 KiB guest page clears its enclosing 64 KiB host page in
+     * `DIRTY_MEMORY_VGA`). Slices whose base/offset/ram_addr are not
+     * host-page-aligned (or whose tail stops short of a host-page boundary)
+     * fail closed: reported dirty and never passed to Phase C clear.
+     */
+    written = g_array_new(FALSE, FALSE, sizeof(PVGVgpuDirtyWritten));
+    all_hits = g_array_new(FALSE, FALSE, sizeof(size_t));
+    evals = g_array_new(FALSE, FALSE, sizeof(PVGVgpuDirtyEval));
+
     qemu_mutex_lock(&d->lock);
-    d->harvests++;
-    d->reads_since_harvest = 0;
-    g_hash_table_iter_init(&it, d->sets);
-    while (g_hash_table_iter_next(&it, &key, &val)) {
-        PVGVgpuDirtySet *s = val;
-        bool any = false;
-        bool unlogged = false;
-        size_t p;
+    WITH_RCU_READ_LOCK_GUARD() {
+        const DirtyMemoryBlocks *blocks =
+            qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_VGA]);
 
-        g_array_set_size(hit, 0);
-        for (p = 0; p < s->count; p++) {
-            uint64_t gpa = s->pages[p];
-            int si = pvg_vulkan_dirty_slice_of(slices, n, gpa);
+        g_hash_table_iter_init(&it, d->sets);
+        while (g_hash_table_iter_next(&it, &key, &val)) {
+            PVGVgpuDirtySet *s = val;
+            PVGVgpuDirtyEval ev;
+            int last_si = -1;
+            int last_check_si = -1;
+            uint64_t last_check_start = 0;
+            uint64_t last_check_end = 0;
+            bool last_check_dirty = false;
+            size_t p;
 
-            /*
-             * Not guest RAM this device can read a bitmap for, or RAM whose
-             * writes this device was not yet recording when the sync ran.
-             * Both mean the host cannot say the page is unwritten, and that
-             * reads as written — per page as well as for the set, so a
-             * per-page reader is no less conservative than the generation is.
-             */
-            if (si < 0) {
-                any = true;
-                g_array_append_val(hit, p);
+            /* Concurrently tracked after Phase A began; wait for next sync. */
+            if (s->arm_at > this_harvest) {
                 continue;
             }
-            if (!slices[si].logged) {
-                slices[si].needs_log = true;
-                unlogged = true;
-                any = true;
-                g_array_append_val(hit, p);
-                continue;
-            }
-            if (pvg_vulkan_dirty_page_written(&slices[si], gpa, s->page_size)) {
-                PVGVgpuDirtyWritten rec = { gpa, s->page_size };
 
-                any = true;
-                g_array_append_val(hit, p);
-                /* Recorded for the clear pass, which must not run until every
-                 * set has read the bit — otherwise the first set harvested
-                 * would consume the report of every set sharing the page. */
-                g_array_append_val(written, rec);
-            }
-        }
-        /*
-         * Some page of this set sits in a region whose writes this device was
-         * not yet recording when the sync above ran, so writes older than it
-         * were never recorded and their absence is not evidence. Wait for a
-         * harvest that covered every page.
-         *
-         * This is what lets `pvg_vulkan_dirty_track` arm at +1 instead of +2.
-         * The +2 was paying for this case on every set; this pays for it on the
-         * sets it applies to, which after the first surface of a boot is none.
-         * The test is `s->gen == 0` — never armed — because an already armed set
-         * must not be sent back through its startup window: its pages read as
-         * written above, which is the conservative answer and needs no help.
-         */
-        if (s->gen == 0 && unlogged) {
-            s->arm_at = d->harvests + 1;
-        }
-        if (d->harvests < s->arm_at) {
-            /* Startup window: an absence of reports says nothing about the
-             * guest yet, so the generation stays unreadable. */
-            s->gen = 0;
-        } else if (s->gen == 0) {
-            s->gen = 1;
-        } else if (any) {
-            s->gen++;
-        }
-        /*
-         * Stamp after the generation, and only once it is readable. A page
-         * stamped during the startup window would carry a generation no reader
-         * can have recorded, and would then read as written forever.
-         */
-        if (s->gen != 0) {
-            guint h;
+            ev.token = *(const uint64_t *)key;
+            ev.hit_start = all_hits->len;
+            ev.hit_len = 0;
+            ev.any = false;
+            ev.unlogged = false;
 
-            for (h = 0; h < hit->len; h++) {
-                s->page_gen[g_array_index(hit, size_t, h)] = s->gen;
+            for (p = 0; p < s->count; p++) {
+                uint64_t gpa = s->pages[p];
+                int si = (last_si >= 0 && gpa >= slices[last_si].gpa &&
+                          gpa - slices[last_si].gpa < slices[last_si].len)
+                         ? last_si
+                         : pvg_vulkan_dirty_slice_of(slices, n, gpa);
+                last_si = si;
+
+                /*
+                 * Not guest RAM this device can read a bitmap for, a guest
+                 * page straddling a slice boundary, or RAM whose writes this
+                 * device was not yet recording when Phase A ran. Fail closed:
+                 * mark written per page and for the set.
+                 */
+                if (si < 0 ||
+                    s->page_size > slices[si].len - (gpa - slices[si].gpa)) {
+                    ev.any = true;
+                    g_array_append_val(all_hits, p);
+                    continue;
+                }
+                if (!slices[si].logged) {
+                    slices[si].needs_log = true;
+                    any_needs_log = true;
+                    ev.unlogged = true;
+                    ev.any = true;
+                    g_array_append_val(all_hits, p);
+                    continue;
+                }
+
+                uint64_t rel_start = gpa - slices[si].gpa;
+                uint64_t rel_end = rel_start + s->page_size;
+                uint64_t check_start = QEMU_ALIGN_DOWN(rel_start, host_page);
+                uint64_t check_end = QEMU_ALIGN_UP(rel_end, host_page);
+                bool dirty;
+
+                /*
+                 * Sub-host-page-aligned RAM FlatRange or tail shorter than one
+                 * host page: fail closed (report dirty without clearing) so
+                 * neither Phase B nor KVM_CLEAR_DIRTY_LOG can check/truncate a
+                 * misaligned host-page span.
+                 */
+                if (!slices[si].hp_aligned || check_end > slices[si].len) {
+                    ev.any = true;
+                    g_array_append_val(all_hits, p);
+                    continue;
+                }
+
+                if (si == last_check_si && check_start == last_check_start &&
+                    check_end == last_check_end) {
+                    dirty = last_check_dirty;
+                } else {
+                    dirty = pvg_vulkan_dirty_range_written(
+                        blocks, slices[si].ram_addr + check_start,
+                        check_end - check_start, target_bits, target_size);
+                    last_check_si = si;
+                    last_check_start = check_start;
+                    last_check_end = check_end;
+                    last_check_dirty = dirty;
+                    if (dirty) {
+                        PVGVgpuDirtyWritten rec = {
+                            si,
+                            slices[si].gpa + check_start,
+                            check_end - check_start,
+                        };
+
+                        /* Recorded once per unique dirty host-page span in
+                         * this set for Phase C, which runs after every set has
+                         * read the bitmap and before Phase D publishes gens. */
+                        g_array_append_val(written, rec);
+                    }
+                }
+
+                if (dirty) {
+                    ev.any = true;
+                    g_array_append_val(all_hits, p);
+                }
             }
+            ev.hit_len = all_hits->len - ev.hit_start;
+            g_array_append_val(evals, ev);
         }
     }
     qemu_mutex_unlock(&d->lock);
 
     /*
-     * Clear only the pages that came back written. Clearing re-protects, so
-     * clearing the whole tracked window would make every page the guest has
-     * mapped refault after every harvest; clearing what was written costs
-     * exactly one refault per page the guest writes again, which is the work
-     * the report is worth.
+     * Phase C: clear only the pages that came back written and re-arm stage-2
+     * write protection (`KVM_CLEAR_DIRTY_LOG` + remote TLB flush under
+     * `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2`). Every entry in `written` comes
+     * from a host-page-aligned slice with `aligned_end <= slices[si].len`.
      *
-     * Exactly-adjacent pages merge into one call because each call is a
-     * hypervisor round trip. Nothing is widened: a merged range covers only
-     * pages that were themselves written.
+     * MUST complete BEFORE Phase D publishes new `s->gen` / `s->page_gen`:
+     * under manual dirty-log protection, Phase A leaves dirty pages writable in
+     * stage-2. Publishing `s->gen` before Phase C would let a reader latch the
+     * new generation and gather old bytes W1 while a guest vCPU writes W2 into
+     * the still-writable page — after which Phase C would clear the dirty bit
+     * and permanently swallow W2.
      */
-    g_array_sort(written, pvg_vulkan_dirty_cmp_written);
-    w = 0;
-    while (w < written->len) {
-        PVGVgpuDirtyWritten first = g_array_index(written, PVGVgpuDirtyWritten, w);
-        int si = pvg_vulkan_dirty_slice_of(slices, n, first.gpa);
-        uint64_t end = first.gpa + first.page_size;
+    if (written->len > 0) {
+        if (written->len > 1) {
+            g_array_sort(written, pvg_vulkan_dirty_cmp_written);
+        }
+        coalesced = g_array_new(FALSE, FALSE, sizeof(PVGVgpuDirtyCoalesced));
+        if (use_kvm_batch) {
+            kvm_ranges = g_array_new(FALSE, FALSE, sizeof(KVMDirtyClearRange));
+        }
 
-        while (w + 1 < written->len) {
-            PVGVgpuDirtyWritten next =
-                g_array_index(written, PVGVgpuDirtyWritten, w + 1);
+        w = 0;
+        while (w < written->len) {
+            PVGVgpuDirtyWritten first =
+                g_array_index(written, PVGVgpuDirtyWritten, w);
+            int si = first.slice_idx;
+            uint64_t rel_start, rel_end, aligned_start, aligned_end;
 
-            if (next.gpa + next.page_size <= end) {
-                /* Same page recorded by a second set, or a smaller page
-                 * already inside the run. */
+            if (si < 0 || si >= n) {
                 w++;
                 continue;
             }
-            if (next.gpa != end ||
-                pvg_vulkan_dirty_slice_of(slices, n, next.gpa) != si) {
-                break;
+            rel_start = first.gpa - slices[si].gpa;
+            rel_end = rel_start + first.page_size;
+            aligned_start = QEMU_ALIGN_DOWN(rel_start, host_page);
+            aligned_end = QEMU_ALIGN_UP(rel_end, host_page);
+
+            while (w + 1 < written->len) {
+                PVGVgpuDirtyWritten next =
+                    g_array_index(written, PVGVgpuDirtyWritten, w + 1);
+                uint64_t next_rel_start, next_rel_end;
+                uint64_t next_aligned_start, next_aligned_end;
+
+                if (next.slice_idx != si) {
+                    break;
+                }
+                next_rel_start = next.gpa - slices[si].gpa;
+                next_rel_end = next_rel_start + next.page_size;
+                next_aligned_start = QEMU_ALIGN_DOWN(next_rel_start, host_page);
+                next_aligned_end = QEMU_ALIGN_UP(next_rel_end, host_page);
+                if (next_aligned_start > aligned_end) {
+                    break;
+                }
+                if (next_aligned_end > aligned_end) {
+                    aligned_end = next_aligned_end;
+                }
+                w++;
             }
-            end = next.gpa + next.page_size;
+            if (aligned_end > aligned_start && aligned_end <= slices[si].len) {
+                uint64_t clear_len = aligned_end - aligned_start;
+                PVGVgpuDirtyCoalesced rec = {
+                    .slice_idx = si,
+                    .aligned_start = aligned_start,
+                    .ram_start = slices[si].ram_addr + aligned_start,
+                    .len = clear_len,
+                };
+
+                g_array_append_val(coalesced, rec);
+                if (use_kvm_batch) {
+                    KVMDirtyClearRange kr = {
+                        .start = slices[si].gpa + aligned_start,
+                        .size = clear_len,
+                    };
+
+                    g_array_append_val(kvm_ranges, kr);
+                }
+            }
             w++;
         }
-        if (si >= 0) {
-            uint64_t host_page = qemu_real_host_page_size();
-            uint64_t rel_start = first.gpa - slices[si].gpa;
-            uint64_t rel_end = end - slices[si].gpa;
-            uint64_t aligned_start = QEMU_ALIGN_DOWN(rel_start, host_page);
-            uint64_t aligned_end = MIN(slices[si].len,
-                                       QEMU_ALIGN_UP(rel_end, host_page));
 
-            if (aligned_end > aligned_start) {
+        if (use_kvm_batch && coalesced->len > 0) {
+            bool vga_cleared = false;
+
+            /*
+             * Clear DIRTY_MEMORY_VGA for all coalesced runs under ONE RCU read
+             * lock, then submit ONE batched KVM_CLEAR_DIRTY_LOG ioctl per KVM
+             * memslot (eliminating the per-run ioctl + remote TLB shootdown
+             * storm on physically scattered buffers).
+             */
+            WITH_RCU_READ_LOCK_GUARD() {
+                DirtyMemoryBlocks *blocks =
+                    qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_VGA]);
+
+                if (blocks) {
+                    for (c = 0; c < coalesced->len; c++) {
+                        const PVGVgpuDirtyCoalesced *r =
+                            &g_array_index(coalesced, PVGVgpuDirtyCoalesced, c);
+
+                        pvg_vulkan_dirty_clear_vga_blocks(
+                            blocks, r->ram_start, r->len, target_bits,
+                            target_size);
+                    }
+                    vga_cleared = true;
+                }
+            }
+
+            if (!vga_cleared) {
+                if (!with_bql) {
+                    clear_ok = false;
+                }
+            } else if (!kvm_clear_dirty_log_ranges_bql_free(
+                           (const KVMDirtyClearRange *)kvm_ranges->data,
+                           kvm_ranges->len)) {
+                /*
+                 * Roll back DIRTY_MEMORY_VGA for every coalesced run so no
+                 * dirty report is lost. On BQL harvests fall back to per-run
+                 * memory_region_reset_dirty(); off-BQL fails closed and skips
+                 * Phase D.
+                 */
+                for (c = 0; c < coalesced->len; c++) {
+                    const PVGVgpuDirtyCoalesced *r =
+                        &g_array_index(coalesced, PVGVgpuDirtyCoalesced, c);
+
+                    physical_memory_set_dirty_range(r->ram_start, r->len,
+                                                    1 << DIRTY_MEMORY_VGA);
+                }
+                if (with_bql) {
+                    for (c = 0; c < coalesced->len; c++) {
+                        const PVGVgpuDirtyCoalesced *r =
+                            &g_array_index(coalesced, PVGVgpuDirtyCoalesced, c);
+
+                        memory_region_reset_dirty(
+                            slices[r->slice_idx].mr,
+                            slices[r->slice_idx].offset + r->aligned_start,
+                            r->len, DIRTY_MEMORY_VGA);
+                    }
+                } else {
+                    clear_ok = false;
+                }
+            }
+        } else if (with_bql) {
+            for (c = 0; c < coalesced->len; c++) {
+                const PVGVgpuDirtyCoalesced *r =
+                    &g_array_index(coalesced, PVGVgpuDirtyCoalesced, c);
+
                 memory_region_reset_dirty(
-                    slices[si].mr, slices[si].offset + aligned_start,
-                    aligned_end - aligned_start, DIRTY_MEMORY_VGA);
+                    slices[r->slice_idx].mr,
+                    slices[r->slice_idx].offset + r->aligned_start,
+                    r->len, DIRTY_MEMORY_VGA);
             }
         }
-        w++;
+    }
+
+    if (!clear_ok) {
+        if (any_needs_log) {
+            qemu_mutex_lock(&d->lock);
+            d->reads_since_harvest++;
+            qemu_mutex_unlock(&d->lock);
+        }
+        flatview_unref(fv);
+        qemu_mutex_unlock(&d->harvest_lock);
+        return false;
     }
 
     /*
-     * Start recording writes to every region a tracked page resolved into and
-     * that was not being recorded for the sync above. Last, because this is a
-     * MemoryRegion transaction: it rebuilds the flat view, and the slice table
-     * every pass above it describes the old one.
-     *
-     * Nothing is missed by the delay. Every page in such a region already read
-     * as written — which is what a region with no recorded history has to say —
-     * and no set whose pages were among them armed on this harvest.
+     * Phase D: publish generations and per-page stamps now that every dirty
+     * page has been cleared and write-protected in stage-2. Sets untracked
+     * concurrently between Phase B and Phase D are simply skipped on lookup.
      */
-    for (i = 0; i < n; i++) {
-        if (!slices[i].needs_log) {
+    qemu_mutex_lock(&d->lock);
+    for (e = 0; e < evals->len; e++) {
+        const PVGVgpuDirtyEval *ev =
+            &g_array_index(evals, PVGVgpuDirtyEval, e);
+        PVGVgpuDirtySet *s = g_hash_table_lookup(d->sets, &ev->token);
+
+        if (!s) {
             continue;
         }
-        /*
-         * One MemoryRegion can supply several ranges — on x86 q35 guest RAM is
-         * one region aliased below and above the PCI hole — so the insert is
-         * what decides, not the flag. g_hash_table_add() reports whether the
-         * key was new, which keeps the reference this table owns at one per
-         * region however many of its ranges asked.
-         */
-        if (g_hash_table_add(d->logged, slices[i].mr)) {
-            memory_region_ref(slices[i].mr);
-            memory_region_set_log(slices[i].mr, true, DIRTY_MEMORY_VGA);
+        if (s->gen == 0 && ev->unlogged) {
+            s->arm_at = this_harvest + 1;
+        }
+        if (this_harvest < s->arm_at) {
+            s->gen = 0;
+        } else if (s->gen == 0) {
+            s->gen = 1;
+        } else if (ev->any) {
+            s->gen++;
+        }
+        if (s->gen != 0) {
+            guint h;
+
+            for (h = 0; h < ev->hit_len; h++) {
+                s->page_gen[g_array_index(all_hits, size_t,
+                                          ev->hit_start + h)] = s->gen;
+            }
         }
     }
+    /*
+     * An off-BQL harvest cannot run `memory_region_set_log`; bump
+     * `reads_since_harvest` when any slice still needs logging so the very next
+     * BQL MMIO harvest enters Phase E and enables `DIRTY_MEMORY_VGA`.
+     */
+    if (any_needs_log && !with_bql) {
+        d->reads_since_harvest++;
+    }
+    qemu_mutex_unlock(&d->lock);
+
+    /*
+     * Phase E (BQL only): start recording writes to every region a tracked page
+     * resolved into and that was not being recorded for Phase A. Last, because
+     * `memory_region_set_log` is a MemoryRegion transaction that rebuilds the
+     * flat view.
+     */
+    if (with_bql) {
+        for (i = 0; i < n; i++) {
+            if (!slices[i].needs_log) {
+                continue;
+            }
+            if (g_hash_table_add(d->logged, slices[i].mr)) {
+                memory_region_ref(slices[i].mr);
+                memory_region_set_log(slices[i].mr, true, DIRTY_MEMORY_VGA);
+            }
+        }
+    }
+
+    flatview_unref(fv);
+
+    qemu_mutex_unlock(&d->harvest_lock);
+    return true;
+}
+
+void pvg_vulkan_dirty_harvest(PVGVgpuDirty *d)
+{
+    (void)pvg_vulkan_dirty_harvest_common(d, true, false);
+}
+
+bool pvg_vulkan_dirty_harvest_sync(PVGVgpuDirty *d)
+{
+    return pvg_vulkan_dirty_harvest_common(d, false, true);
 }

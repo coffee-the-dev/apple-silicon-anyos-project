@@ -1,0 +1,24 @@
+#version 450
+// Vectorized 16-byte (`uvec4`) gather/scatter kernel for 16-byte-aligned runs
+// (including all 16 KiB guest page runs). Keeps 4x fewer load/store instructions
+// and full 128-bit coalesced memory transactions compared to scalar 32-bit `uint`.
+//
+// One workgroup per run; each thread strides its run in 16-byte `uvec4` lanes.
+// Non-16-byte-aligned runs fall back to `guest_scatter.comp` (4-byte `uint`).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer Src  { uvec4 src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst  { uvec4 dst[]; };
+// x = first uvec4 in `src`, y = first uvec4 in `dst`, z = uvec4 count, w = unused.
+layout(std430, set = 0, binding = 2) readonly  buffer Runs { uvec4 runs[]; };
+
+layout(push_constant) uniform Push { uint run_count; } pc;
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.run_count) { return; }
+    uvec4 run = runs[r];
+    for (uint i = gl_LocalInvocationID.x; i < run.z; i += gl_WorkGroupSize.x) {
+        dst[run.y + i] = src[run.x + i];
+    }
+}

@@ -94,6 +94,9 @@ impl ResourcePools {
             staging_live: Vec::new(),
             gather_free: HashMap::new(),
             gather_live: Vec::new(),
+            compute_buffer_cache: HashMap::new(),
+            compute_buffer_cache_bytes: 0,
+            compute_segment_writes_pending: false,
             cb_bound_buffers: std::collections::HashMap::new(),
             cb_graphics: super::CbGraphicsState::default(),
             staging_hits: 0,
@@ -143,6 +146,7 @@ impl ResourcePools {
             cur: 0,
             in_flight: 0,
             graveyard: Vec::new(),
+            cur_entry_disposals: Vec::new(),
             target_free: FreePool::new(TARGET_FREE_CAP_PER_KEY, TARGET_FREE_CAP_TOTAL),
             open_batch: None,
             last_pass: None,
@@ -437,6 +441,115 @@ impl ResourcePools {
     /// reclaim selects on. Terminal destroy
     /// via `dispose(Image)`; in-flight-safe (deferred until the referencing CB
     /// retires). Returns the count trimmed, reflected in the `st_res` census.
+    pub(crate) unsafe fn dispose_cached_scatter_plan(
+        &mut self,
+        device: &ash::Device,
+        plan: CachedScatterPlan,
+    ) {
+        self.dispose(device, DeferredHandle::Buffer(plan.runs_slot));
+    }
+
+    pub(crate) unsafe fn dispose_resident_compute_buffer(
+        &mut self,
+        device: &ash::Device,
+        entry: ResidentComputeBuffer,
+    ) {
+        self.dispose(device, DeferredHandle::Buffer(entry.slot));
+        if let Some(plan) = entry.gather_plan {
+            self.dispose_cached_scatter_plan(device, plan);
+        }
+        if let Some(plan) = entry.full_scatter_plan {
+            self.dispose_cached_scatter_plan(device, plan);
+        }
+        if let Some((_, plan)) = entry.partial_scatter_plan {
+            self.dispose_cached_scatter_plan(device, plan);
+        }
+    }
+
+    /// Park a displaced [`CachedScatterPlan`] for disposal AFTER `self.cur` is
+    /// registered in `open_slot_mask()` by [`Self::finish_entry_async`].
+    pub(crate) fn defer_dispose_cached_scatter_plan(&mut self, plan: CachedScatterPlan) {
+        self.cur_entry_disposals
+            .push(DeferredHandle::Buffer(plan.runs_slot));
+    }
+
+    /// Park a displaced [`ResidentComputeBuffer`] for disposal AFTER `self.cur`
+    /// is registered in `open_slot_mask()` by [`Self::finish_entry_async`].
+    pub(crate) fn defer_dispose_resident_compute_buffer(&mut self, entry: ResidentComputeBuffer) {
+        self.cur_entry_disposals
+            .push(DeferredHandle::Buffer(entry.slot));
+        if let Some(plan) = entry.gather_plan {
+            self.defer_dispose_cached_scatter_plan(plan);
+        }
+        if let Some(plan) = entry.full_scatter_plan {
+            self.defer_dispose_cached_scatter_plan(plan);
+        }
+        if let Some((_, plan)) = entry.partial_scatter_plan {
+            self.defer_dispose_cached_scatter_plan(plan);
+        }
+    }
+
+    /// Forward all handles parked during `self.cur`'s recording into
+    /// [`Self::dispose`]. Safe once `self.cur` is either parked in `pending`
+    /// (`finish_entry_async`) or abandoned before submit (`force_loss`).
+    pub(crate) unsafe fn flush_cur_entry_disposals(&mut self, device: &ash::Device) {
+        let handles = std::mem::take(&mut self.cur_entry_disposals);
+        for handle in handles {
+            self.dispose(device, handle);
+        }
+    }
+
+    /// Remove and dispose a resident compute buffer (caller must flush first if
+    /// `dirty_ranges` is non-empty).
+    pub(crate) unsafe fn remove_and_dispose_compute_buffer(
+        &mut self,
+        device: &ash::Device,
+        resident_id: u64,
+    ) -> bool {
+        if let Some(entry) = self.compute_buffer_cache.remove(&resident_id) {
+            debug_assert!(
+                entry.dirty_ranges.is_empty(),
+                "evicting dirty resident compute buffer without flushing"
+            );
+            self.compute_buffer_cache_bytes =
+                self.compute_buffer_cache_bytes.saturating_sub(entry.span);
+            self.dispose_resident_compute_buffer(device, entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if any resident compute buffer holds unscattered GPU writes, or any
+    /// async writable dispatch in an active compute segment still owes a fence.
+    pub(crate) fn has_dirty_compute_buffers(&self) -> bool {
+        self.compute_segment_writes_pending
+            || self
+                .compute_buffer_cache
+                .values()
+                .any(|e| !e.dirty_ranges.is_empty())
+    }
+
+    unsafe fn trim_aged_compute_buffers(
+        &mut self,
+        device: &ash::Device,
+        cutoff: u64,
+        max: usize,
+    ) -> usize {
+        let victims: Vec<u64> = self
+            .compute_buffer_cache
+            .iter()
+            .filter(|(_, e)| e.dirty_ranges.is_empty() && e.last_touch_ms <= cutoff)
+            .take(max)
+            .map(|(&id, _)| id)
+            .collect();
+        let trimmed = victims.len();
+        for id in victims {
+            self.remove_and_dispose_compute_buffer(device, id);
+        }
+        trimmed
+    }
+
     unsafe fn trim_aged_compute_storage(
         &mut self,
         device: &ash::Device,
@@ -597,6 +710,9 @@ impl ResourcePools {
         // LRU eviction that never comes on a static desktop; the same age cutoff
         // frees them once idle without touching an actively-dispatched resident.
         self.trim_aged_compute_storage(&ctx.device, sampled_cutoff, IDLE_RECYCLE_TRIM_PER_PASS);
+        // …and clean resident compute buffers that have gone idle (never trims
+        // entries with unscattered `dirty_ranges`).
+        self.trim_aged_compute_buffers(&ctx.device, sampled_cutoff, IDLE_RECYCLE_TRIM_PER_PASS);
         // The image slab's empty blocks are released by `trim_recycle_pools`
         // above, next to the buffer slab's and under the same settled gate —
         // one policy, one call site, so the two cannot drift apart again.
@@ -1466,6 +1582,10 @@ impl ResourcePools {
         );
         self.slots[self.cur].pending = Some(cleanup);
         self.in_flight += 1;
+        // Now that `self.cur` is in `open_slot_mask()`, forward any buffers or
+        // cached plans displaced during this entry's recording into the
+        // graveyard so they cannot be freed before `self.cur`'s fence retires.
+        self.flush_cur_entry_disposals(device);
         self.admit_recorded_sampled(device, admissions);
     }
 
@@ -2217,13 +2337,32 @@ impl ResourcePools {
             let bucket = Self::bucket(slot.size);
             self.staging_free.entry(bucket).or_default().push(slot);
         }
+        let mut saw_oversized_gather = false;
         for slot in pending.gather.drain(..) {
-            let bucket = Self::bucket(slot.size);
-            self.gather_free.entry(bucket).or_default().push(slot);
+            if slot.size > Self::OVERSIZED_SLOT_THRESHOLD {
+                saw_oversized_gather = true;
+            }
+            self.gather_free.entry(slot.size).or_default().push(slot);
         }
+        if saw_oversized_gather {
+            let cap = self.gather_oversized_free_cap();
+            Self::trim_oversized_free_pool(device, &mut self.slabs, &mut self.gather_free, 0, cap);
+        }
+        let mut saw_oversized_readback = false;
         for slot in pending.readback.drain(..) {
-            let bucket = Self::bucket(slot.size);
-            self.readback_free.entry(bucket).or_default().push(slot);
+            if slot.size > Self::OVERSIZED_SLOT_THRESHOLD {
+                saw_oversized_readback = true;
+            }
+            self.readback_free.entry(slot.size).or_default().push(slot);
+        }
+        if saw_oversized_readback {
+            Self::trim_oversized_free_pool(
+                device,
+                &mut self.slabs,
+                &mut self.readback_free,
+                0,
+                Self::READBACK_OVERSIZED_FREE_CAP,
+            );
         }
         for slot in pending.sampled.drain(..) {
             // Respect the same global + per-key cap as the eviction-recycle path
@@ -2268,6 +2407,131 @@ impl ResourcePools {
             }
         }
         b
+    }
+
+    /// Bucket size for dedicated-capable pools (`gather` and `readback_extra`).
+    ///
+    /// Up to 16 MiB (`BUFFER_SLAB_SIZE`) this uses the same power-of-two
+    /// buckets so small allocations share the buffer slab with a high hit rate.
+    /// Above 16 MiB — where every allocation is a dedicated `VkDeviceMemory` —
+    /// rounding to 16 MiB multiples instead of powers of two avoids wasting up
+    /// to ~450 MiB per large compute buffer (e.g. 566 MiB → 576 MiB instead of
+    /// 1024 MiB).
+    pub(super) fn oversized_bucket(size: u64) -> u64 {
+        const THRESHOLD: u64 = 16 << 20;
+        const STEP: u64 = 16 << 20;
+        if size <= THRESHOLD {
+            Self::bucket(size)
+        } else {
+            size.div_ceil(STEP).saturating_mul(STEP)
+        }
+    }
+
+    const OVERSIZED_SLOT_THRESHOLD: u64 = 16 << 20;
+    const READBACK_OVERSIZED_FREE_CAP: u64 = 512 << 20;
+    /// Combined device-local ceiling across `compute_buffer_cache` resident
+    /// slots and oversized (`> 16 MiB`) `gather_free` slots (2.75 GiB).
+    /// Prevents uncoordinated residency + free-pool hoarding from exceeding
+    /// unified-memory pod budgets (e.g. 12 GiB guest RAM in an 18 GiB pod).
+    const GATHER_OVERSIZED_COMBINED_CAP: u64 = 2816 << 20;
+    /// Maximum oversized `gather_free` retention even when `compute_buffer_cache`
+    /// is empty (1.25 GiB): holds a transient `1,136 + 32 MiB` pair without
+    /// thrashing while capping peak idle free memory.
+    const GATHER_OVERSIZED_FREE_MAX: u64 = 1280 << 20;
+
+    fn resident_compute_slot_bytes(&self) -> u64 {
+        self.compute_buffer_cache
+            .values()
+            .map(|e| e.slot.size)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn gather_oversized_free_cap(&self) -> u64 {
+        Self::GATHER_OVERSIZED_COMBINED_CAP
+            .saturating_sub(self.resident_compute_slot_bytes())
+            .min(Self::GATHER_OVERSIZED_FREE_MAX)
+    }
+
+    /// Pop a free slot matching `size` from `pool`: exact bucket match first,
+    /// and for oversized (> 16 MiB) transient requests also allow reusing the
+    /// smallest free slot within `[size ..= size + size / 2]` so size steps
+    /// (e.g. 566 MiB → 400 MiB) reuse an existing allocation instead of
+    /// allocating a second multi-hundred-MiB block.
+    fn pop_matching_slot(pool: &mut HashMap<u64, Vec<BufferSlot>>, size: u64) -> Option<BufferSlot> {
+        let bucket = Self::oversized_bucket(size.max(4));
+        if let Some(slot) = pool.get_mut(&bucket).and_then(Vec::pop) {
+            return Some(slot);
+        }
+        if size <= Self::OVERSIZED_SLOT_THRESHOLD {
+            return None;
+        }
+        let max_reuse = size.saturating_add(size / 2);
+        let best_key = pool
+            .iter()
+            .filter(|(&k, list)| k >= size && k <= max_reuse && !list.is_empty())
+            .map(|(&k, _)| k)
+            .min()?;
+        pool.get_mut(&best_key)?.pop()
+    }
+
+    /// Pop a free slot for a long-lived resident entry (`acquire_guest_gather_owned`):
+    /// require an exact `oversized_bucket(size)` match so resident entries cannot
+    /// silently amplify physical VRAM by up to 1.5× over `COMPUTE_RESIDENT_BUDGET_BYTES`.
+    fn pop_owned_matching_slot(
+        pool: &mut HashMap<u64, Vec<BufferSlot>>,
+        size: u64,
+    ) -> Option<BufferSlot> {
+        let bucket = Self::oversized_bucket(size.max(4));
+        pool.get_mut(&bucket).and_then(Vec::pop)
+    }
+
+    /// Pop largest surplus oversized (> 16 MiB) slots from `pool` until
+    /// `retained + incoming <= cap` (or no oversized slots remain).
+    fn pop_oversized_trim_victims(
+        pool: &mut HashMap<u64, Vec<BufferSlot>>,
+        incoming: u64,
+        cap: u64,
+    ) -> Vec<BufferSlot> {
+        let mut victims = Vec::new();
+        loop {
+            let retained: u64 = pool
+                .iter()
+                .filter(|(&k, _)| k > Self::OVERSIZED_SLOT_THRESHOLD)
+                .map(|(&k, list)| k.saturating_mul(list.len() as u64))
+                .sum();
+            if retained == 0 || retained.saturating_add(incoming) <= cap {
+                break;
+            }
+            let Some(victim_key) = pool
+                .iter()
+                .filter(|(&k, list)| k > Self::OVERSIZED_SLOT_THRESHOLD && !list.is_empty())
+                .map(|(&k, _)| k)
+                .max()
+            else {
+                break;
+            };
+            if let Some(slot) = pool.get_mut(&victim_key).and_then(Vec::pop) {
+                victims.push(slot);
+            } else {
+                break;
+            }
+        }
+        victims
+    }
+
+    /// Release surplus unused oversized (> 16 MiB) slots from `pool` when
+    /// adding a new oversized allocation of `incoming` bytes would push
+    /// retained oversized free memory past `cap`.
+    unsafe fn trim_oversized_free_pool(
+        device: &ash::Device,
+        slabs: &mut buffer_slab::BufferSlabs,
+        pool: &mut HashMap<u64, Vec<BufferSlot>>,
+        incoming: u64,
+        cap: u64,
+    ) {
+        for slot in Self::pop_oversized_trim_victims(pool, incoming, cap) {
+            release_buffer_slot(device, slabs, slot);
+        }
     }
 
     fn note_staging_hit(&mut self) {
@@ -2355,13 +2619,39 @@ impl ResourcePools {
         usage: vk::BufferUsageFlags,
         counters: &EngineCounters,
     ) -> Result<BufferSlot, DrawError> {
+        self.acquire_staging_slot(ctx, size, usage, counters, true)
+    }
+
+    /// Acquire a `HOST_VISIBLE` buffer slot owned by the caller (NOT tracked in
+    /// `staging_live`), e.g. for a persistent cached scatter/gather `RunTable`.
+    /// Must be freed via `dispose(device, DeferredHandle::Buffer(slot))`.
+    pub(crate) unsafe fn acquire_staging_owned(
+        &mut self,
+        ctx: &DeviceContext,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        counters: &EngineCounters,
+    ) -> Result<BufferSlot, DrawError> {
+        self.acquire_staging_slot(ctx, size, usage, counters, false)
+    }
+
+    unsafe fn acquire_staging_slot(
+        &mut self,
+        ctx: &DeviceContext,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        counters: &EngineCounters,
+        track_live: bool,
+    ) -> Result<BufferSlot, DrawError> {
         let need = size.max(4);
         let bucket = Self::bucket(need);
         // Prefer exact-usage free slots in this bucket; usage is OR'd broadly so reuse is fine.
         if let Some(list) = self.staging_free.get_mut(&bucket) {
             if let Some(slot) = list.pop() {
                 self.note_staging_hit();
-                self.staging_live.push(slot);
+                if track_live {
+                    self.staging_live.push(slot);
+                }
                 return Ok(slot);
             }
         }
@@ -2431,7 +2721,9 @@ impl ResourcePools {
             // it is the readback slots that decide anything on it.
             cached: ctx.mapped_memory_kind(mt).cached,
         };
-        self.staging_live.push(slot);
+        if track_live {
+            self.staging_live.push(slot);
+        }
         self.note_staging_miss(bucket, miss_started.elapsed().as_micros() as u64);
         Ok(slot)
     }
@@ -2452,10 +2744,28 @@ impl ResourcePools {
     /// fence before returning — and that wait was removed when the rail learned
     /// to record the obligation instead. A grow then freed the buffer while a
     /// submitted copy was still reading it.
+    #[cfg(test)]
     fn take_free_gather(&mut self, bucket: u64) -> Option<BufferSlot> {
         let slot = self.gather_free.get_mut(&bucket)?.pop()?;
         self.gather_live.push(slot);
         Some(slot)
+    }
+
+    #[cfg(test)]
+    fn take_free_gather_for(&mut self, size: u64) -> Option<BufferSlot> {
+        let slot = Self::pop_matching_slot(&mut self.gather_free, size)?;
+        self.gather_live.push(slot);
+        Some(slot)
+    }
+
+    /// Return in-flight gather slots and scatter descriptor sets after a failed
+    /// or aborted recording (e.g. forced device loss).
+    pub(crate) fn recycle_gather(&mut self) {
+        let mut owed = std::mem::take(&mut self.scatter_dsets);
+        self.recycle_scatter_dsets(&mut owed);
+        for slot in self.gather_live.drain(..) {
+            self.gather_free.entry(slot.size).or_default().push(slot);
+        }
     }
 
     /// A DEVICE_LOCAL buffer of at least `size` bytes for the draw-time guest
@@ -2482,9 +2792,53 @@ impl ResourcePools {
         usage: vk::BufferUsageFlags,
         counters: &EngineCounters,
     ) -> Result<BufferSlot, DrawError> {
-        let bucket = Self::bucket(size.max(4));
-        if let Some(slot) = self.take_free_gather(bucket) {
+        self.acquire_guest_gather_slot(ctx, size, usage, counters, true)
+    }
+
+    /// Acquire a `DEVICE_LOCAL` compute buffer slot owned by the caller (NOT
+    /// pushed to `gather_live`), for long-lived residency in
+    /// `compute_buffer_cache`. Must be freed via
+    /// `dispose(device, DeferredHandle::Buffer(slot))`.
+    pub(crate) unsafe fn acquire_guest_gather_owned(
+        &mut self,
+        ctx: &DeviceContext,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        counters: &EngineCounters,
+    ) -> Result<BufferSlot, DrawError> {
+        self.acquire_guest_gather_slot(ctx, size, usage, counters, false)
+    }
+
+    unsafe fn acquire_guest_gather_slot(
+        &mut self,
+        ctx: &DeviceContext,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        counters: &EngineCounters,
+        track_live: bool,
+    ) -> Result<BufferSlot, DrawError> {
+        let need = size.max(4);
+        let popped = if track_live {
+            Self::pop_matching_slot(&mut self.gather_free, need)
+        } else {
+            Self::pop_owned_matching_slot(&mut self.gather_free, need)
+        };
+        if let Some(slot) = popped {
+            if track_live {
+                self.gather_live.push(slot);
+            }
             return Ok(slot);
+        }
+        let bucket = Self::oversized_bucket(need);
+        if bucket > Self::OVERSIZED_SLOT_THRESHOLD {
+            let cap = self.gather_oversized_free_cap();
+            Self::trim_oversized_free_pool(
+                &ctx.device,
+                &mut self.slabs,
+                &mut self.gather_free,
+                bucket,
+                cap,
+            );
         }
         let buffer = ctx
             .device
@@ -2537,7 +2891,9 @@ impl ResourcePools {
             coherent: false,
             cached: false,
         };
-        self.gather_live.push(slot);
+        if track_live {
+            self.gather_live.push(slot);
+        }
         Ok(slot)
     }
 
@@ -2667,28 +3023,30 @@ impl ResourcePools {
         runs: &[types::GuestRun],
         total_len: u64,
     ) -> Result<(), DrawError> {
-        let _slow = SlowStagingWrite::watch("guest_runs", total_len, runs.len());
-        let size = total_len.max(4);
+        self.write_staging_from_runs_range(ctx, slot, runs, total_len, 0, total_len)
+    }
+
+    /// Snapshot `[src_offset .. src_offset + len)` of guest-run spans (covering
+    /// `[0 .. total_len)`) directly into byte 0 of a mapped staging/readback slot.
+    pub(crate) unsafe fn write_staging_from_runs_range(
+        &self,
+        ctx: &DeviceContext,
+        slot: &BufferSlot,
+        runs: &[types::GuestRun],
+        total_len: u64,
+        src_offset: u64,
+        len: u64,
+    ) -> Result<(), DrawError> {
+        let _slow = SlowStagingWrite::watch("guest_runs", len, runs.len());
+        let size = len.max(4);
         let ptr = staging_write_ptr(ctx, slot, size)?;
-        let total = total_len as usize;
-        let mut off = 0usize;
+        let read_end = src_offset.saturating_add(len).min(total_len);
         unsafe {
-            for run in runs {
-                if off >= total {
-                    break;
-                }
-                let n = (run.len as usize).min(total - off);
-                // SAFETY: `host_ptr` is a stable RAMBlock alias from
-                // `HostOps::map_pages`, valid for the VM lifetime; `ptr` is the
-                // mapped staging span of `size >= total` bytes and `off + n <=
-                // total`, so the destination stays in bounds.
-                std::ptr::copy_nonoverlapping(run.host_ptr as *const u8, ptr.add(off), n);
-                off += n;
-            }
+            let copied = copy_runs_range_to_ptr(ptr, runs, total_len, src_offset, read_end);
             // Runs underfilled the span (short read) or the 4-byte minimum tail:
             // zero the remainder so the bind reads defined memory.
-            if off < size as usize {
-                std::ptr::write_bytes(ptr.add(off), 0, size as usize - off);
+            if copied < size as usize {
+                std::ptr::write_bytes(ptr.add(copied), 0, size as usize - copied);
             }
         }
         Ok(())
@@ -2791,9 +3149,15 @@ impl ResourcePools {
         // Non-coherent readback memory is still invalidated per read
         // (`read_back_slot`); a persistent mapping does not change what a read
         // owes, only how many times the mapping is established.
+        // Map the entire `VkDeviceMemory` (`WHOLE_SIZE`) so non-coherent
+        // `vkFlushMappedMemoryRanges`/`vkInvalidateMappedMemoryRanges` with
+        // `WHOLE_SIZE` always satisfy `VUID-VkMappedMemoryRange-size-01389`
+        // even when `req.size > bucket` (e.g. `bucket == 64` with
+        // `nonCoherentAtomSize > 64`). `slot.size` stays `bucket` so
+        // `slot_span_fits` keeps bounding reads and writes to the buffer size.
         let mapped = ctx
             .device
-            .map_memory(memory, 0, bucket, vk::MemoryMapFlags::empty())
+            .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
             .map_err(|e| {
                 ctx.device.destroy_buffer(buffer, None);
                 ctx.device.free_memory(memory, None);
@@ -2909,19 +3273,16 @@ impl ResourcePools {
                 continue;
             };
             let slot = self.readback_leased.remove(index).slot;
-            let bucket = Self::bucket(slot.size);
-            self.readback_free.entry(bucket).or_default().push(slot);
+            self.readback_free.entry(slot.size).or_default().push(slot);
         }
     }
 
     pub(crate) fn recycle_readback(&mut self) {
         if let Some(slot) = self.readback_live.take() {
-            let bucket = Self::bucket(slot.size);
-            self.readback_free.entry(bucket).or_default().push(slot);
+            self.readback_free.entry(slot.size).or_default().push(slot);
         }
         for slot in self.readback_multi_live.drain(..) {
-            let bucket = Self::bucket(slot.size);
-            self.readback_free.entry(bucket).or_default().push(slot);
+            self.readback_free.entry(slot.size).or_default().push(slot);
         }
     }
 
@@ -2932,12 +3293,20 @@ impl ResourcePools {
         size: u64,
         counters: &EngineCounters,
     ) -> Result<BufferSlot, DrawError> {
-        let bucket = Self::bucket(size.max(4));
-        if let Some(list) = self.readback_free.get_mut(&bucket) {
-            if let Some(slot) = list.pop() {
-                self.readback_multi_live.push(slot);
-                return Ok(slot);
-            }
+        let need = size.max(4);
+        if let Some(slot) = Self::pop_matching_slot(&mut self.readback_free, need) {
+            self.readback_multi_live.push(slot);
+            return Ok(slot);
+        }
+        let bucket = Self::oversized_bucket(need);
+        if bucket > Self::OVERSIZED_SLOT_THRESHOLD {
+            Self::trim_oversized_free_pool(
+                &ctx.device,
+                &mut self.slabs,
+                &mut self.readback_free,
+                bucket,
+                Self::READBACK_OVERSIZED_FREE_CAP,
+            );
         }
         let slot = Self::create_readback_buffer(
             ctx,
@@ -5547,6 +5916,117 @@ mod gather_slots_do_not_alias {
             !pools.gather_live.is_empty(),
             "and the live list is what keeps it alive until its fence retires"
         );
+    }
+
+    #[test]
+    fn oversized_bucket_uses_16mib_granularity_and_reuses_within_half_headroom() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(ResourcePools::oversized_bucket(16 * MIB), 16 * MIB);
+        assert_eq!(ResourcePools::oversized_bucket(400 * MIB), 400 * MIB);
+        assert_eq!(ResourcePools::oversized_bucket(566 * MIB), 576 * MIB);
+
+        let mut pools = ResourcePools::new();
+        pools
+            .gather_free
+            .insert(576 * MIB, vec![slot(99, 576 * MIB)]);
+        // 400 MiB * 1.5 = 600 MiB >= 576 MiB: reuses the existing 576 MiB slot.
+        let reused = pools
+            .take_free_gather_for(400 * MIB)
+            .expect("oversized free slot within 1.5x headroom must be reused");
+        assert_eq!(reused.buffer, vk::Buffer::from_raw(99));
+        assert_eq!(reused.size, 576 * MIB);
+
+        // 200 MiB * 1.5 = 300 MiB < 576 MiB: must not hoard a 2.8x oversized slot.
+        pools
+            .gather_free
+            .insert(576 * MIB, vec![slot(100, 576 * MIB)]);
+        assert!(pools.take_free_gather_for(200 * MIB).is_none());
+
+        // Owned resident pop (`acquire_guest_gather_owned`) requires an exact
+        // `oversized_bucket` match — must NOT pin a 1.5x oversized free slot.
+        assert!(ResourcePools::pop_owned_matching_slot(&mut pools.gather_free, 400 * MIB).is_none());
+        let exact = ResourcePools::pop_owned_matching_slot(&mut pools.gather_free, 566 * MIB)
+            .expect("exact 576 MiB bucket must match owned resident pop");
+        assert_eq!(exact.buffer, vk::Buffer::from_raw(100));
+        assert_eq!(exact.size, 576 * MIB);
+    }
+
+    #[test]
+    fn gather_oversized_free_cap_coordinates_with_resident_compute_buffer_cache() {
+        const MIB: u64 = 1 << 20;
+        let mut pools = ResourcePools::new();
+
+        // Empty resident cache: gather_free cap is bounded at GATHER_OVERSIZED_FREE_MAX
+        // (1,280 MiB), enough to retain a transient 1,136 + 32 MiB pair without thrashing.
+        assert_eq!(pools.gather_oversized_free_cap(), 1280 * MIB);
+        pools
+            .gather_free
+            .insert(1136 * MIB, vec![slot(1, 1136 * MIB)]);
+        pools
+            .gather_free
+            .insert(32 * MIB, vec![slot(2, 32 * MIB)]);
+        let cap = pools.gather_oversized_free_cap();
+        let victims = ResourcePools::pop_oversized_trim_victims(&mut pools.gather_free, 0, cap);
+        assert!(
+            victims.is_empty(),
+            "1,136 + 32 MiB must stay retained when resident cache is empty"
+        );
+
+        // Enroll 1,136 + 976 + 80 + 32 = 2,224 MiB of resident compute buffers:
+        // combined ceiling (2,816 MiB) leaves only 592 MiB for gather_free.
+        for (id, sz) in [(10, 1136 * MIB), (11, 976 * MIB), (12, 80 * MIB), (13, 32 * MIB)] {
+            pools.compute_buffer_cache.insert(
+                id,
+                super::ResidentComputeBuffer {
+                    slot: slot(id, sz),
+                    span: sz,
+                    generation: 1,
+                    pages: std::sync::Arc::new(Vec::new()),
+                    gather_plan: None,
+                    full_scatter_plan: None,
+                    partial_scatter_plan: None,
+                    dirty_ranges: Vec::new(),
+                    last_touch_ms: 0,
+                },
+            );
+        }
+        assert_eq!(pools.resident_compute_slot_bytes(), 2224 * MIB);
+        let cap = pools.gather_oversized_free_cap();
+        assert_eq!(cap, 592 * MIB);
+
+        // Trimming gather_free against the coordinated 592 MiB cap must evict the
+        // 1,136 MiB oversized free slot while retaining the 32 MiB free slot.
+        let victims = ResourcePools::pop_oversized_trim_victims(&mut pools.gather_free, 0, cap);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].size, 1136 * MIB);
+        assert_eq!(pools.gather_free.get(&(32 * MIB)).map(Vec::len), Some(1));
+
+        // Adding another 600 MiB resident pushes resident slots to 2,824 MiB > 2,816 MiB:
+        // gather_free cap saturates to 0 and trims even the 32 MiB oversized slot
+        // (while leaving <= 16 MiB slab slots untouched).
+        pools
+            .gather_free
+            .insert(16 * MIB, vec![slot(3, 16 * MIB)]);
+        pools.compute_buffer_cache.insert(
+            14,
+            super::ResidentComputeBuffer {
+                slot: slot(14, 600 * MIB),
+                span: 600 * MIB,
+                generation: 1,
+                pages: std::sync::Arc::new(Vec::new()),
+                gather_plan: None,
+                full_scatter_plan: None,
+                partial_scatter_plan: None,
+                dirty_ranges: Vec::new(),
+                last_touch_ms: 0,
+            },
+        );
+        let cap = pools.gather_oversized_free_cap();
+        assert_eq!(cap, 0);
+        let victims = ResourcePools::pop_oversized_trim_victims(&mut pools.gather_free, 0, cap);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].size, 32 * MIB);
+        assert_eq!(pools.gather_free.get(&(16 * MIB)).map(Vec::len), Some(1));
     }
 }
 

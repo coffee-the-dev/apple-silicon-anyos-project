@@ -482,7 +482,79 @@ impl Emitter {
         let LlType::Ptr(addrspace) = result_ty else {
             return Ok(false);
         };
-        let (LlValue::Local(true_name), LlValue::Local(false_name)) = (true_value, false_value)
+        // Nullable raw pointer select (`select i1 %cond, ptr %raw, ptr null` or its mirror):
+        // dereferencing the null arm is UB in the source, so all runtime accesses go through the
+        // concrete raw arm while `icmp eq/ne %sel, null` observes the recorded nullness predicate.
+        // Without this, raw-mode selects fall through to `define_unmodeled_pointer_value` and
+        // downstream stores through `%sel` are silently dropped.
+        let nullable_arm = match (true_value, false_value) {
+            (LlValue::Local(arm_name) | LlValue::Global(arm_name), LlValue::Zero) => {
+                Some((arm_name, false))
+            }
+            (LlValue::Zero, LlValue::Local(arm_name) | LlValue::Global(arm_name)) => {
+                Some((arm_name, true))
+            }
+            _ => None,
+        };
+        if let Some((arm_name, true_is_null)) = nullable_arm {
+            let Some(arm_raw) = self.raw_offsets.get(arm_name).cloned() else {
+                return Ok(false);
+            };
+            if arm_raw.unmodelable {
+                return Ok(false);
+            }
+            let bool_ty = self.type_id(&LlType::Bool)?;
+            let select_null = if true_is_null {
+                cond_id
+            } else {
+                let not_cond = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalNot,
+                    Some(bool_ty),
+                    Some(not_cond),
+                    vec![Operand::IdRef(cond_id)],
+                ));
+                not_cond
+            };
+            let is_null = if let Some(arm_null) = self.pointer_nullness.get(arm_name).copied() {
+                let combined = self.fresh();
+                instructions.push(Self::inst(
+                    Op::LogicalOr,
+                    Some(bool_ty),
+                    Some(combined),
+                    vec![Operand::IdRef(select_null), Operand::IdRef(arm_null)],
+                ));
+                combined
+            } else {
+                select_null
+            };
+            let storage = if arm_raw.device_addr_base.is_some() {
+                StorageClass::PhysicalStorageBuffer
+            } else {
+                llvm_pointer_storage(*addrspace)?
+            };
+            self.pointer_storage.insert(name.to_string(), storage);
+            self.pointer_pointees
+                .insert(name.to_string(), raw_buffer_block_type());
+            if !self.pointer_phi_values.is_empty() {
+                self.materialize_raw_byte_index(name, &arm_raw, true, instructions)?;
+                if self.raw_pointer_word_aligned(&arm_raw) {
+                    self.materialize_raw_word_index(name, &arm_raw, true, instructions)?;
+                }
+            } else {
+                self.materialize_reserved_raw_byte_index(name, &arm_raw, instructions)?;
+                if self.raw_pointer_word_aligned(&arm_raw) {
+                    self.materialize_reserved_raw_word_index(name, &arm_raw, instructions)?;
+                }
+            }
+            self.raw_offsets.insert(name.to_string(), arm_raw);
+            self.record_pointer_nullness(name.to_string(), is_null);
+            return Ok(true);
+        }
+        let (
+            LlValue::Local(true_name) | LlValue::Global(true_name),
+            LlValue::Local(false_name) | LlValue::Global(false_name),
+        ) = (true_value, false_value)
         else {
             return Ok(false);
         };
@@ -501,14 +573,24 @@ impl Emitter {
             // pointer-merge class), select between the two full byte offsets and model the result as
             // a byte-stride raw offset. Downstream raw GEPs/loads add their own byte offsets, and the
             // sub-word raw load/store path already handles non-word-aligned half/i16 access.
-            return self.emit_raw_pointer_select_byte(
+            let handled = self.emit_raw_pointer_select_byte(
                 name,
                 *addrspace,
                 &true_raw,
                 &false_raw,
                 cond_id,
                 instructions,
-            );
+            )?;
+            if handled {
+                self.propagate_raw_select_nullness(
+                    name,
+                    true_name,
+                    false_name,
+                    cond_id,
+                    instructions,
+                )?;
+            }
+            return Ok(handled);
         }
 
         let uint_ty = self.type_id(&LlType::Int(32))?;
@@ -530,24 +612,65 @@ impl Emitter {
             .insert(name.to_string(), llvm_pointer_storage(*addrspace)?);
         self.pointer_pointees
             .insert(name.to_string(), raw_buffer_block_type());
-        self.raw_offsets.insert(
-            name.to_string(),
-            RawBufferOffset {
-                const_off: 0,
-                dyn_terms: vec![(
-                    TypedValue {
-                        ty: LlType::Int(32),
-                        value: LlValue::Local(word_name),
-                    },
-                    4,
-                )],
-                root: true_raw.root,
-                addrspace: true_raw.addrspace,
-                unmodelable: false,
-                device_addr_base: true_raw.device_addr_base,
-            },
-        );
+        let raw = RawBufferOffset {
+            const_off: 0,
+            dyn_terms: vec![(
+                TypedValue {
+                    ty: LlType::Int(32),
+                    value: LlValue::Local(word_name),
+                },
+                4,
+            )],
+            root: true_raw.root,
+            addrspace: true_raw.addrspace,
+            unmodelable: false,
+            device_addr_base: true_raw.device_addr_base,
+        };
+        if !self.pointer_phi_values.is_empty() {
+            self.materialize_raw_byte_index(name, &raw, true, instructions)?;
+        } else {
+            self.materialize_reserved_raw_byte_index(name, &raw, instructions)?;
+        }
+        self.raw_offsets.insert(name.to_string(), raw);
+        self.propagate_raw_select_nullness(name, true_name, false_name, cond_id, instructions)?;
         Ok(true)
+    }
+
+    fn propagate_raw_select_nullness(
+        &mut self,
+        name: &str,
+        true_name: &str,
+        false_name: &str,
+        cond_id: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let true_null = self.pointer_nullness.get(true_name).copied();
+        let false_null = self.pointer_nullness.get(false_name).copied();
+        if true_null.is_none() && false_null.is_none() {
+            return Ok(());
+        }
+        let true_id = match true_null {
+            Some(id) => id,
+            None => self.const_bool(false)?,
+        };
+        let false_id = match false_null {
+            Some(id) => id,
+            None => self.const_bool(false)?,
+        };
+        let bool_ty = self.type_id(&LlType::Bool)?;
+        let is_null = self.fresh();
+        instructions.push(Self::inst(
+            Op::Select,
+            Some(bool_ty),
+            Some(is_null),
+            vec![
+                Operand::IdRef(cond_id),
+                Operand::IdRef(true_id),
+                Operand::IdRef(false_id),
+            ],
+        ));
+        self.record_pointer_nullness(name.to_string(), is_null);
+        Ok(())
     }
 
     /// Byte-granular twin of the word-granular raw pointer-select tail in

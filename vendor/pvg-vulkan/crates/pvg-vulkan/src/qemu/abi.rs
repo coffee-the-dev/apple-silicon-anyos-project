@@ -59,6 +59,9 @@ use std::slice;
 
 /// Bump when breaking the C shim contract.
 ///
+/// v19 adds `harvest_guest_writes` on [`PVGVgpuHostOps`]: synchronous off-BQL
+/// dirty-bitmap harvest + stage-2 write-protection re-arm before reading
+/// `guest_write_gen` / `guest_written_pages` on the async drain thread.
 /// v15 adds `pvg_vulkan_qemu_scanout_may_paint`, the console-ownership verdict
 /// for one presented mapping. v14 moved the three-way *kind* into Rust but went
 /// on exporting it as an input, and the shims did with it what shims do: the x86
@@ -92,7 +95,7 @@ use std::slice;
 /// [[host-window]]). The symbol is always present; when the staticlib was built
 /// without the `host-window` feature it returns `PVG_VULKAN_QEMU_ERR_STATE` so the C
 /// shim falls back to QEMU's own display.
-pub const PVG_VULKAN_QEMU_ABI_VERSION: u32 = 18;
+pub const PVG_VULKAN_QEMU_ABI_VERSION: u32 = 19;
 
 #[repr(C)]
 pub struct PVGVgpuQemuCreateInfo {

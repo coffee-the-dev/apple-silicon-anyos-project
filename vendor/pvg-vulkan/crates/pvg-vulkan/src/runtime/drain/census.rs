@@ -16,7 +16,7 @@
 //! `crate::runtime::drain::note_*` path still resolves; this module is where
 //! they are written, not a new place to reach them from.
 
-use super::DISPLAY_VBL_MIN_INTERVAL_US;
+use super::display_vbl_min_interval_us;
 /// Delivered-VBL rate, reported from the branch that decides it.
 ///
 /// VBL is what paces the guest's compositor: WindowServer produces a frame off
@@ -342,7 +342,7 @@ impl VblCensus {
             self.arms[VBL_NOT_CLAIMED].load(Relaxed),
             self.arms[VBL_NOT_ONLINE].load(Relaxed),
             self.arms[VBL_NOT_ENABLED].load(Relaxed),
-            1_000_000.0 / DISPLAY_VBL_MIN_INTERVAL_US as f64,
+            1_000_000.0 / display_vbl_min_interval_us() as f64,
         ))
     }
 }
@@ -1573,7 +1573,9 @@ pub(crate) struct DrainDutyCensus {
 /// longer than one frame interval is one the guest cannot have serviced in
 /// time. Deriving it also means it tracks the refresh rate instead of becoming
 /// a stale constant beside it.
-const DRAIN_TRANCHE_SLOW_US: u64 = DISPLAY_VBL_MIN_INTERVAL_US;
+fn drain_tranche_slow_us() -> u64 {
+    display_vbl_min_interval_us()
+}
 
 impl DrainDutyCensus {
     /// Count one skipped tranche (lock never taken).
@@ -1852,7 +1854,8 @@ impl DrainDutyCensus {
         self.publish_us.fetch_add(publish_us, Relaxed);
         let tranche_us = drain_us.saturating_add(publish_us);
         self.max_tranche_us.fetch_max(tranche_us, Relaxed);
-        if tranche_us >= DRAIN_TRANCHE_SLOW_US {
+        let slow_us = drain_tranche_slow_us();
+        if tranche_us >= slow_us {
             self.slow_tranches.fetch_add(1, Relaxed);
         }
         let last = self.last_report_ms.load(Relaxed);
@@ -1915,7 +1918,8 @@ impl DrainDutyCensus {
              ring_us={ring} ring_reads={ring_reads} decode_us={decode} packets={packets} \
              proc_us={proc_us} regs_us={regs} regs_ops={regs_ops}{regs_split} \
              setup_us={setup} setup_calls={setup_calls} \
-             slow_tranches={slow}/{tranches} slow_us={DRAIN_TRANCHE_SLOW_US}"
+             slow_tranches={slow}/{tranches} slow_us={}",
+            drain_tranche_slow_us()
         ))
     }
 }
@@ -1984,7 +1988,7 @@ impl VcpuLockCensus {
         self.waits.fetch_add(1, Relaxed);
         self.wait_us.fetch_add(us, Relaxed);
         self.max_wait_us.fetch_max(us, Relaxed);
-        if us >= DRAIN_TRANCHE_SLOW_US {
+        if us >= drain_tranche_slow_us() {
             self.frame_waits.fetch_add(1, Relaxed);
         }
         self.maybe_report(now_ms)
@@ -2010,7 +2014,8 @@ impl VcpuLockCensus {
         let free = self.uncontended.swap(0, Relaxed);
         Some(format!(
             "vcpu_lock_wait win_ms={win_ms} waits={waits} uncontended={free} \
-             wait_us={total} max_wait_us={max} frame_waits={frames} slow_us={DRAIN_TRANCHE_SLOW_US}"
+             wait_us={total} max_wait_us={max} frame_waits={frames} slow_us={}",
+            drain_tranche_slow_us()
         ))
     }
 }
@@ -2187,7 +2192,7 @@ impl DoorbellCensus {
         self.queued.fetch_add(1, Relaxed);
         self.age_us.fetch_add(age_us, Relaxed);
         self.max_age_us.fetch_max(age_us, Relaxed);
-        if age_us >= DRAIN_TRANCHE_SLOW_US {
+        if age_us >= drain_tranche_slow_us() {
             self.frame_late.fetch_add(1, Relaxed);
         }
         {
@@ -2232,7 +2237,8 @@ impl DoorbellCensus {
         Some(format!(
             "gfx_doorbell_delay win_ms={win_ms} queued={queued} direct={direct} \
              lockfree={lockfree} age_us={total} max_age_us={max} frame_late={late} \
-             slow_us={DRAIN_TRANCHE_SLOW_US} offsets={distinct} shown={}{body}",
+             slow_us={} offsets={distinct} shown={}{body}",
+            drain_tranche_slow_us(),
             distinct.min(DOORBELL_OFFSETS_REPORTED_MAX)
         ))
     }

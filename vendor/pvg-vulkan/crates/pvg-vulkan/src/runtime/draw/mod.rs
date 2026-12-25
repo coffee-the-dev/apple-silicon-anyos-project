@@ -1732,10 +1732,11 @@ fn load_buffer_texture_rgba<M: HostMemory + HostOps>(
     let span = bpr.checked_mul(h as u64)?;
     // Keep the resolved span here rather than hiding it behind
     // `load_buffer_bytes`: the large-buffer diagnostic below needs the exact
-    // GVA and allocation size that supplied the texels. This does not change
-    // the read rail; it still delegates to the one settling CPU reader.
+    // GVA and allocation size that supplied the texels. Bound the CPU read to
+    // `Some(span)` so a small buffer-backed texture sub-allocated inside a
+    // multi-megabyte `MTLBuffer` never reads or allocates past its own rows.
     let backing = resolve_buffer_backing(state, host, task_id, bt.buffer_ref)?;
-    let raw = read_buffer_bytes_resolved(state, host, task_id, &backing, bt.offset, None)?;
+    let raw = read_buffer_bytes_resolved(state, host, task_id, &backing, bt.offset, Some(span))?;
     if (raw.len() as u64) < span {
         crate::observe::fail(format!(
             "buftex span_oob ref={texture_ref} buf={} off={} bpr={bpr} span={span} avail={} {w}x{h}",

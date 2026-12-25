@@ -237,44 +237,70 @@ pub(in crate::passes) fn lower_integer_op(
         }
         return Ok(Some(clz_scalar(ctx, res, rty, args[0], width)));
     }
-    // `mul_hi.u.i32(a,b)` = high 32 bits of the 64-bit unsigned product: widen to u64, multiply,
-    // shift right 32, narrow back.
-    if name.starts_with("air.mul_hi.u.") && args.len() == 2 {
+    // `mul_hi.{u,s}.i32(a,b)` = high 32 bits of the 64-bit product. Lower directly to core
+    // SPIR-V `OpUMulExtended` / `OpSMulExtended` + `OpCompositeExtract 1` instead of widening
+    // through 64-bit integer multiplication.
+    if (name.starts_with("air.mul_hi.u.") || name.starts_with("air.mul_hi.s.")) && args.len() == 2 {
         if int_scalar_width(ctx, rty) != Some(32) {
             return Err(format!("{name} currently supports i32 results"));
         }
-        let ulong = ctx.ty_ulong();
-        let a64 = ctx.module.fresh_id();
-        let b64 = ctx.module.fresh_id();
-        let prod = ctx.module.fresh_id();
-        let hi = ctx.module.fresh_id();
-        return Ok(Some(vec![
-            Instruction::new(
-                Op::UConvert,
-                Some(ulong),
-                Some(a64),
-                vec![Operand::IdRef(args[0])],
-            ),
-            Instruction::new(
-                Op::UConvert,
-                Some(ulong),
-                Some(b64),
-                vec![Operand::IdRef(args[1])],
-            ),
-            Instruction::new(
-                Op::IMul,
-                Some(ulong),
-                Some(prod),
-                vec![Operand::IdRef(a64), Operand::IdRef(b64)],
-            ),
-            Instruction::new(
-                Op::ShiftRightLogical,
-                Some(ulong),
+        let unsigned = name.starts_with("air.mul_hi.u.");
+        let op = if unsigned {
+            Op::UMulExtended
+        } else {
+            Op::SMulExtended
+        };
+        // `OpUMulExtended` requires unsigned integer operands and result struct members;
+        // `OpSMulExtended` accepts signed or unsigned 32-bit integers matching the struct members.
+        let elem_ty = if unsigned { ctx.ty_uint() } else { rty };
+        let pair_ty = ctx.ty_mul_extended_pair(elem_ty);
+        let mut insts = Vec::with_capacity(5);
+        let mut coerce = |arg: Word| -> Word {
+            if value_result_type(ctx, arg) == Some(elem_ty) {
+                arg
+            } else {
+                let cast = ctx.module.fresh_id();
+                insts.push(Instruction::new(
+                    Op::Bitcast,
+                    Some(elem_ty),
+                    Some(cast),
+                    vec![Operand::IdRef(arg)],
+                ));
+                cast
+            }
+        };
+        let lhs = coerce(args[0]);
+        let rhs = coerce(args[1]);
+        let pair = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            op,
+            Some(pair_ty),
+            Some(pair),
+            vec![Operand::IdRef(lhs), Operand::IdRef(rhs)],
+        ));
+        if elem_ty == rty {
+            insts.push(Instruction::new(
+                Op::CompositeExtract,
+                Some(rty),
+                Some(res),
+                vec![Operand::IdRef(pair), Operand::LiteralBit32(1)],
+            ));
+        } else {
+            let hi = ctx.module.fresh_id();
+            insts.push(Instruction::new(
+                Op::CompositeExtract,
+                Some(elem_ty),
                 Some(hi),
-                vec![Operand::IdRef(prod), Operand::IdRef(ctx.const_uint(32))],
-            ),
-            Instruction::new(Op::UConvert, Some(rty), Some(res), vec![Operand::IdRef(hi)]),
-        ]));
+                vec![Operand::IdRef(pair), Operand::LiteralBit32(1)],
+            ));
+            insts.push(Instruction::new(
+                Op::Bitcast,
+                Some(rty),
+                Some(res),
+                vec![Operand::IdRef(hi)],
+            ));
+        }
+        return Ok(Some(insts));
     }
     // `mad_sat.s.i32(a,b,c)` = saturate(a*b+c) to the i32 range. Compute in 64-bit (no overflow for
     // 32-bit inputs), SClamp to [i32::MIN, i32::MAX], narrow back.

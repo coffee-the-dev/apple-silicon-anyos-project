@@ -120,6 +120,14 @@ fn meta_path() -> PathBuf {
     std::env::temp_dir().join(format!("{}-breadcrumb.txt", prefix()))
 }
 
+/// Separate metadata file for background compute pipeline pre-warming so a
+/// background compile never races with foreground drain-thread breadcrumbs or
+/// falsely trips `driver_watch`'s drain-lock alarm, while still folding any
+/// driver crash into the quarantine list on the next boot.
+pub(super) fn prewarm_meta_path() -> PathBuf {
+    std::env::temp_dir().join(format!("{}-prewarm-breadcrumb.txt", prefix()))
+}
+
 /// Live for the duration of a driver call that could take the process down or
 /// fail to return from.
 ///
@@ -128,7 +136,9 @@ fn meta_path() -> PathBuf {
 pub(crate) struct DriverBreadcrumb {
     /// The stage tags whose files this guard owns, empty when nothing was
     /// written.
-    stages: Vec<&'static str>,
+    stages: Vec<String>,
+    /// Metadata file path owned by this guard (`meta_path()` or `prewarm_meta_path()`).
+    meta_file: PathBuf,
     /// Whether this guard owns [`crate::observe::driver_watch`]'s slot. False
     /// when an outer call already held it — see that module's `enter`.
     watching: bool,
@@ -152,25 +162,57 @@ impl DriverBreadcrumb {
         what: &str,
         modules: &[(&'static str, &[u32])],
     ) -> Result<Self, quarantine::Quarantined> {
+        Self::arm_inner(what, modules, false)
+    }
+
+    /// Background-prewarm variant of [`Self::arm`]: checks the shared quarantine
+    /// and writes to dedicated prewarm breadcrumb paths without entering
+    /// `driver_watch` (the background worker does not hold the drain/device lock).
+    pub(crate) fn arm_background(
+        what: &str,
+        modules: &[(&'static str, &[u32])],
+    ) -> Result<Self, quarantine::Quarantined> {
+        Self::arm_inner(what, modules, true)
+    }
+
+    fn arm_inner(
+        what: &str,
+        modules: &[(&'static str, &[u32])],
+        background: bool,
+    ) -> Result<Self, quarantine::Quarantined> {
         if let Some(hit) = quarantine::check(modules) {
             return Err(hit);
         }
-        let watching = crate::observe::driver_watch::enter(what.to_string());
+        let watching = if background {
+            false
+        } else {
+            crate::observe::driver_watch::enter(what.to_string())
+        };
+        let meta_file = if background {
+            prewarm_meta_path()
+        } else {
+            meta_path()
+        };
         let mut stages = Vec::with_capacity(modules.len());
         let mut meta = format!("what={what}\n");
         for (stage, spirv) in modules {
+            let file_stage = if background {
+                format!("prewarm-{stage}")
+            } else {
+                (*stage).to_string()
+            };
             let mut bytes = Vec::with_capacity(spirv.len() * 4);
             for word in *spirv {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
-            match std::fs::write(path(stage), &bytes) {
-                Ok(()) => stages.push(*stage),
+            match std::fs::write(path(&file_stage), &bytes) {
+                Ok(()) => stages.push(file_stage.clone()),
                 Err(e) => crate::observe::fail(format!(
-                    "driver_breadcrumb reason=write_failed what={what} stage={stage} err={e}"
+                    "driver_breadcrumb reason=write_failed what={what} stage={file_stage} err={e}"
                 )),
             }
             meta.push_str(&format!(
-                "stage={stage} words={} bytes={}\n",
+                "stage={file_stage} words={} bytes={}\n",
                 spirv.len(),
                 spirv.len() * 4
             ));
@@ -179,8 +221,12 @@ impl DriverBreadcrumb {
         // what the next process needs to recognise this call, and it costs
         // nothing that a failed `.spv` write should be allowed to take away.
         meta.push_str(&format!("key={}\n", quarantine::key_of(modules)));
-        let _ = std::fs::write(meta_path(), meta);
-        Ok(Self { stages, watching })
+        let _ = std::fs::write(&meta_file, meta);
+        Ok(Self {
+            stages,
+            meta_file,
+            watching,
+        })
     }
 
     /// The call returned, so the input is not the one that kills the process and
@@ -198,9 +244,9 @@ impl DriverBreadcrumb {
             return;
         }
         for stage in std::mem::take(&mut self.stages) {
-            let _ = std::fs::remove_file(path(stage));
+            let _ = std::fs::remove_file(path(&stage));
         }
-        let _ = std::fs::remove_file(meta_path());
+        let _ = std::fs::remove_file(&self.meta_file);
     }
 }
 
@@ -343,5 +389,47 @@ mod tests {
             &[0x03, 0x02, 0x23, 0x07],
             "reads as SPIR-V magic"
         );
+    }
+
+    #[test]
+    fn background_breadcrumb_stays_isolated_from_foreground_watch_and_meta() {
+        crate::observe::driver_watch::leave();
+        let fg_words = [0x0723_0203u32, 0x0001_0000, 1];
+        let bg_words = [0x0723_0203u32, 0x0001_0000, 2];
+
+        let fg = super::DriverBreadcrumb::arm("fg_compile", &[("kernel", &fg_words)])
+            .expect("foreground arm");
+        let bg = super::DriverBreadcrumb::arm_background("bg_prewarm", &[("module", &bg_words)])
+            .expect("background arm");
+
+        assert_eq!(
+            crate::observe::driver_watch::watching().as_deref(),
+            Some("fg_compile"),
+            "background arm must not displace foreground driver_watch"
+        );
+        assert!(super::meta_path().exists(), "foreground meta exists");
+        assert!(
+            super::prewarm_meta_path().exists(),
+            "background prewarm meta exists separately"
+        );
+
+        bg.disarm();
+        assert_eq!(
+            crate::observe::driver_watch::watching().as_deref(),
+            Some("fg_compile"),
+            "background disarm must not clear foreground driver_watch"
+        );
+        assert!(
+            super::meta_path().exists(),
+            "background disarm must not remove foreground meta"
+        );
+        assert!(
+            !super::prewarm_meta_path().exists(),
+            "background disarm cleans up prewarm meta"
+        );
+
+        fg.disarm();
+        assert_eq!(crate::observe::driver_watch::watching(), None);
+        assert!(!super::meta_path().exists());
     }
 }

@@ -121,6 +121,9 @@ pub(super) struct Emitter {
     branch_merges: HashMap<(String, String), String>,
     branch_merges_by_header: HashMap<String, String>,
     loop_merges: HashMap<String, LoopMergeInfo>,
+    /// Loop header label -> SPIR-V `LoopControl` resolved from AIR `!llvm.loop` metadata on the
+    /// loop's back-edge(s). Rebuilt per function after `loop_merges` is finalized.
+    loop_controls: HashMap<String, LoopControl>,
     switch_merges: HashMap<String, String>,
     current_block: Option<String>,
     /// R3 graph-driven emission: the current function's instruction operands resolved by the typed SSA
@@ -462,6 +465,7 @@ impl Emitter {
             branch_merges: HashMap::new(),
             branch_merges_by_header: HashMap::new(),
             loop_merges: HashMap::new(),
+            loop_controls: HashMap::new(),
             switch_merges: HashMap::new(),
             current_block: None,
             tir_operands: HashMap::new(),

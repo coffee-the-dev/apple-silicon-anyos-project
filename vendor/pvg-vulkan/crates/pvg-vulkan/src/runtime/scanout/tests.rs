@@ -1428,3 +1428,24 @@ fn the_efi_console_paint_refuses_a_span_whose_hole_is_not_at_either_end() {
          read, not vouched for by its two endpoints"
     );
 }
+
+#[test]
+fn headless_discard_scanout_takes_light_capture_and_drops_stale_cpu_frame() {
+    let mut state = DeviceState::new(DeviceId(1), crate::model::PAGE_SHIFT_ARM64E);
+    state.present.window_active = false;
+    state.present.display_from_resident = false;
+    state.present.frame_bgra = vec![0xaa; 64];
+
+    assert!(capture_present_frame_inner(&mut state, 11, 1440, 1080, 7, true));
+    assert!(
+        state.present.frame_bgra.is_empty(),
+        "headless discard must clear stale CPU pixels so verdict stays Unsampled"
+    );
+    assert!(state.present.frame_valid);
+    assert_eq!(state.present.frame_mapping, 11);
+    assert_eq!(state.present.frame_width, 1440);
+    assert_eq!(state.present.frame_height, 1080);
+    assert_eq!(state.present.frame_generation, 7);
+    assert_eq!(state.present.light_captures, 1);
+    assert_eq!(state.present.full_captures, 0);
+}

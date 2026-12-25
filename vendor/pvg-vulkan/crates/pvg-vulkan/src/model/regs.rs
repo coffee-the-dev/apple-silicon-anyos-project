@@ -864,16 +864,29 @@ pub const DISPLAY_MODE3_H: u16 = 2160;
 pub const DISPLAY_SERIAL_NUMBER: u32 = 1;
 pub const DISPLAY_WIDTH_MM: u16 = 400;
 pub const DISPLAY_HEIGHT_MM: u16 = 300;
-/// Advertised refresh of every timing element. macOS paces CoreAnimation /
-/// rAF to the display's advertised rate, so 60 here caps the guest at 60 fps
-/// regardless of how fast VBL is signalled. 120 requests ProMotion-class
-/// pacing; it must be matched by the VBL limiter and enough poll opportunities
-/// (`PVG_VULKAN_PCI_HEARTBEAT_MS` = 4). The limiter now *derives* its interval
-/// from this constant (`DISPLAY_VBL_MIN_INTERVAL_US`) rather than restating it,
-/// because the two were allowed to drift apart: a hardcoded 8 ms delivered
-/// 125 Hz against the 120 advertised here, and the guest paces to what is
-/// delivered.
+/// Default advertised refresh of every timing element. macOS paces
+/// CoreAnimation / rAF to the display's advertised rate, so 60 here caps the
+/// guest at 60 fps regardless of how fast VBL is signalled. 120 requests
+/// ProMotion-class pacing; it must be matched by the VBL limiter and enough
+/// poll opportunities (`PVG_VULKAN_PCI_HEARTBEAT_MS` = 4). The limiter derives
+/// its interval from [`configured_display_refresh_hz`] rather than restating a
+/// separate constant, so env overrides (`PVG_VULKAN_DISPLAY_REFRESH_HZ`) keep
+/// the advertised mode table and delivered VBL cadence locked together.
 pub const DISPLAY_REFRESH_HZ: u32 = 120;
+pub const DISPLAY_REFRESH_HZ_MIN: u32 = 1;
+pub const DISPLAY_REFRESH_HZ_MAX: u32 = 240;
+
+/// Active display refresh rate (Hz), honoring `PVG_VULKAN_DISPLAY_REFRESH_HZ`
+/// clamped to `1..=240` and falling back to [`DISPLAY_REFRESH_HZ`] (120 Hz).
+pub fn configured_display_refresh_hz() -> u32 {
+    crate::env::read_u32_clamped(
+        crate::env::DISPLAY_REFRESH_HZ,
+        DISPLAY_REFRESH_HZ,
+        DISPLAY_REFRESH_HZ_MIN,
+        DISPLAY_REFRESH_HZ_MAX,
+    )
+    .0
+}
 pub const DISPLAY_PRODUCT_NAME: &[u8] = b"QEMU display\0";
 /// How many unacked ONLINE pulses this device sends before it stops.
 ///

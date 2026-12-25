@@ -42,7 +42,7 @@ impl Emitter {
         if matches!(result_ty, LlType::Int(_)) {
             self.record_int_alignment(name, result_ty, self.int_value_alignment(value));
         }
-        let LlValue::Local(src_name) = value else {
+        let (LlValue::Local(src_name) | LlValue::Global(src_name)) = value else {
             return Ok(());
         };
         if let Some(is_null) = self.pointer_nullness.get(src_name).copied() {

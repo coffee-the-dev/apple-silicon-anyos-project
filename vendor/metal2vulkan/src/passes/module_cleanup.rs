@@ -514,6 +514,21 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx) {
     if has_half {
         want.push(Capability::Float16);
     }
+    let has_denorm_preserve = ctx.module.execution_modes.iter().any(|inst| {
+        inst.class.opcode == Op::ExecutionMode
+            && inst.operands.get(1)
+                == Some(&Operand::ExecutionMode(
+                    spirv::ExecutionMode::DenormPreserve,
+                ))
+    });
+    if has_denorm_preserve {
+        want.push(Capability::DenormPreserve);
+        if let Some(header) = ctx.module.header.as_mut() {
+            if header.version() < (1, 4) {
+                header.set_version(1, 4);
+            }
+        }
+    }
     if int_width(8) {
         want.push(Capability::Int8);
     }

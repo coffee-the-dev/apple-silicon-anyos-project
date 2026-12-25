@@ -420,6 +420,11 @@ struct Cache {
     hits: u64,
     misses: u64,
     async_queue: VecDeque<TranslationTask>,
+    /// Low-priority speculative pre-warm queue populated when compute pipelines
+    /// are created (`compute_pipeline_info`). Drained only when `async_queue`
+    /// (live demand translations from `preflight_*`) is empty; promoted to
+    /// `async_queue` if live demand asks for the same shader before it starts.
+    prewarm_queue: VecDeque<TranslationTask>,
     async_worker_running: bool,
 }
 
@@ -598,6 +603,7 @@ struct TranslationTask {
     /// second copy that could differ.
     air: Arc<[u8]>,
     pipeline_ref: u32,
+    high_priority: bool,
 }
 
 impl TranslationTask {
@@ -881,6 +887,90 @@ pub fn ensure_cached_kernel_async(
     )
 }
 
+/// Speculatively pre-warm a compute kernel's AIR→SPIR-V translation and
+/// subsequent Vulkan compute pipeline compilation off the drain thread.
+///
+/// Enqueued at low priority behind live `preflight_*` translations so urgent
+/// renders/dispatches are never delayed by speculative pre-warming.
+pub fn prewarm_kernel_async(
+    air: &[u8],
+    local_size: [u32; 3],
+    imageblock_dimensions: Option<[u32; 2]>,
+    pipeline_ref: u32,
+) {
+    if local_size.contains(&0) {
+        return;
+    }
+    let id = ShaderId::kernel(air, local_size, imageblock_dimensions);
+    let mut start_worker = false;
+    let ready_shader = {
+        let mut c = global().lock().unwrap_or_else(|e| e.into_inner());
+        match c.find(id) {
+            Some(Entry::Ready(shader)) => Some(Arc::clone(shader)),
+            Some(Entry::Loading) | Some(Entry::Failed(_)) => return,
+            None => {
+                let air: Arc<[u8]> = Arc::from(id.air);
+                c.put(id, &air, Entry::Loading);
+                c.misses = c.misses.saturating_add(1);
+                c.prewarm_queue.push_back(TranslationTask {
+                    stage: Stage::Kernel,
+                    kernel_local_size: Some(local_size),
+                    kernel_imageblock_dimensions: imageblock_dimensions,
+                    air,
+                    pipeline_ref,
+                    high_priority: false,
+                });
+                if !c.async_worker_running {
+                    c.async_worker_running = true;
+                    start_worker = true;
+                }
+                None
+            }
+        }
+    };
+    if let Some(shader) = ready_shader {
+        #[cfg(feature = "backend-vulkan")]
+        {
+            let _ = crate::backend::vulkan::engine::enqueue_compute_pipeline_prewarm(
+                Arc::clone(&shader.words),
+                pipeline_ref,
+                false,
+            );
+        }
+        #[cfg(not(feature = "backend-vulkan"))]
+        let _ = shader;
+        return;
+    }
+    crate::observe::off(format!(
+        "linux_m2v_prewarm queued pipe={pipeline_ref} stage=Kernel tg=[{},{},{}] air={}",
+        local_size[0],
+        local_size[1],
+        local_size[2],
+        id.air.len()
+    ));
+    if start_worker {
+        std::thread::spawn(async_worker);
+    }
+}
+
+/// Non-blocking lookup returning the cached kernel shader when already ready
+/// (without bumping hit counters or triggering synchronous translation).
+pub fn cached_kernel_ready(
+    air: &[u8],
+    local_size: [u32; 3],
+    imageblock_dimensions: Option<[u32; 2]>,
+) -> Option<Arc<CachedShader>> {
+    if local_size.contains(&0) {
+        return None;
+    }
+    let id = ShaderId::kernel(air, local_size, imageblock_dimensions);
+    let c = global().lock().unwrap_or_else(|e| e.into_inner());
+    match c.find(id) {
+        Some(Entry::Ready(shader)) => Some(Arc::clone(shader)),
+        _ => None,
+    }
+}
+
 fn ensure_cached_async_keyed(
     id: ShaderId<'_>,
     stage: Stage,
@@ -900,7 +990,23 @@ fn ensure_cached_async_keyed(
             // arm of [`translate_cached_reflected`] — which costs the failing
             // draw its failure and leaves the next draw a clean cache.
             Some(Entry::Ready(_)) | Some(Entry::Failed(_)) => return true,
-            Some(Entry::Loading) => return false,
+            Some(Entry::Loading) => {
+                // If this shader was queued speculatively in `prewarm_queue`,
+                // promote it to `async_queue` so live demand never waits behind
+                // speculative pre-warms.
+                if let Some(pos) = c.prewarm_queue.iter().position(|t| {
+                    t.stage == stage
+                        && t.kernel_local_size == kernel_local_size
+                        && t.kernel_imageblock_dimensions == kernel_imageblock_dimensions
+                        && *t.air == *id.air
+                }) {
+                    if let Some(mut promoted) = c.prewarm_queue.remove(pos) {
+                        promoted.high_priority = true;
+                        c.async_queue.push_back(promoted);
+                    }
+                }
+                return false;
+            }
             None => {}
         }
         let air: Arc<[u8]> = Arc::from(id.air);
@@ -912,6 +1018,7 @@ fn ensure_cached_async_keyed(
             kernel_imageblock_dimensions,
             air,
             pipeline_ref,
+            high_priority: true,
         });
         if !c.async_worker_running {
             c.async_worker_running = true;
@@ -938,7 +1045,11 @@ fn async_worker() {
     loop {
         let task = {
             let mut c = global().lock().unwrap_or_else(|e| e.into_inner());
-            match c.async_queue.pop_front() {
+            match c
+                .async_queue
+                .pop_front()
+                .or_else(|| c.prewarm_queue.pop_front())
+            {
                 Some(task) => task,
                 None => {
                     c.async_worker_running = false;
@@ -954,11 +1065,13 @@ fn async_worker() {
             ),
             None => translate_air(&task.air, task.stage),
         };
-        let (hits, misses, detail, failure) = {
+        let (hits, misses, detail, failure, prewarm_words) = {
             let mut c = global().lock().unwrap_or_else(|e| e.into_inner());
-            let (detail, failure) = match result {
+            let (detail, failure, prewarm_words) = match result {
                 Ok(shader) => {
                     let len = shader.spirv.len();
+                    let prewarm_words = (task.stage == Stage::Kernel)
+                        .then(|| Arc::clone(&shader.words));
                     // Report the vertex builtins the translated shader uses.
                     // instance_index presence proves an instanced draw's
                     // per-instance indexing survived AIR->SPIR-V; its absence on a
@@ -996,15 +1109,27 @@ fn async_worker() {
                         ));
                     }
                     c.put(task.id(), &task.air, Entry::Ready(Arc::new(shader)));
-                    (format!("ok spv={len}"), None)
+                    (format!("ok spv={len}"), None, prewarm_words)
                 }
                 Err(e) => {
                     c.put(task.id(), &task.air, Entry::Failed(e.clone()));
-                    ("fail".to_string(), Some(e))
+                    ("fail".to_string(), Some(e), None)
                 }
             };
-            (c.hits, c.misses, detail, failure)
+            (c.hits, c.misses, detail, failure, prewarm_words)
         };
+        if let Some(words) = prewarm_words {
+            #[cfg(feature = "backend-vulkan")]
+            {
+                let _ = crate::backend::vulkan::engine::enqueue_compute_pipeline_prewarm(
+                    words,
+                    task.pipeline_ref,
+                    task.high_priority,
+                );
+            }
+            #[cfg(not(feature = "backend-vulkan"))]
+            let _ = words;
+        }
         let dims = task
             .kernel_local_size
             .map(|d| format!(" tg=[{},{},{}]", d[0], d[1], d[2]))
@@ -1208,7 +1333,27 @@ pub fn reset_for_test() {
     c.hits = 0;
     c.misses = 0;
     c.async_queue.clear();
+    c.prewarm_queue.clear();
     c.async_worker_running = false;
+}
+
+/// Hold the async worker slot in tests so callers can inspect queued pre-warm
+/// entries deterministically without spawning `llvm-dis`.
+#[cfg(test)]
+pub fn set_worker_running_for_test(running: bool) {
+    let mut c = global().lock().unwrap_or_else(|e| e.into_inner());
+    c.async_worker_running = running;
+}
+
+/// Snapshot `(pipeline_ref, local_size, air_len)` of queued low-priority
+/// pre-warm tasks for unit tests.
+#[cfg(test)]
+pub fn prewarm_queue_snapshot_for_test() -> Vec<(u32, Option<[u32; 3]>, usize)> {
+    let c = global().lock().unwrap_or_else(|e| e.into_inner());
+    c.prewarm_queue
+        .iter()
+        .map(|t| (t.pipeline_ref, t.kernel_local_size, t.air.len()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1765,6 +1910,54 @@ mod tests {
         assert!(!ensure_cached_kernel_async(air, [16, 16, 1], None, 20));
         assert!(global().lock().unwrap().async_queue.is_empty());
         assert!(ensure_cached_kernel_async(air, [0, 16, 1], None, 20));
+        reset_for_test();
+    }
+
+    #[test]
+    fn prewarm_kernel_queues_at_low_priority_and_live_demand_promotes_it() {
+        let _guard = test_lock();
+        reset_for_test();
+        let air = b"synthetic-kernel-prewarm-priority";
+        // Pretend the worker is already running so tasks remain queued for inspection.
+        global().lock().unwrap().async_worker_running = true;
+
+        prewarm_kernel_async(air, [512, 1, 1], None, 5);
+        {
+            let c = global().lock().unwrap();
+            assert_eq!(c.prewarm_queue.len(), 1);
+            assert!(c.async_queue.is_empty());
+            assert!(!c.prewarm_queue[0].high_priority);
+            assert_eq!(c.prewarm_queue[0].pipeline_ref, 5);
+            assert_eq!(c.prewarm_queue[0].kernel_local_size, Some([512, 1, 1]));
+        }
+        assert!(cached_kernel_ready(air, [512, 1, 1], None).is_none());
+
+        // Duplicate speculative prewarm does not enqueue a second copy.
+        prewarm_kernel_async(air, [512, 1, 1], None, 5);
+        assert_eq!(global().lock().unwrap().prewarm_queue.len(), 1);
+
+        // Live demand (`ensure_cached_kernel_async`) promotes the pending task
+        // from `prewarm_queue` to `async_queue` with `high_priority = true`.
+        assert!(!ensure_cached_kernel_async(air, [512, 1, 1], None, 5));
+        {
+            let c = global().lock().unwrap();
+            assert!(c.prewarm_queue.is_empty());
+            assert_eq!(c.async_queue.len(), 1);
+            assert!(c.async_queue[0].high_priority);
+        }
+
+        // Once ready, `cached_kernel_ready` returns the cached shader without bumping hits.
+        {
+            let mut c = global().lock().unwrap();
+            c.put(
+                ShaderId::kernel(air, [512, 1, 1], None),
+                &Arc::from(&air[..]),
+                Entry::Ready(synth_shader(Stage::Kernel, vec![0x03, 0x02, 0x23, 0x07])),
+            );
+        }
+        let hits_before = stats().0;
+        assert!(cached_kernel_ready(air, [512, 1, 1], None).is_some());
+        assert_eq!(stats().0, hits_before);
         reset_for_test();
     }
 

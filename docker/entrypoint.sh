@@ -127,12 +127,22 @@ else
         sleep 1
     done
 
-    log "Fetching AVPBooter.vmapple2.bin, config.json, and aux.img from ${HTTP_BASE}"
-    curl -fsS --max-time 30 -o "$AVPBOOTER" "${HTTP_BASE}/AVPBooter.vmapple2.bin"
-    curl -fsS --max-time 15 -o "$CONFIG_JSON" "${HTTP_BASE}/config.json"
-    curl -fsS --max-time 60 -o "${AUX_RAW}.dl" "${HTTP_BASE}/aux.img"
-    trim_aux_if_needed "${AUX_RAW}.dl" "$AUX_RAW"
-    rm -f "${AUX_RAW}.dl"
+    log "Fetching AVPBooter.vmapple2.bin, config.json, and aux.img in parallel from ${HTTP_BASE}"
+    curl -fsS --max-time 30 -o "$AVPBOOTER" "${HTTP_BASE}/AVPBooter.vmapple2.bin" &
+    pid_booter=$!
+    curl -fsS --max-time 15 -o "$CONFIG_JSON" "${HTTP_BASE}/config.json" &
+    pid_cfg=$!
+    curl -fsS --max-time 60 -o "${AUX_RAW}.dl" "${HTTP_BASE}/aux.img" &
+    pid_aux=$!
+    wait "$pid_booter" || die "failed fetching AVPBooter.vmapple2.bin from ${HTTP_BASE}"
+    wait "$pid_cfg" || die "failed fetching config.json from ${HTTP_BASE}"
+    wait "$pid_aux" || die "failed fetching aux.img from ${HTTP_BASE}"
+    if (( $(stat -Lc '%s' "${AUX_RAW}.dl") == 33554432 )); then
+        mv -f "${AUX_RAW}.dl" "$AUX_RAW"
+    else
+        trim_aux_if_needed "${AUX_RAW}.dl" "$AUX_RAW"
+        rm -f "${AUX_RAW}.dl"
+    fi
     chmod 0444 "$AVPBOOTER" "$CONFIG_JSON" "$AUX_RAW"
 
     log "Creating per-pod CoW overlays in ${SCRATCH_DIR} backed by ${NBD_URL}"
@@ -255,7 +265,18 @@ case "$VM_GFX_DEVICE" in
         if [[ "$VK_ICD_FILENAMES" == *lvp_icd.json ]]; then
             export LP_NUM_THREADS="$PVG_LAVAPIPE_THREADS"
         fi
-        log "Using Vulkan ICD: ${VK_ICD_FILENAMES} (guest_import=${PVG_VULKAN_GUEST_IMPORT:-off})"
+        if [[ -z "${PVG_VULKAN_GUEST_IMPORT:-}" ]]; then
+            if [[ "$VK_ICD_FILENAMES" == *nvidia_icd.json ]]; then
+                export PVG_VULKAN_GUEST_IMPORT=on
+            else
+                export PVG_VULKAN_GUEST_IMPORT=off
+            fi
+        else
+            export PVG_VULKAN_GUEST_IMPORT
+        fi
+        export PVG_VULKAN_DISPLAY_REFRESH_HZ="${PVG_VULKAN_DISPLAY_REFRESH_HZ:-15}"
+        export PVG_VULKAN_HEADLESS_DISCARD_SCANOUT="${PVG_VULKAN_HEADLESS_DISCARD_SCANOUT:-1}"
+        log "Using Vulkan ICD: ${VK_ICD_FILENAMES} (guest_import=${PVG_VULKAN_GUEST_IMPORT}, refresh_hz=${PVG_VULKAN_DISPLAY_REFRESH_HZ}, headless_discard_scanout=${PVG_VULKAN_HEADLESS_DISCARD_SCANOUT})"
         # Accepted Tahoe protocol flags (matching boot_nested_kvm_accepted.sh).
         export PVG_VULKAN_TAHOE_PROTOCOL_ECHO="${PVG_VULKAN_TAHOE_PROTOCOL_ECHO:-1}"
         export PVG_VULKAN_TAHOE_EAGER_DEVICE="${PVG_VULKAN_TAHOE_EAGER_DEVICE:-1}"
@@ -265,7 +286,6 @@ case "$VM_GFX_DEVICE" in
         export PVG_VULKAN_TAHOE_MAPPER_XREG_REMAP="${PVG_VULKAN_TAHOE_MAPPER_XREG_REMAP:-1}"
         export PVG_VULKAN_TAHOE_MAPPER_LAYOUT="${PVG_VULKAN_TAHOE_MAPPER_LAYOUT:-1}"
         export PVG_VULKAN_TAHOE_TYPE9_CENSUS="${PVG_VULKAN_TAHOE_TYPE9_CENSUS:-1}"
-        export PVG_VULKAN_GUEST_IMPORT="${PVG_VULKAN_GUEST_IMPORT:-off}"
         ;;
     none)
         ;;
@@ -290,7 +310,7 @@ exec taskset -c "$PCORE_SET" "$QEMU_BIN" \
     -drive "file=${AUX_RAW},if=pflash,format=raw,readonly=on" \
     -drive "file=${DISK_PFLASH_FILE},if=pflash,format=raw,readonly=on" \
     -drive "file=${AUX_OVERLAY},if=none,id=aux,format=qcow2,cache=writeback" \
-    -drive "file=${DISK_OVERLAY},if=none,id=root,format=qcow2,cache=writeback,discard=unmap" \
+    -drive "file=${DISK_OVERLAY},if=none,id=root,format=qcow2,cache=writeback,discard=unmap,l2-cache-size=16M" \
     -device "vmapple-virtio-blk-pci,variant=aux,drive=aux,romfile=" \
     -device "vmapple-virtio-blk-pci,variant=root,drive=root,romfile=" \
     -drive "file=${SEED_IMG},if=none,id=seed,format=raw,readonly=on" \

@@ -911,6 +911,24 @@ pub const PASS_CHURN: &str = "PVG_VULKAN_PASS_CHURN";
 /// settle it, and the arm and its `bext_*` census stay so that they can.
 pub const EXTENT_NARROW: &str = "PVG_VULKAN_EXTENT_NARROW";
 
+/// **Default off.** `on` discards per-present CPU scanout capture and
+/// `HostAction::ScanoutUpdate` delivery when no host window is active (for
+/// example under QEMU `-display none` in headless CI), acknowledging
+/// `note_present_paint_consumed` directly at the end of `device_drain`.
+///
+/// This avoids full-frame CPU readbacks and QEMU console paint stalls for a
+/// surface no display consumer will ever read, without affecting windowed or
+/// active-console runs (`window_active == true` already skips `ScanoutUpdate`,
+/// and leaving this unset preserves console painting).
+pub const HEADLESS_DISCARD_SCANOUT: &str = "PVG_VULKAN_HEADLESS_DISCARD_SCANOUT";
+
+/// Numeric override for the display refresh rate (Hz) advertised in the guest
+/// display descriptor and used to pace VBL delivery. Defaults to
+/// [`crate::model::DISPLAY_REFRESH_HZ`] (120 Hz) and clamps to `1..=240`.
+/// Lower values (e.g. `15`) reduce headless compositor wakeups when running
+/// without an interactive display.
+pub const DISPLAY_REFRESH_HZ: &str = "PVG_VULKAN_DISPLAY_REFRESH_HZ";
+
 /// What one variable says, including the two ways it says nothing usable.
 ///
 /// Four states rather than a `bool` because "unset", "explicitly on" and
@@ -973,7 +991,41 @@ pub fn switch(name: &str) -> Switch {
     read(name).0
 }
 
-/// Every variable this device reads.
+/// Parse a positive `u32` string clamped to `min..=max`.
+pub(crate) fn parse_u32_clamped(
+    raw: Option<&str>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> (u32, Option<String>) {
+    let Some(value) = raw else {
+        return (default, None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return (default, None);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(parsed) => (parsed.clamp(min, max), None),
+        Err(_) => (default, Some(value.to_owned())),
+    }
+}
+
+/// Parse a positive `u32` environment override clamped to `min..=max`.
+///
+/// Returns `(value, raw_unrecognized)`:
+/// - Unset or empty -> `(default, None)`.
+/// - Valid decimal `u32` -> `(parsed.clamp(min, max), None)`.
+/// - Non-numeric / negative / overflowing -> `(default, Some(raw))`.
+pub fn read_u32_clamped(name: &str, default: u32, min: u32, max: u32) -> (u32, Option<String>) {
+    let Some(raw) = std::env::var_os(name) else {
+        return (default, None);
+    };
+    let value = raw.to_string_lossy();
+    parse_u32_clamped(Some(value.as_ref()), default, min, max)
+}
+
+/// Every boolean [`Switch`] variable this device reads.
 ///
 /// The one place the set is enumerable. A boot line built from this reports what
 /// an operator actually set, which is the difference between a bug report that
@@ -984,7 +1036,7 @@ pub fn switch(name: &str) -> Switch {
 /// Nothing enforces that a new `pub const` above is added to this list; the rule
 /// is stated and honestly unenforced. What keeps it small is that the list is
 /// next to the constants, and [`report_line`] is the only consumer.
-pub const ALL: [&str; 27] = [
+pub const ALL: [&str; 28] = [
     TAHOE_PROTOCOL_ECHO,
     TAHOE_EAGER_DEVICE,
     TAHOE_MAPPER_XREG_CENSUS,
@@ -1017,9 +1069,11 @@ pub const ALL: [&str; 27] = [
     LAYOUT_CHURN,
     PASS_CHURN,
     EXTENT_NARROW,
+    HEADLESS_DISCARD_SCANOUT,
 ];
 
-/// The state of every variable in [`ALL`], for the one-shot boot line.
+/// The state of every variable in [`ALL`] plus numeric overrides, for the
+/// one-shot boot line.
 ///
 /// Unset variables are on the line too, and deliberately: the reading a report
 /// needs is "these five are the whole set and four of them are default", not a
@@ -1039,6 +1093,27 @@ pub fn report_line() -> String {
         };
         out.push_str(&format!(" {}={state}", short.to_ascii_lowercase()));
     }
+    let refresh_state = match std::env::var_os(DISPLAY_REFRESH_HZ) {
+        None => "unset".to_owned(),
+        Some(raw) => {
+            let value = raw.to_string_lossy().into_owned();
+            if value.trim().is_empty() {
+                "unset".to_owned()
+            } else {
+                let (hz, bad) = read_u32_clamped(
+                    DISPLAY_REFRESH_HZ,
+                    crate::model::DISPLAY_REFRESH_HZ,
+                    crate::model::DISPLAY_REFRESH_HZ_MIN,
+                    crate::model::DISPLAY_REFRESH_HZ_MAX,
+                );
+                match bad {
+                    Some(raw_bad) => format!("unrecognized({raw_bad})"),
+                    None => hz.to_string(),
+                }
+            }
+        }
+    };
+    out.push_str(&format!(" display_refresh_hz={refresh_state}"));
     out
 }
 
@@ -1186,5 +1261,40 @@ mod tests {
             line.contains("guest_import=unrecognized(disabled)"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn display_refresh_hz_parses_clamps_and_reports() {
+        // Use the isolated probe key so parallel drain tests reading
+        // PVG_VULKAN_DISPLAY_REFRESH_HZ never observe transient mutations.
+        let probe_hz = |val: Option<&str>| {
+            with_probe(val, || {
+                read_u32_clamped(
+                    "PVG_VULKAN_TEST_PROBE",
+                    crate::model::DISPLAY_REFRESH_HZ,
+                    crate::model::DISPLAY_REFRESH_HZ_MIN,
+                    crate::model::DISPLAY_REFRESH_HZ_MAX,
+                )
+            })
+        };
+
+        assert_eq!(probe_hz(None), (crate::model::DISPLAY_REFRESH_HZ, None));
+        assert_eq!(probe_hz(Some("")), (crate::model::DISPLAY_REFRESH_HZ, None));
+        assert_eq!(probe_hz(Some("   ")), (crate::model::DISPLAY_REFRESH_HZ, None));
+        assert_eq!(probe_hz(Some(" 15 \n")), (15, None));
+        assert_eq!(probe_hz(Some("0")), (crate::model::DISPLAY_REFRESH_HZ_MIN, None));
+        assert_eq!(probe_hz(Some("999")), (crate::model::DISPLAY_REFRESH_HZ_MAX, None));
+        assert_eq!(
+            probe_hz(Some("fast")),
+            (crate::model::DISPLAY_REFRESH_HZ, Some("fast".to_owned()))
+        );
+        assert_eq!(
+            probe_hz(Some("-5")),
+            (crate::model::DISPLAY_REFRESH_HZ, Some("-5".to_owned()))
+        );
+
+        let line = report_line();
+        assert!(line.contains(" display_refresh_hz="), "{line}");
+        assert!(line.contains(" headless_discard_scanout="), "{line}");
     }
 }

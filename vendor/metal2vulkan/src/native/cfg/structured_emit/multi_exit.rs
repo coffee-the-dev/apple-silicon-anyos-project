@@ -386,11 +386,51 @@ pub(in crate::native) fn synth_multi_latch_continue(
         }
     }
 
-    // Redirect each latch's header edge to the new single latch `L`.
+    // Analyze the pre-redirect loop nesting so we never steal `!llvm.loop` metadata from a latch
+    // that also latches a strictly nested inner loop (its metadata belongs to the inner loop).
+    // Only propagate `!llvm.loop` onto `L` when EVERY latch in `latches` owns no inner back-edge
+    // and carries the exact same `Some(md)`.
+    let pre_forest = crate::native::cfg::loopforest::analyze(blocks);
+    let mut inner_backedge_latches: HashSet<&str> = HashSet::new();
+    let mut unanimous_md: Option<u32> = None;
+    let mut all_match = true;
     for l in &latches {
+        let Some(b) = blocks.iter().find(|b| &b.name == l) else {
+            all_match = false;
+            continue;
+        };
+        let Some(t) = &b.typed else {
+            all_match = false;
+            continue;
+        };
+        let has_inner_backedge = t
+            .terminator
+            .successors()
+            .into_iter()
+            .any(|s| s != header && pre_forest.dominates(header, s) && pre_forest.dominates(s, l));
+        if has_inner_backedge {
+            inner_backedge_latches.insert(l.as_str());
+            all_match = false;
+            continue;
+        }
+        match (t.loop_md, unanimous_md) {
+            (Some(md), None) => unanimous_md = Some(md),
+            (Some(md), Some(prev)) if md == prev => {}
+            _ => all_match = false,
+        }
+    }
+    let merged_loop_md = if all_match { unanimous_md } else { None };
+
+    // Redirect each latch's header edge to the new single latch `L`. Leave `loop_md` intact on
+    // any latch that still latches an inner loop; clear it on pure outer latches once folded.
+    for l in &latches {
+        let keep_inner_md = inner_backedge_latches.contains(l.as_str());
         if let Some(b) = blocks.iter_mut().find(|b| &b.name == l) {
             if let Some(t) = &mut b.typed {
                 t.redirect_successor(header, &new_latch);
+                if !keep_inner_md {
+                    t.loop_md = None;
+                }
             }
         }
     }
@@ -407,6 +447,7 @@ pub(in crate::native) fn synth_multi_latch_continue(
             &[format!("br label {header}")],
             &std::collections::HashMap::new(),
         )?;
+        blk.loop_md = merged_loop_md;
         for (merged, ty, merged_typed) in &typed_value_phis {
             blk.push_value_phi(merged, ty, merged_typed);
         }

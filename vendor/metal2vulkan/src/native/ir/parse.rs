@@ -149,6 +149,7 @@ impl LlModule {
                 || imageblock_shared_cells
                 || imageblock_nonzero_byte_field,
         );
+        let loop_unroll_controls = parse_loop_unroll_controls(ll);
         let mut module = Self {
             types,
             functions,
@@ -170,6 +171,8 @@ impl LlModule {
             metadata_byte_buffer_params,
             metadata_data_buffer_params,
             raw_buffer_params: HashSet::new(),
+            raw_workgroup_globals: HashSet::new(),
+            loop_unroll_controls,
         };
         module.infer_metadata_buffer_pointees(kern, entry_name);
         module.infer_pointer_pointees();
@@ -181,6 +184,132 @@ impl LlModule {
         module.propagate_raw_buffer_params();
         Ok(module)
     }
+}
+
+/// Resolve AIR `!llvm.loop` metadata nodes into SPIR-V `LoopControl` hints without touching the
+/// stage-metadata parser counter. Supports `llvm.loop.unroll.{enable,full}` -> `UNROLL` and
+/// `llvm.loop.unroll.disable` -> `DONT_UNROLL` across nested metadata tuples; conflicting hints on
+/// the same loop resolve conservatively to none.
+fn parse_loop_unroll_controls(ll: &str) -> HashMap<u32, spirv::LoopControl> {
+    let mut nodes: HashMap<u32, &str> = HashMap::new();
+    for line in ll.lines() {
+        let trimmed = strip_comment(line).trim();
+        let Some(rest) = trimmed.strip_prefix('!') else {
+            continue;
+        };
+        let Some((id_str, rhs)) = rest.split_once(" = ") else {
+            continue;
+        };
+        let Ok(id) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let rhs = rhs.trim();
+        let Some(inner) = rhs
+            .strip_prefix("!{")
+            .or_else(|| rhs.strip_prefix("distinct !{"))
+        else {
+            continue;
+        };
+        let Some(body) = inner.strip_suffix('}') else {
+            continue;
+        };
+        nodes.insert(id, body);
+    }
+    if nodes.is_empty() {
+        return HashMap::new();
+    }
+
+    fn scan_node_flags(
+        id: u32,
+        nodes: &HashMap<u32, &str>,
+        visited: &mut HashSet<u32>,
+        depth: u32,
+        saw_enable: &mut bool,
+        saw_disable: &mut bool,
+    ) {
+        if depth > 8 || !visited.insert(id) {
+            return;
+        }
+        let Some(&body) = nodes.get(&id) else {
+            return;
+        };
+        if body.contains("\"llvm.loop.unroll.enable\"")
+            || body.contains("\"llvm.loop.unroll.full\"")
+        {
+            *saw_enable = true;
+        }
+        if body.contains("\"llvm.loop.unroll.disable\"") {
+            *saw_disable = true;
+        }
+        // Scan unquoted `!N` child metadata references, skipping string literal contents.
+        let bytes = body.as_bytes();
+        let mut idx = 0;
+        let mut in_string = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if in_string {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = false;
+                }
+                idx += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                idx += 1;
+                continue;
+            }
+            if b == b'!' && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit() {
+                let start = idx + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if let Ok(child_id) = body[start..end].parse::<u32>() {
+                    scan_node_flags(
+                        child_id,
+                        nodes,
+                        visited,
+                        depth + 1,
+                        saw_enable,
+                        saw_disable,
+                    );
+                }
+                idx = end;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    for &id in nodes.keys() {
+        let mut visited = HashSet::new();
+        let mut saw_enable = false;
+        let mut saw_disable = false;
+        scan_node_flags(
+            id,
+            &nodes,
+            &mut visited,
+            0,
+            &mut saw_enable,
+            &mut saw_disable,
+        );
+        match (saw_enable, saw_disable) {
+            (true, false) => {
+                out.insert(id, spirv::LoopControl::UNROLL);
+            }
+            (false, true) => {
+                out.insert(id, spirv::LoopControl::DONT_UNROLL);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]

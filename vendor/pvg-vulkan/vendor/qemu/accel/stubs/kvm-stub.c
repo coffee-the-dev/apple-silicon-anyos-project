@@ -134,6 +134,22 @@ uint32_t kvm_dirty_ring_size(void)
     return 0;
 }
 
+bool kvm_sync_dirty_log_bql_free(void)
+{
+    return false;
+}
+
+bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size)
+{
+    return false;
+}
+
+bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
+                                         size_t count)
+{
+    return false;
+}
+
 bool kvm_hwpoisoned_mem(void)
 {
     return false;

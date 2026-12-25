@@ -110,6 +110,11 @@ pub struct BoundBuffer {
     pub gva: u64,
     /// Byte length the runs cover, and the bind's `total_len`.
     pub span: u64,
+    /// Page-aligned guest physical addresses covering `[gva, gva + span)` in
+    /// window order — cached beside `runs` so writable compute dispatches and
+    /// zero-copy buffer-backed textures can report exact pages to `HostWrites`
+    /// and `GatherWitness` without re-walking guest page tables.
+    pub gpas: Arc<Vec<u64>>,
     /// Host-pointer spans the CPU gather walks.
     pub runs: Arc<Vec<GuestRun>>,
     /// The same bytes as bounded references into this process's import, when
@@ -358,6 +363,7 @@ mod tests {
         BoundBuffer {
             gva,
             span,
+            gpas: Arc::new(Vec::new()),
             runs: Arc::new(Vec::new()),
             pages: None,
         }

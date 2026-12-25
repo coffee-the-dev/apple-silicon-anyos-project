@@ -1206,13 +1206,28 @@ pub struct ComputeRequest {
     pub samplers: Vec<SamplerResource>,
     /// Storage images (binding, format, geometry, seed bytes); always read back.
     pub storage_images: Vec<ComputeStorageImageResource>,
+    /// When `true`, more dispatches follow inside the same `SEGMENT_TYPE_COMPUTE`
+    /// command encoder with no intervening completion stamp, event, or CPU read,
+    /// so writable resident `DEVICE_LOCAL` compute buffers may keep their GPU
+    /// writes resident and defer guest-RAM scatter until the segment flushes.
+    pub defer_scatter: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct ComputeOutput {
-    /// Writable-buffer readbacks only. Read-only descriptors never cross the
-    /// device→host boundary after dispatch.
+    /// Writable-buffer readbacks that were not already landed directly in guest
+    /// RAM by the engine. Read-only descriptors and guest-RAM-direct writable
+    /// descriptors never cross the device→host CPU readback boundary.
     pub buffers: Vec<ComputeBufferOutput>,
+    /// Writable buffer bindings whose post-dispatch bytes were already landed
+    /// directly in guest RAM (via zero-copy import bind, GPU scatter/copy, or
+    /// direct mapped host-run scatter), or are held dirty in a resident
+    /// `DEVICE_LOCAL` compute buffer awaiting end-of-segment scatter.
+    pub buffers_landed_in_guest: Vec<u32>,
+    /// Unique `resident_id`s whose resident `DEVICE_LOCAL` compute buffer slot
+    /// was written directly by this dispatch (licensing the runtime witness to
+    /// advance their `pages_epoch` when no other writable window aliased them).
+    pub resident_buffers_updated: Vec<u64>,
     /// Image readbacks in request order (same length as `storage_images`).
     ///
     /// A third case used to leave this empty too: the dispatch copied into an
@@ -1222,12 +1237,104 @@ pub struct ComputeOutput {
     pub images: Vec<Vec<u8>>,
 }
 
+/// Residency metadata supplied by the runtime's `ComputeBufferWitness` for a
+/// large scattered compute buffer.
+#[derive(Clone, Debug)]
+pub struct ComputeBufferResidency {
+    /// Stable monotonic identity for this resident `DEVICE_LOCAL` buffer slot.
+    pub resident_id: u64,
+    /// Monotonic content generation. Preserved iff guest CPU stores and
+    /// external host writes are provably quiet since last population/update.
+    pub generation: u64,
+    /// Generation that the resident `DEVICE_LOCAL` slot must already hold for
+    /// `patch_runs` to be applied incrementally (`0` when `patch_runs` is
+    /// `None`). If the engine slot's current generation does not match (e.g.,
+    /// evicted by idle drain or recreated after device loss), the engine fails
+    /// closed to a full gather.
+    pub base_generation: u64,
+    /// True iff the witness vouches that the resident `DEVICE_LOCAL` slot
+    /// already holds current bytes, licensing the engine to skip pre-dispatch
+    /// guest gather on a cache hit.
+    pub vouched: bool,
+    /// Bounded set of dirty guest-RAM sub-runs to patch into the existing
+    /// resident `DEVICE_LOCAL` slot before dispatch instead of re-gathering the
+    /// entire buffer. `Some` only when `vouched == false` and both guest-CPU
+    /// and host-write witnesses produced exact bounded dirty page deltas.
+    pub patch_runs: Option<std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>>,
+}
+
+impl PartialEq for ComputeBufferResidency {
+    fn eq(&self, other: &Self) -> bool {
+        self.resident_id == other.resident_id
+            && self.generation == other.generation
+            && self.base_generation == other.base_generation
+            && self.vouched == other.vouched
+            && match (&self.patch_runs, &other.patch_runs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ComputeBufferResidency {}
+
 #[derive(Debug)]
 pub struct ComputeBufferResource {
     pub binding: u32,
-    pub bytes: Vec<u8>,
+    /// Backing content: either CPU-staged bytes or zero-copy guest-RAM runs.
+    /// Multiple bindings in one dispatch may share one coalesced `BufferContent`
+    /// (same `Arc` pointer) at distinct `(offset, range)` slices.
+    pub content: BufferContent,
+    /// Byte offset inside `content` where this descriptor binding starts.
+    pub offset: u64,
+    /// Byte length exposed to the shader starting at `offset`
+    /// (`offset + range <= content.len()`).
+    pub range: u64,
     /// Structurally proven write access in the SPIR-V pointer-use graph.
     pub writable: bool,
+    /// Optional residency witness identity for skipping redundant pre-dispatch
+    /// guest gathers and reusing cached GPU gather/scatter run tables.
+    pub residency: Option<ComputeBufferResidency>,
+}
+
+impl ComputeBufferResource {
+    /// Standalone CPU-staged compute buffer (`offset = 0`, `range = bytes.len()`).
+    pub fn from_bytes(binding: u32, bytes: Vec<u8>, writable: bool) -> Self {
+        let range = bytes.len() as u64;
+        Self {
+            binding,
+            content: BufferContent::from(bytes),
+            offset: 0,
+            range,
+            writable,
+            residency: None,
+        }
+    }
+
+    /// Guest-RAM-backed compute buffer bound at `(offset, range)` inside `src`.
+    pub fn from_guest_runs(
+        binding: u32,
+        src: GuestRunSource,
+        offset: u64,
+        range: u64,
+        writable: bool,
+    ) -> Self {
+        Self {
+            binding,
+            content: BufferContent::GuestRuns(src),
+            offset,
+            range,
+            writable,
+            residency: None,
+        }
+    }
+
+    /// Attach resident compute-buffer witness metadata to this binding.
+    pub fn with_residency(mut self, residency: ComputeBufferResidency) -> Self {
+        self.residency = Some(residency);
+        self
+    }
 }
 
 #[derive(Debug)]

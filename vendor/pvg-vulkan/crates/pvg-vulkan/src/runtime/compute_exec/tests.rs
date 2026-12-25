@@ -532,6 +532,7 @@ fn accum_stage_in_tg_imageblock_and_control_fail_closed() {
         acc,
         session: None,
         block: None,
+        ..Default::default()
     };
     let mut cmd = ComputeCommand::default();
     // Empty start-do-while encodes without a condition buffer.
@@ -2624,4 +2625,760 @@ fn tile_outputs_map_from_their_dedicated_binding_band_into_compute_texture_slots
         metal2vulkan::reflect::TEXTURE_BINDING_BASE + tile_output_texture_index(0).unwrap(),
         metal2vulkan::reflect::IMAGEBLOCK_OUTPUT_BINDING_BASE
     );
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn compute_buffer_windows_coalesce_overlapping_aligned_offsets_and_split_disjoint_or_unaligned() {
+    const MIB: u64 = 1 << 20;
+    let binds = vec![
+        ResolvedComputeBind {
+            binding: 0,
+            buffer_ref: 10,
+            base_gva: 0x1000_0000,
+            alloc_size: 400 * MIB,
+            offset: 0,
+            span: 400 * MIB,
+            writable: false,
+            source_index: 0,
+        },
+        ResolvedComputeBind {
+            binding: 1,
+            buffer_ref: 10,
+            base_gva: 0x1000_0000,
+            alloc_size: 400 * MIB,
+            offset: 100 * MIB,
+            span: 300 * MIB,
+            writable: true,
+            source_index: 1,
+        },
+        // Unaligned offset inside the same buffer must stay standalone so its
+        // descriptor binds at offset 0.
+        ResolvedComputeBind {
+            binding: 2,
+            buffer_ref: 10,
+            base_gva: 0x1000_0000,
+            alloc_size: 400 * MIB,
+            offset: 100 * MIB + 12,
+            span: 256,
+            writable: false,
+            source_index: 2,
+        },
+        // Distinct buffer ref stays in its own window.
+        ResolvedComputeBind {
+            binding: 3,
+            buffer_ref: 11,
+            base_gva: 0x5000_0000,
+            alloc_size: 64 * MIB,
+            offset: 0,
+            span: 64 * MIB,
+            writable: true,
+            source_index: 3,
+        },
+    ];
+    let windows = coalesce_compute_buffer_windows(&binds, 256, u32::MAX as u64);
+    assert_eq!(windows.len(), 3);
+    assert_eq!(windows[0].buffer_ref, 10);
+    assert_eq!(windows[0].start_offset, 0);
+    assert_eq!(windows[0].span, 400 * MIB);
+    assert_eq!(windows[0].members.len(), 2);
+    assert_eq!(windows[1].buffer_ref, 10);
+    assert_eq!(windows[1].start_offset, 100 * MIB + 12);
+    assert_eq!(windows[1].members.len(), 1);
+    assert_eq!(windows[2].buffer_ref, 11);
+    assert_eq!(windows[2].members.len(), 1);
+
+    // Disjoint sub-ranges of the same buffer must not coalesce across a gap.
+    let disjoint = vec![
+        ResolvedComputeBind {
+            binding: 0,
+            buffer_ref: 20,
+            base_gva: 0x2000_0000,
+            alloc_size: 400 * MIB,
+            offset: 0,
+            span: 4096,
+            writable: false,
+            source_index: 0,
+        },
+        ResolvedComputeBind {
+            binding: 1,
+            buffer_ref: 20,
+            base_gva: 0x2000_0000,
+            alloc_size: 400 * MIB,
+            offset: 200 * MIB,
+            span: 200 * MIB,
+            writable: true,
+            source_index: 1,
+        },
+    ];
+    let split = coalesce_compute_buffer_windows(&disjoint, 256, u32::MAX as u64);
+    assert_eq!(split.len(), 2, "disjoint intervals must not gather the gap");
+
+    // An intervening unaligned offset (12) sorting between two aligned
+    // overlapping bindings (0 and 100 MiB) on the same buffer_ref must NOT
+    // prevent 0 and 100 MiB from coalescing into a single shared window.
+    let interleaved = vec![
+        ResolvedComputeBind {
+            binding: 0,
+            buffer_ref: 30,
+            base_gva: 0x3000_0000,
+            alloc_size: 400 * MIB,
+            offset: 0,
+            span: 400 * MIB,
+            writable: true,
+            source_index: 0,
+        },
+        ResolvedComputeBind {
+            binding: 1,
+            buffer_ref: 30,
+            base_gva: 0x3000_0000,
+            alloc_size: 400 * MIB,
+            offset: 12,
+            span: 64,
+            writable: false,
+            source_index: 1,
+        },
+        ResolvedComputeBind {
+            binding: 2,
+            buffer_ref: 30,
+            base_gva: 0x3000_0000,
+            alloc_size: 400 * MIB,
+            offset: 100 * MIB,
+            span: 300 * MIB,
+            writable: true,
+            source_index: 2,
+        },
+    ];
+    let merged = coalesce_compute_buffer_windows(&interleaved, 256, u32::MAX as u64);
+    assert_eq!(
+        merged.len(),
+        2,
+        "aligned bindings at 0 and 100 MiB must still coalesce despite offset 12 between them"
+    );
+    assert_eq!(merged[0].start_offset, 0);
+    assert_eq!(merged[0].span, 400 * MIB);
+    assert_eq!(
+        merged[0].members.iter().map(|m| m.binding).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert_eq!(merged[1].start_offset, 12);
+    assert_eq!(
+        merged[1].members.iter().map(|m| m.binding).collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn written_window_page_range_slices_aligned_unaligned_and_fails_closed() {
+    // 4 KiB pages (`page_shift = 12`), window starts mid-page at `0x1_0800`,
+    // spans `0x3000` bytes across 4 pages: `[0x1_0000, 0x1_1000, 0x1_2000, 0x1_3000]`.
+    assert_eq!(
+        written_window_page_range(0x1_0800, 0, 0x1000, 0x1800, 12, 4),
+        Some(1..=2)
+    );
+    // Single-byte write at the last byte of page 0 stays on page 0.
+    assert_eq!(
+        written_window_page_range(0x1_0800, 0, 0x7ff, 1, 12, 4),
+        Some(0..=0)
+    );
+    // Straddling the page 0 -> page 1 boundary includes both pages.
+    assert_eq!(
+        written_window_page_range(0x1_0800, 0, 0x7ff, 2, 12, 4),
+        Some(0..=1)
+    );
+    // 16 KiB arm64 pages (`page_shift = 14`), non-zero window start offset.
+    assert_eq!(
+        written_window_page_range(0x10_0000, 0x4000, 0x8000, 0x8000, 14, 6),
+        Some(1..=2)
+    );
+    // Out-of-bounds or zero-length members return `None` so callers fail closed.
+    assert_eq!(
+        written_window_page_range(0x1_0800, 0, 0x1000, 0, 12, 4),
+        None
+    );
+    assert_eq!(
+        written_window_page_range(0x1_0000, 0x2000, 0x1000, 0x1000, 12, 4),
+        None
+    );
+    assert_eq!(
+        written_window_page_range(0x1_0000, 0, 0x3000, 0x2000, 12, 4),
+        None
+    );
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn page_scoped_compute_host_writes_preserve_disjoint_witnesses_and_invalidate_overlapping() {
+    use crate::runtime::gather_witness::{note_gather, GatherKey, GatherRail, GatherVouch, GatherWindow};
+    use crate::runtime::gva_store_witness::{note_store, reach, GvaTargetKey, GvaWriteReach};
+    use crate::runtime::host_writes::HostWriteVerdict;
+
+    let mut host = FakeHost::new();
+    host.stable_map_pages = true;
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let page_size = state.page_size();
+
+    // Provision one contiguous guest RAMBlock covering PFNs 0..64 (1 MiB) so
+    // `FakeHost::map_pages` returns stable RAMBlock aliases (matching QEMU).
+    host.map_range(0, 64 * page_size as usize, 0);
+
+    // Helper to define a 1-level arm64e task page table mapping GVA pages
+    // `0..pfns.len()` to the given guest physical PFNs.
+    let define_task_with_pfns = |host: &mut FakeHost,
+                                 state: &mut DeviceState,
+                                 task_id: u32,
+                                 dir_pfn: u32,
+                                 root_pfn: u32,
+                                 pfns: &[u32]| {
+        let dir_gpa = (dir_pfn as u64) << PAGE_SHIFT_ARM64E;
+        let root_gpa = (root_pfn as u64) << PAGE_SHIFT_ARM64E;
+        let mut d = [0u8; 8];
+        st32(&mut d[DIRECTORY_ROOT_PFN as usize..], root_pfn);
+        st32(&mut d[DIRECTORY_DEPTH as usize..], 1);
+        host.write_gpa(dir_gpa, &d).unwrap();
+        for (i, &pfn) in pfns.iter().enumerate() {
+            let mut pte = [0u8; 4];
+            st32(&mut pte, pfn);
+            host.write_gpa(root_gpa + (i as u64) * 4, &pte).unwrap();
+        }
+        state.define_task(task_id, 0x1000 * task_id as u64, dir_pfn);
+    };
+
+    // Task 1 (UI compositor): GVA pages 0..4 -> physical PFNs 10..14.
+    // Task 5 (compute):       GVA pages 0..4 -> disjoint physical PFNs 20..24,
+    //                         GVA pages 4..8 -> cross-task shared PFNs [24, 25, 12, 27]
+    //                                           (page 12 aliases task 1's UI texture!).
+    define_task_with_pfns(&mut host, &mut state, 1, 2, 3, &[10, 11, 12, 13]);
+    define_task_with_pfns(
+        &mut host,
+        &mut state,
+        5,
+        4,
+        5,
+        &[20, 21, 22, 23, 24, 25, 12, 27],
+    );
+
+    let span = 4 * page_size;
+    let ui_resolved = crate::runtime::draw::resolve_bound_buffer_runs(
+        &mut state,
+        &mut host,
+        1,
+        10,
+        0,
+        0,
+        span,
+        None,
+    )
+    .expect("task 1 UI buffer runs must resolve");
+    let compute_disjoint = crate::runtime::draw::resolve_bound_buffer_runs(
+        &mut state,
+        &mut host,
+        5,
+        20,
+        0,
+        0,
+        span,
+        None,
+    )
+    .expect("task 5 disjoint compute buffer runs must resolve");
+    let compute_shared = crate::runtime::draw::resolve_bound_buffer_runs(
+        &mut state,
+        &mut host,
+        5,
+        21,
+        4 * page_size,
+        0,
+        span,
+        None,
+    )
+    .expect("task 5 shared-page compute buffer runs must resolve");
+
+    assert_eq!(ui_resolved.gpas.len(), 4);
+    assert_eq!(compute_disjoint.gpas.len(), 4);
+    assert!(
+        ui_resolved
+            .gpas
+            .iter()
+            .all(|p| !compute_disjoint.gpas.contains(p)),
+        "task 1 and task 5 disjoint buffers must share zero GPAs"
+    );
+    assert!(
+        compute_shared.gpas.contains(&(12 * page_size)),
+        "cross-task shared buffer must alias PFN 12"
+    );
+
+    // Arm both `gather_witness` and `gva_store_witness` over task 1's UI pages.
+    let gw_key = GatherKey::TaskGva { task_id: 1, gva: 0 };
+    let gva_key = GvaTargetKey {
+        gva: 0,
+        generation: 0xbeef,
+        width: 128,
+        height: 128,
+        bgra: true,
+    };
+    let first = note_gather(
+        &mut state,
+        &mut host,
+        GatherRail::BufferTexture,
+        gw_key,
+        GatherWindow {
+            gpas: &ui_resolved.gpas,
+            runs: &ui_resolved.source.runs,
+            span,
+            page_size: page_size as usize,
+        },
+    );
+    assert_eq!(first.vouch, GatherVouch::Fresh);
+    note_store(&mut state, &mut host, gva_key, &ui_resolved.gpas);
+    assert_eq!(reach(&state, &host, gva_key), GvaWriteReach::Quiet);
+
+    // Task 5 writes to its disjoint compute buffer (PFNs 20..24): neither
+    // `gather_witness` nor `gva_store_witness` on task 1's UI pages may break.
+    let disjoint_range = written_window_page_range(
+        0,
+        0,
+        0,
+        span,
+        state.page_shift,
+        compute_disjoint.gpas.len(),
+    )
+    .unwrap();
+    state.note_host_wrote_page_slices(&[&compute_disjoint.gpas[disjoint_range]]);
+
+    let after_disjoint = note_gather(
+        &mut state,
+        &mut host,
+        GatherRail::BufferTexture,
+        gw_key,
+        GatherWindow {
+            gpas: &ui_resolved.gpas,
+            runs: &ui_resolved.source.runs,
+            span,
+            page_size: page_size as usize,
+        },
+    );
+    assert_eq!(
+        after_disjoint.vouch,
+        GatherVouch::Vouched,
+        "disjoint task-5 compute writes must keep task-1 UI texture witness vouched"
+    );
+    assert_eq!(after_disjoint.identity, first.identity);
+    assert_eq!(
+        reach(&state, &host, gva_key),
+        GvaWriteReach::Quiet,
+        "disjoint task-5 compute writes must keep task-1 GVA store witness quiet"
+    );
+
+    // Cross-task shared-surface compute write by task 5 touching PFN 12 MUST
+    // invalidate both task-1 witnesses immediately.
+    let shared_range = written_window_page_range(
+        4 * page_size,
+        0,
+        0,
+        span,
+        state.page_shift,
+        compute_shared.gpas.len(),
+    )
+    .unwrap();
+    state.note_host_wrote_page_slices(&[&compute_shared.gpas[shared_range]]);
+
+    let after_overlap = note_gather(
+        &mut state,
+        &mut host,
+        GatherRail::BufferTexture,
+        gw_key,
+        GatherWindow {
+            gpas: &ui_resolved.gpas,
+            runs: &ui_resolved.source.runs,
+            span,
+            page_size: page_size as usize,
+        },
+    );
+    assert_eq!(
+        after_overlap.vouch,
+        GatherVouch::Fresh,
+        "overlapping cross-task compute write must invalidate shared-GPA texture witness"
+    );
+    assert_ne!(after_overlap.identity.generation, first.identity.generation);
+    assert_eq!(
+        reach(&state, &host, gva_key),
+        GvaWriteReach::Host(HostWriteVerdict::Overlap),
+        "overlapping cross-task compute write must invalidate shared-GPA GVA store witness"
+    );
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn non_overlapping_updated_residents_blocks_aliased_and_subslice_aliased_buffers() {
+    use std::sync::Arc;
+
+    const P: u64 = 16384;
+    // Resident 1 owns full pages [10, 20, 30, 40], wrote sub-slice [10, 20].
+    let r1_full = Arc::new(vec![10 * P, 20 * P, 30 * P, 40 * P]);
+    let r1_sub = Arc::new(vec![10 * P, 20 * P]);
+    // Resident 2 owns disjoint pages [50, 60].
+    let r2_full = Arc::new(vec![50 * P, 60 * P]);
+    // Transient writable window aliases page 30 (inside r1_full, OUTSIDE r1_sub!).
+    let aliased_transient = Arc::new(vec![30 * P, 70 * P]);
+
+    // Case A: r1 and r2 are completely disjoint -> both advance `pages_epoch`.
+    let safe_disjoint = non_overlapping_updated_residents(
+        &[
+            (Some(1), Arc::clone(&r1_sub), 0..=1),
+            (Some(2), Arc::clone(&r2_full), 0..=1),
+        ],
+        &[(1, Arc::clone(&r1_full)), (2, Arc::clone(&r2_full))],
+        &[1, 2],
+    );
+    assert_eq!(safe_disjoint, vec![1, 2]);
+
+    // Case B: transient window writes page 30 (which is in r1's full resident
+    // page list even though r1 only wrote [10, 20]) -> r1 MUST NOT advance
+    // `pages_epoch`, while disjoint r2 still advances!
+    let safe_with_alias = non_overlapping_updated_residents(
+        &[
+            (Some(1), Arc::clone(&r1_sub), 0..=1),
+            (Some(2), Arc::clone(&r2_full), 0..=1),
+            (None, Arc::clone(&aliased_transient), 0..=1),
+        ],
+        &[(1, Arc::clone(&r1_full)), (2, Arc::clone(&r2_full))],
+        &[1, 2],
+    );
+    assert_eq!(
+        safe_with_alias,
+        vec![2],
+        "resident 1 must be excluded when another writable window aliases any page of its full resident span"
+    );
+
+    // Case C: two disjoint sub-slices of the SAME resident_id (1) do NOT conflict with each other.
+    let r1_sub2 = Arc::new(vec![30 * P, 40 * P]);
+    let safe_same_resident = non_overlapping_updated_residents(
+        &[
+            (Some(1), Arc::clone(&r1_sub), 0..=1),
+            (Some(1), Arc::clone(&r1_sub2), 0..=1),
+        ],
+        &[(1, Arc::clone(&r1_full))],
+        &[1],
+    );
+    assert_eq!(safe_same_resident, vec![1]);
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn compute_segment_sync_harvest_amortizes_per_segment_catches_active_ring_writes_and_fails_closed() {
+    use crate::runtime::compute_buffer_witness::{ComputeBufferWitness, ObserveParams};
+    use crate::runtime::compute_session::ComputeSegment;
+    use crate::runtime::guest_ram::{GuestRamImport, GuestRamRegion, GuestRef};
+    use crate::runtime::guest_ram_map::GuestWindowRun;
+    use crate::runtime::host_writes::HostWrites;
+    use std::sync::Arc;
+
+    const PAGE_SHIFT: u32 = 14;
+    const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+
+    let mut witness = ComputeBufferWitness::default();
+    let mut host = FakeHost::new();
+    let hw = HostWrites::default();
+    let gpas: Arc<Vec<u64>> = Arc::new((10u64..18).map(|p| p * PAGE_SIZE).collect());
+    let import = Arc::new(
+        GuestRamImport::new(
+            GuestRamRegion {
+                gpa_base: 0,
+                host_va: 0x7f00_0000_0000,
+                len: 32 * PAGE_SIZE,
+            },
+            1,
+        )
+        .expect("import"),
+    );
+    let pages: Vec<GuestWindowRun> = gpas
+        .iter()
+        .enumerate()
+        .map(|(i, &gpa)| GuestWindowRun {
+            window_offset: (i as u64) * PAGE_SIZE,
+            guest: GuestRef::new(Arc::clone(&import), import.slice(gpa, PAGE_SIZE).unwrap())
+                .unwrap(),
+        })
+        .collect();
+    let src = crate::backend::vulkan::engine::GuestRunSource {
+        runs: Arc::new(Vec::new()),
+        total_len: 8 * PAGE_SIZE,
+        row_length_texels: 0,
+        pages: Some(Arc::new(pages)),
+    };
+
+    let make_win = |base_gva: u64, start_offset: u64, span: u64| CoalescedBufferWindow {
+        buffer_ref: 7,
+        base_gva,
+        alloc_size: start_offset.saturating_add(span),
+        start_offset,
+        span,
+        members: Vec::new(),
+    };
+    let main_win = [make_win(0x1000_0000, 0, 8 * PAGE_SIZE)];
+    let other_gva_win = [make_win(0x2000_0000, 0, 8 * PAGE_SIZE)];
+
+    // Segment 1 (empty witness): zero harvests needed; dispatch 1 enrolls, dispatch 2 reuses.
+    let mut seg1 = ComputeSegment {
+        segment_id: 1,
+        ..ComputeSegment::default()
+    };
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        seg1.segment_id,
+        &mut seg1.harvested_for_segment,
+        &mut seg1.harvest_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 0);
+    assert!(!seg1.harvested_for_segment);
+    assert!(!seg1.harvest_ok);
+    let o1 = witness
+        .observe_window(
+            &mut host,
+            &hw,
+            ObserveParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x1000_0000,
+                start_offset: 0,
+                end: 8 * PAGE_SIZE,
+                offset_align: 16,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: seg1.segment_id,
+                harvest_ok: seg1.harvest_ok,
+                allow_enroll: true,
+                pinned: &[],
+            },
+        )
+        .expect("enroll");
+    assert!(!o1.vouched);
+
+    // Dispatch 2 in Segment 1: still zero harvests; same-segment reuse hits.
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        seg1.segment_id,
+        &mut seg1.harvested_for_segment,
+        &mut seg1.harvest_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 0);
+    let o1b = witness
+        .observe_window(
+            &mut host,
+            &hw,
+            ObserveParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x1000_0000,
+                start_offset: 0,
+                end: 8 * PAGE_SIZE,
+                offset_align: 16,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: seg1.segment_id,
+                harvest_ok: seg1.harvest_ok,
+                allow_enroll: true,
+                pinned: &[],
+            },
+        )
+        .expect("same-segment hit");
+    assert!(o1b.vouched);
+
+    // Unrelated task (e.g., WindowServer task 99) or unrelated GVA in Segment 2
+    // must NOT trigger a synchronous harvest even though task 1 has an enrolled
+    // resident buffer, and must NOT mark `harvested_for_segment = true`.
+    host.guest_wrote_page_unharvested(12 * PAGE_SIZE);
+    let mut seg_other_task = ComputeSegment {
+        segment_id: 20,
+        ..ComputeSegment::default()
+    };
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        99,
+        &main_win,
+        seg_other_task.segment_id,
+        &mut seg_other_task.harvested_for_segment,
+        &mut seg_other_task.harvest_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 0);
+    assert!(!seg_other_task.harvested_for_segment);
+    assert!(!seg_other_task.harvest_ok);
+
+    // Active-ring guest CPU write (no MMIO!) before Segment 2 with 3 dispatches:
+    // - Dispatch 0 touches only an unrelated non-resident GVA -> 0 harvests and
+    //   `harvested_for_segment` stays false.
+    // - Dispatch 1 touches the enrolled resident buffer -> harvests ONCE,
+    //   detects the dirty page, and sets `harvested_for_segment = true`.
+    // - Dispatch 2 reuses the segment's harvest without harvesting a second time.
+    let mut seg2 = ComputeSegment {
+        segment_id: 2,
+        ..ComputeSegment::default()
+    };
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &other_gva_win,
+        seg2.segment_id,
+        &mut seg2.harvested_for_segment,
+        &mut seg2.harvest_ok,
+    );
+    assert_eq!(
+        host.guest_write_harvest_calls, 0,
+        "unrelated non-resident dispatch must skip synchronous harvest"
+    );
+    assert!(
+        !seg2.harvested_for_segment,
+        "skipped dispatch must not suppress harvest for later resident dispatch in same segment"
+    );
+
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        seg2.segment_id,
+        &mut seg2.harvested_for_segment,
+        &mut seg2.harvest_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 1);
+    assert!(seg2.harvested_for_segment);
+    assert!(seg2.harvest_ok);
+    let o2a = witness
+        .observe_window(
+            &mut host,
+            &hw,
+            ObserveParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x1000_0000,
+                start_offset: 0,
+                end: 8 * PAGE_SIZE,
+                offset_align: 16,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: seg2.segment_id,
+                harvest_ok: seg2.harvest_ok,
+                allow_enroll: true,
+                pinned: &[],
+            },
+        )
+        .expect("patch dirty page");
+    assert!(!o2a.vouched);
+    assert_eq!(o2a.patch_runs.as_ref().map(|r| r.len()), Some(1));
+
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        seg2.segment_id,
+        &mut seg2.harvested_for_segment,
+        &mut seg2.harvest_ok,
+    );
+    assert_eq!(
+        host.guest_write_harvest_calls, 1,
+        "second dispatch in same segment must amortize the harvest"
+    );
+    let o2b = witness
+        .observe_window(
+            &mut host,
+            &hw,
+            ObserveParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x1000_0000,
+                start_offset: 0,
+                end: 8 * PAGE_SIZE,
+                offset_align: 16,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: seg2.segment_id,
+                harvest_ok: seg2.harvest_ok,
+                allow_enroll: true,
+                pinned: &[],
+            },
+        )
+        .expect("second dispatch in seg2 vouched");
+    assert!(o2b.vouched);
+
+    // Standalone dispatch (`segment_id == 0`) always harvests freshly when a
+    // matching resident buffer is referenced (and skips when unrelated).
+    let mut standalone_harvested = false;
+    let mut standalone_ok = false;
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &other_gva_win,
+        0,
+        &mut standalone_harvested,
+        &mut standalone_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 1);
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        0,
+        &mut standalone_harvested,
+        &mut standalone_ok,
+    );
+    assert_eq!(host.guest_write_harvest_calls, 2);
+    assert!(!standalone_harvested);
+    assert!(standalone_ok);
+
+    // Segment 3 on a host where off-BQL sync harvest is unsupported fails closed.
+    host.guest_write_sync_harvest_unsupported = true;
+    let mut seg3 = ComputeSegment {
+        segment_id: 3,
+        ..ComputeSegment::default()
+    };
+    sync_harvest_compute_segment(
+        &witness,
+        &mut host,
+        1,
+        &main_win,
+        seg3.segment_id,
+        &mut seg3.harvested_for_segment,
+        &mut seg3.harvest_ok,
+    );
+    assert!(!seg3.harvest_ok);
+    let o3 = witness
+        .observe_window(
+            &mut host,
+            &hw,
+            ObserveParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x1000_0000,
+                start_offset: 0,
+                end: 8 * PAGE_SIZE,
+                offset_align: 16,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: seg3.segment_id,
+                harvest_ok: seg3.harvest_ok,
+                allow_enroll: true,
+                pinned: &[],
+            },
+        )
+        .expect("unsupported host fails closed");
+    assert!(!o3.vouched);
+    assert_eq!(o3.base_generation, 0);
+    assert!(o3.patch_runs.is_none());
 }

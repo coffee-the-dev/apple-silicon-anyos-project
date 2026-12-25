@@ -128,7 +128,13 @@ fn entries() -> &'static HashMap<String, String> {
 /// Called from the one-time load, before the file is read, so a crash and the
 /// boot that follows it are separated by nothing the caller has to sequence.
 fn fold_surviving_breadcrumb() {
-    let Ok(meta) = std::fs::read_to_string(super::meta_path()) else {
+    for meta_file in [super::meta_path(), super::prewarm_meta_path()] {
+        fold_surviving_breadcrumb_at(&meta_file);
+    }
+}
+
+fn fold_surviving_breadcrumb_at(meta_file: &std::path::Path) {
+    let Ok(meta) = std::fs::read_to_string(meta_file) else {
         return;
     };
     let (what, key, stages) = parse_meta(&meta);
@@ -138,7 +144,7 @@ fn fold_surviving_breadcrumb() {
     for stage in stages {
         let _ = std::fs::remove_file(super::path(stage));
     }
-    let _ = std::fs::remove_file(super::meta_path());
+    let _ = std::fs::remove_file(meta_file);
     if key.is_empty() {
         crate::observe::fail(format!(
             "driver_quarantine reason=driver_quarantine_crash_unkeyed what={what} \
