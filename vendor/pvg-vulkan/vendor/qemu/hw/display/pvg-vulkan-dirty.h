@@ -20,6 +20,7 @@
 #ifndef PVG_VULKAN_DIRTY_H
 #define PVG_VULKAN_DIRTY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -79,13 +80,34 @@ int64_t pvg_vulkan_dirty_written_since(PVGVgpuDirty *d, uint64_t token,
 
 /*
  * Fold the hypervisor bitmap into every tracked set. **BQL thread only** —
- * this enables MemoryRegion dirty logging and drives the accelerator's
- * log_sync, neither of which is safe off the main thread.
+ * this path may enable MemoryRegion dirty logging (which is a MemoryRegion
+ * transaction requiring the BQL).
  *
- * Call it where the guest hands the device work, so that every guest store
- * ordered before that handoff is observed before the work runs. Cheap when
- * nothing is tracked or when no generation has been read since the last call.
+ * Call it where the guest hands the device work via MMIO, so that every guest
+ * store ordered before that handoff is observed before the work runs. Cheap
+ * when nothing is tracked or when no generation has been read since the last
+ * call.
  */
 void pvg_vulkan_dirty_harvest(PVGVgpuDirty *d);
+
+/*
+ * Synchronously fold the hypervisor dirty bitmap into every tracked set and
+ * re-arm stage-2 write protection before publishing updated generations.
+ *
+ * Safe to call off the BQL from an RCU-registered thread (such as the async
+ * FIFO drain thread while holding the device lock) when KVM bitmap logging is
+ * active without a dirty ring (`kvm_enabled() && !kvm_dirty_ring_enabled()`).
+ * Uses KVM's BQL-free slot sync/clear helpers directly rather than walking
+ * QEMU's non-RCU `memory_listeners` list, never acquires the BQL, and never
+ * enables new MemoryRegion logging (unlogged ranges remain conservative
+ * dirty/unarmed until a BQL harvest enables them).
+ *
+ * Returns true when a synchronous harvest ran to completion and re-armed write
+ * protection for all cleared pages, or false when off-BQL harvesting is
+ * unsupported on the active accelerator (e.g., HVF whose dirty-fault handler
+ * splits set_dirty and hv_vm_protect under BQL, KVM dirty-ring, or TCG) or
+ * failed — caller must fail closed rather than vouching across segments.
+ */
+bool pvg_vulkan_dirty_harvest_sync(PVGVgpuDirty *d);
 
 #endif /* PVG_VULKAN_DIRTY_H */

@@ -2014,6 +2014,297 @@ static void kvm_log_clear(MemoryListener *listener,
     }
 }
 
+bool kvm_sync_dirty_log_bql_free(void)
+{
+    KVMState *s = kvm_state;
+    KVMMemoryListener *kml;
+    bool ok = true;
+    int i;
+
+    if (!kvm_enabled() || kvm_dirty_ring_enabled() || !s) {
+        return false;
+    }
+
+    kml = &s->memory_listener;
+    kvm_slots_lock();
+    for (i = 0; i < kml->nr_slots_allocated; i++) {
+        KVMSlot *mem = &kml->slots[i];
+
+        if (mem->memory_size && (mem->flags & KVM_MEM_LOG_DIRTY_PAGES) &&
+            mem->dirty_bmap) {
+            if (kvm_slot_get_dirty_log(s, mem)) {
+                kvm_slot_sync_dirty_pages(mem);
+            } else {
+                ok = false;
+            }
+        }
+    }
+    kvm_slots_unlock();
+    return ok;
+}
+
+bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
+                                         size_t count)
+{
+    KVMState *s = kvm_state;
+    KVMMemoryListener *kml;
+    uint64_t psize = qemu_real_host_page_size();
+    uint64_t align_pages = 1ULL << KVM_CLEAR_LOG_SHIFT;
+    uint64_t total_size = 0;
+    uint64_t prev_end = 0;
+    uint64_t covered = 0;
+    bool have_prev = false;
+    int ret = 0, i;
+    size_t k;
+
+    if (!kvm_enabled() || kvm_dirty_ring_enabled() || !s) {
+        return false;
+    }
+    if (!s->manual_dirty_log_protect || count == 0) {
+        return true;
+    }
+    if (!ranges) {
+        return false;
+    }
+
+    /*
+     * Validate that every non-empty range is host-page-aligned, non-wrapping,
+     * sorted, and disjoint so `covered == total_size` cannot double-count an
+     * overlap.
+     */
+    for (k = 0; k < count; k++) {
+        uint64_t start = ranges[k].start;
+        uint64_t size = ranges[k].size;
+
+        if (size == 0) {
+            continue;
+        }
+        if (size > UINT64_MAX - start ||
+            !QEMU_IS_ALIGNED(start, psize) ||
+            !QEMU_IS_ALIGNED(size, psize) ||
+            size > UINT64_MAX - total_size) {
+            return false;
+        }
+        if (have_prev && start < prev_end) {
+            return false;
+        }
+        total_size += size;
+        prev_end = start + size;
+        have_prev = true;
+    }
+    if (total_size == 0) {
+        return true;
+    }
+
+    kml = &s->memory_listener;
+    kvm_slots_lock();
+    for (i = 0; i < kml->nr_slots_allocated; i++) {
+        KVMSlot *mem = &kml->slots[i];
+        uint64_t slot_last, slot_npages;
+        uint64_t min_pfn = UINT64_MAX;
+        uint64_t max_pfn = 0;
+        uint64_t slot_covered = 0;
+        uint64_t bmap_start, bmap_npages;
+        unsigned long *bmap_clear;
+        size_t first_idx = count;
+        size_t last_idx = 0;
+        bool any_bit = false;
+
+        if (!mem->memory_size ||
+            !(mem->flags & KVM_MEM_LOG_DIRTY_PAGES) ||
+            !mem->dirty_bmap) {
+            continue;
+        }
+        slot_last = mem->start_addr + (mem->memory_size - 1);
+
+        /* Pass 1: find overlapping ranges and bounding host-page span. */
+        for (k = 0; k < count; k++) {
+            uint64_t start = ranges[k].start;
+            uint64_t size = ranges[k].size;
+            uint64_t range_last, ov_start, ov_last, offset, len, p0, p1;
+
+            if (size == 0) {
+                continue;
+            }
+            if (start > slot_last) {
+                break;
+            }
+            range_last = start + (size - 1);
+            if (range_last < mem->start_addr) {
+                continue;
+            }
+            ov_start = MAX(start, mem->start_addr);
+            ov_last = MIN(range_last, slot_last);
+            offset = ov_start - mem->start_addr;
+            len = (ov_last - ov_start) + 1;
+            if (!QEMU_IS_ALIGNED(offset, psize) ||
+                !QEMU_IS_ALIGNED(len, psize)) {
+                ret = -EINVAL;
+                break;
+            }
+            p0 = offset / psize;
+            p1 = p0 + len / psize;
+            if (p0 < min_pfn) {
+                min_pfn = p0;
+            }
+            if (p1 > max_pfn) {
+                max_pfn = p1;
+            }
+            if (first_idx == count) {
+                first_idx = k;
+            }
+            last_idx = k;
+            slot_covered += len;
+        }
+        if (ret < 0) {
+            break;
+        }
+        if (first_idx == count) {
+            continue;
+        }
+
+        if (!QEMU_IS_ALIGNED(mem->memory_size, psize)) {
+            ret = -EINVAL;
+            break;
+        }
+        slot_npages = mem->memory_size / psize;
+        if (max_pfn > slot_npages) {
+            ret = -EINVAL;
+            break;
+        }
+
+        bmap_start = QEMU_ALIGN_DOWN(min_pfn, align_pages);
+        bmap_npages = QEMU_ALIGN_UP(max_pfn - bmap_start, align_pages);
+        if (bmap_npages > slot_npages - bmap_start) {
+            bmap_npages = slot_npages - bmap_start;
+        }
+        assert(bmap_start % BITS_PER_LONG == 0);
+
+        /*
+         * Defensive fallback if a slot ever exceeds UINT32_MAX host pages
+         * (>16 TiB on 4 KiB hosts).
+         */
+        if (unlikely(bmap_npages > UINT32_MAX)) {
+            for (k = first_idx; k <= last_idx; k++) {
+                uint64_t start = ranges[k].start;
+                uint64_t size = ranges[k].size;
+                uint64_t range_last, ov_start, ov_last, offset, len;
+
+                if (size == 0) {
+                    continue;
+                }
+                range_last = start + (size - 1);
+                if (range_last < mem->start_addr || start > slot_last) {
+                    continue;
+                }
+                ov_start = MAX(start, mem->start_addr);
+                ov_last = MIN(range_last, slot_last);
+                offset = ov_start - mem->start_addr;
+                len = (ov_last - ov_start) + 1;
+                ret = kvm_log_clear_one_slot(mem, kml->as_id, offset, len);
+                if (ret < 0) {
+                    break;
+                }
+            }
+            if (ret < 0) {
+                break;
+            }
+            covered += slot_covered;
+            continue;
+        }
+
+        /*
+         * Pass 2: build ONE sparse bitmap for this memslot containing ONLY
+         * bits that are BOTH inside `ranges[first_idx..=last_idx]` AND set in
+         * `mem->dirty_bmap` (already synced from kernel), then issue a single
+         * KVM_CLEAR_DIRTY_LOG ioctl (one mmu_lock + one remote TLB flush).
+         */
+        bmap_clear = bitmap_new(bmap_npages);
+        for (k = first_idx; k <= last_idx; k++) {
+            uint64_t start = ranges[k].start;
+            uint64_t size = ranges[k].size;
+            uint64_t range_last, ov_start, ov_last, offset, len, cur, end;
+
+            if (size == 0) {
+                continue;
+            }
+            range_last = start + (size - 1);
+            if (range_last < mem->start_addr || start > slot_last) {
+                continue;
+            }
+            ov_start = MAX(start, mem->start_addr);
+            ov_last = MIN(range_last, slot_last);
+            offset = ov_start - mem->start_addr;
+            len = (ov_last - ov_start) + 1;
+            cur = offset / psize;
+            end = cur + len / psize;
+
+            while (cur < end) {
+                unsigned long w_src = cur / BITS_PER_LONG;
+                unsigned long w_dst = (cur - bmap_start) / BITS_PER_LONG;
+                unsigned int shift = cur % BITS_PER_LONG;
+                unsigned int take = MIN(end - cur, BITS_PER_LONG - shift);
+                unsigned long mask = (take == BITS_PER_LONG)
+                                     ? ~0UL
+                                     : (((1UL << take) - 1) << shift);
+                unsigned long bits = mem->dirty_bmap[w_src] & mask;
+
+                if (bits) {
+                    bmap_clear[w_dst] |= bits;
+                    any_bit = true;
+                }
+                cur += take;
+            }
+        }
+
+        if (any_bit) {
+            struct kvm_clear_dirty_log d = {
+                .slot = mem->slot | (kml->as_id << 16),
+                .num_pages = (uint32_t)bmap_npages,
+                .first_page = bmap_start,
+                .dirty_bitmap = bmap_clear,
+            };
+
+            ret = kvm_vm_ioctl(s, KVM_CLEAR_DIRTY_LOG, &d);
+            if (ret < 0 && ret != -ENOENT) {
+                error_report("%s: KVM_CLEAR_DIRTY_LOG failed, slot=%d, "
+                             "start=0x%"PRIx64", size=0x%"PRIx32", errno=%d",
+                             __func__, d.slot, (uint64_t)d.first_page,
+                             (uint32_t)d.num_pages, ret);
+                g_free(bmap_clear);
+                break;
+            }
+            ret = 0;
+            trace_kvm_clear_dirty_log(d.slot, d.first_page, d.num_pages);
+            {
+                unsigned long w;
+                unsigned long nwords = BITS_TO_LONGS(bmap_npages);
+                unsigned long base_w = bmap_start / BITS_PER_LONG;
+
+                for (w = 0; w < nwords; w++) {
+                    if (bmap_clear[w]) {
+                        mem->dirty_bmap[base_w + w] &= ~bmap_clear[w];
+                    }
+                }
+            }
+        }
+        g_free(bmap_clear);
+        covered += slot_covered;
+    }
+    kvm_slots_unlock();
+    return ret == 0 && covered == total_size;
+}
+
+bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size)
+{
+    KVMDirtyClearRange range = {
+        .start = start,
+        .size = size,
+    };
+
+    return kvm_clear_dirty_log_ranges_bql_free(&range, size ? 1 : 0);
+}
+
 static void kvm_mem_ioeventfd_add(MemoryListener *listener,
                                   MemoryRegionSection *section,
                                   bool match_data, uint64_t data,

@@ -4,18 +4,24 @@ Subject: [PATCH 1/2] target/arm/kvm: vmapple KVM support for 64 KiB DGX Spark & 
 Applies repository KVM adaptations on top of upstream QEMU b83371668192a705b878e909c5ae9c1233cbd5fb:
 - Propagate host CNTFRQ_EL0 into cpu->gt_cntfrq_hz for AVPBooter & ADT timebase patching.
 - Cap KVM_REG_ARM_PSCI_VERSION to PSCI 1.1 for vmapple on Linux 6.13+/7.x hosts.
+- Configure realistic virtual CCSIDR_EL1 (64 KiB 4-way L1D/L1I, 8 MiB 16-way L2)
+  for vmapple KVM vCPUs so macOS XNU exports non-degenerate hw.perflevel0.*cachesize
+  sysctls instead of Linux KVM's default 64-byte dummy cache geometry.
 - Install KVM_ARM_VM_SMCCC_FILTER for Apple vendor HVCs (0xC1000000..+0x100) and
   PSCI_0_2_FN64_CPU_ON (0xC4000003) PAC key sharing across all 10 Pointer Auth registers,
   plus synchronous ADT timebase-frequency patching on the first Apple vendor HVC.
+- Use a single-register KVM_SET_ONE_REG fast-path (no kvm_cpu_synchronize_state)
+  for Apple vendor HVC exits and unknown hypercalls, keeping full state sync
+  only on the rare PSCI_0_2_FN64_CPU_ON path; add env-gated VMAPPLE_KVM_EXIT_STATS=1.
 - Emulate KVM_EXIT_ARM_NISV (ISV=0 AArch64 indexed/pair/SIMD MMIO) and dispatch
   in-kernel GICv3 accesses to kvm_arm_gicv3_nisv_access().
 - Include default-off VMAPPLE_KVM_ECV_AB=1 diagnostic (from vendor/qemu-patches/0007).
 ---
 diff --git a/target/arm/kvm.c b/target/arm/kvm.c
-index a54ef51e..5907e44d 100644
+index a54ef51..2978a88 100644
 --- a/target/arm/kvm.c
 +++ b/target/arm/kvm.c
-@@ -36,6 +36,9 @@
+@@ -36,8 +36,12 @@
  #include "gdbstub/enums.h"
  #include "hw/core/boards.h"
  #include "hw/core/irq.h"
@@ -24,13 +30,30 @@ index a54ef51e..5907e44d 100644
 +#include "target/arm/multiprocessing.h"
  #include "qapi/visitor.h"
  #include "qemu/log.h"
++#include "qemu/units.h"
  #include "hw/acpi/acpi.h"
-@@ -51,6 +54,12 @@ const KVMCapabilityInfo kvm_arch_required_capabilities[] = {
+ #include "hw/acpi/ghes.h"
+ #include "target/arm/gtimer.h"
+@@ -51,6 +55,26 @@ const KVMCapabilityInfo kvm_arch_required_capabilities[] = {
  static bool cap_has_mp_state;
  static bool cap_has_inject_serror_esr;
  static bool cap_has_inject_ext_dabt;
 +static bool cap_apple_hvc_filter;
 +static bool cap_vmapple_psci_cpu_on;
++static bool cap_vmapple_exit_stats;
++
++typedef struct VMAppleKvmExitStats {
++    uint64_t total;
++    uint64_t hypercall_apple;
++    uint64_t hypercall_psci;
++    uint64_t hypercall_other;
++    uint64_t nisv;
++    uint64_t debug;
++    uint64_t other;
++    int64_t last_report_ms;
++} VMAppleKvmExitStats;
++
++static VMAppleKvmExitStats vmapple_exit_stats;
 +
 +extern bool kvm_arm_gicv3_nisv_access(uint64_t fault_ipa, bool is_write,
 +                                      uint32_t *data32)
@@ -38,11 +61,17 @@ index a54ef51e..5907e44d 100644
  
  /**
   * ARMHostCPUFeatures: information about the host CPU (identified
-@@ -659,6 +668,52 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
+@@ -659,6 +683,58 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
      hw_breakpoints = g_array_sized_new(true, true,
                                         sizeof(HWBreakpoint), max_hw_bps);
  
 +    if (object_dynamic_cast(OBJECT(ms), TYPE_VMAPPLE_MACHINE)) {
++        cap_vmapple_exit_stats =
++            g_strcmp0(g_getenv("VMAPPLE_KVM_EXIT_STATS"), "1") == 0;
++        if (cap_vmapple_exit_stats) {
++            info_report("vmapple: KVM exit stats enabled (5s reporting window)");
++        }
++
 +        struct kvm_smccc_filter apple_filter = {
 +            .base = 0xc1000000u,
 +            .nr_functions = 0x100u,
@@ -91,7 +120,150 @@ index a54ef51e..5907e44d 100644
      return ret;
  }
  
-@@ -1427,6 +1482,422 @@ static void kvm_arm_vm_state_change(void *opaque, bool running, RunState state)
+@@ -1100,6 +1176,134 @@ bool kvm_arm_cpu_post_load(ARMCPU *cpu)
+     return true;
+ }
+ 
++/*
++ * Linux ARM64 KVM fabricates virtual CCSIDR_EL1 with 1 set and 1 way
++ * (64 bytes total on 64-byte cache-line hosts) to minimize trapped set/way
++ * operations. macOS XNU reads CCSIDR_EL1 directly into hw.l1*cachesize,
++ * hw.l2cachesize, and hw.perflevel0.*cachesize, and userland libraries that
++ * divide L2 cache size by cpusperl2 can underflow blocking parameters to 0
++ * when L2 is reported as 64 bytes.
++ *
++ * Configure realistic L1D/L1I/L2 cache geometry for vmapple KVM vCPUs while
++ * honoring the host minimum cache line size (KVM's set_ccsidr() rejects
++ * line sizes smaller than CTR_EL0.{I,D}minLine) and supporting both legacy
++ * 32-bit and FEAT_CCIDX 64-bit CCSIDR_EL1 encodings.
++ */
++static void vmapple_kvm_init_ccsidr(ARMCPU *cpu, bool log_info)
++{
++    static const struct {
++        uint32_t csselr;
++        unsigned assoc;
++        unsigned size;
++        const char *name;
++    } caches[] = {
++        { 0,  4, 64 * KiB, "L1D" }, /* Level 1 Data */
++        { 1,  4, 64 * KiB, "L1I" }, /* Level 1 Instruction */
++        { 2, 16,  8 * MiB, "L2"  }, /* Level 2 Unified (8 MiB / 4 vCPUs = 2 MiB/core) */
++    };
++    CPUState *cs = CPU(cpu);
++    uint64_t mmfr2 = 0;
++    uint64_t clidr = 0;
++    bool has_ccidx = false;
++    bool all_ok = true;
++    unsigned reported_line = 64;
++    size_t i;
++
++    if (!current_machine ||
++        !object_dynamic_cast(OBJECT(current_machine), TYPE_VMAPPLE_MACHINE)) {
++        return;
++    }
++
++    if (kvm_get_one_reg(cs, ARM64_SYS_REG(3, 0, 0, 7, 2), &mmfr2) == 0) {
++        has_ccidx = FIELD_EX64(mmfr2, ID_AA64MMFR2, CCIDX) != 0;
++    }
++
++    for (i = 0; i < G_N_ELEMENTS(caches); i++) {
++        uint64_t reg_id = KVM_REG_ARM64 | KVM_REG_ARM_DEMUX |
++                          KVM_REG_ARM_DEMUX_ID_CCSIDR | caches[i].csselr;
++        unsigned line_size = 64;
++        uint64_t val;
++        int ret;
++
++        if (has_ccidx) {
++            uint64_t cur64 = 0;
++            reg_id |= KVM_REG_SIZE_U64;
++            if (kvm_get_one_reg(cs, reg_id, &cur64) == 0) {
++                unsigned min_line =
++                    16u << FIELD_EX64(cur64, CCSIDR_EL1, CCIDX_LINESIZE);
++                if (min_line > line_size && min_line <= 256) {
++                    line_size = min_line;
++                }
++            }
++            val = make_ccsidr(CCSIDR_FORMAT_CCIDX, caches[i].assoc,
++                              line_size, caches[i].size, 0);
++            ret = kvm_set_one_reg(cs, reg_id, &val);
++        } else {
++            uint32_t cur32 = 0;
++            uint32_t val32;
++            reg_id |= KVM_REG_SIZE_U32;
++            if (kvm_get_one_reg(cs, reg_id, &cur32) == 0) {
++                unsigned min_line =
++                    16u << FIELD_EX32(cur32, CCSIDR_EL1, LINESIZE);
++                if (min_line > line_size && min_line <= 256) {
++                    line_size = min_line;
++                }
++            }
++            val = make_ccsidr(CCSIDR_FORMAT_LEGACY, caches[i].assoc,
++                              line_size, caches[i].size, 0);
++            val32 = (uint32_t)val;
++            ret = kvm_set_one_reg(cs, reg_id, &val32);
++        }
++
++        if (ret) {
++            all_ok = false;
++            warn_report("vmapple: cpu%d failed to set KVM CCSIDR %s "
++                        "(csselr=%u, ccidx=%d): %s",
++                        cs->cpu_index, caches[i].name, caches[i].csselr,
++                        has_ccidx ? 1 : 0, strerror(-ret));
++        } else if (i == 0) {
++            reported_line = line_size;
++        }
++    }
++
++    /*
++     * Ensure CLIDR_EL1 advertises an L2 unified cache so XNU queries csselr=2
++     * (and csselr=1 when L1 is not unified). On hosts with CTR_EL0.IDC=1 and
++     * DIC=0, KVM's reset_clidr() already sets Ctype1=1 (I), Ctype2=4 (L2U),
++     * LoC=2, so CLIDR_EL1 is left untouched; on hosts where KVM omits L2
++     * (e.g. IDC=1 & DIC=1, or IDC=0), expose separate L1 I/D + unified L2.
++     */
++    if (kvm_get_one_reg(cs, ARM64_SYS_REG(3, 1, 0, 0, 1), &clidr) == 0) {
++        unsigned ctype2 = FIELD_EX64(clidr, CLIDR_EL1, CTYPE2);
++        unsigned ctype3 = FIELD_EX64(clidr, CLIDR_EL1, CTYPE3);
++
++        if (ctype2 == 0 && ctype3 == 0) {
++            uint64_t new_clidr = clidr;
++            unsigned loc = FIELD_EX64(clidr, CLIDR_EL1, LOC);
++            int cret;
++
++            new_clidr = FIELD_DP64(new_clidr, CLIDR_EL1, CTYPE1, 3);
++            new_clidr = FIELD_DP64(new_clidr, CLIDR_EL1, CTYPE2, 4);
++            if (loc < 2) {
++                new_clidr = FIELD_DP64(new_clidr, CLIDR_EL1, LOC, 2);
++            }
++            cret = kvm_set_one_reg(cs, ARM64_SYS_REG(3, 1, 0, 0, 1),
++                                   &new_clidr);
++            if (cret) {
++                warn_report("vmapple: cpu%d failed to update KVM CLIDR_EL1 "
++                            "0x%" PRIx64 " -> 0x%" PRIx64 ": %s",
++                            cs->cpu_index, clidr, new_clidr, strerror(-cret));
++            }
++        }
++    }
++
++    if (log_info && all_ok && cs->cpu_index == 0) {
++        info_report("vmapple: configured KVM CCSIDR_EL1 "
++                    "(L1D=64KiB/4w, L1I=64KiB/4w, L2=8MiB/16w, line=%uB, ccidx=%d)",
++                    reported_line, has_ccidx ? 1 : 0);
++    }
++}
++
+ void kvm_arm_reset_vcpu(ARMCPU *cpu)
+ {
+     int ret;
+@@ -1112,6 +1316,7 @@ void kvm_arm_reset_vcpu(ARMCPU *cpu)
+         fprintf(stderr, "kvm_arm_vcpu_init failed: %s\n", strerror(-ret));
+         abort();
+     }
++    vmapple_kvm_init_ccsidr(cpu, false);
+     if (!write_kvmstate_to_list(cpu)) {
+         fprintf(stderr, "write_kvmstate_to_list failed\n");
+         abort();
+@@ -1427,6 +1632,528 @@ static void kvm_arm_vm_state_change(void *opaque, bool running, RunState state)
      }
  }
  
@@ -184,34 +356,133 @@ index a54ef51e..5907e44d 100644
 +    g_free(info);
 +}
 +
++#define VMAPPLE_AARCH64_CORE_REG(x) \
++    (KVM_REG_ARM64 | KVM_REG_SIZE_U64 | \
++     KVM_REG_ARM_CORE | KVM_REG_ARM_CORE_REG(x))
++
++static void vmapple_kvm_note_exit(uint32_t exit_reason, uint32_t hvc_nr)
++{
++    int64_t now_ms;
++    int64_t last_ms;
++
++    if (!cap_vmapple_exit_stats) {
++        return;
++    }
++
++    qatomic_inc(&vmapple_exit_stats.total);
++    switch (exit_reason) {
++    case KVM_EXIT_HYPERCALL:
++        if ((hvc_nr & 0xffffff00u) == 0xc1000000u) {
++            qatomic_inc(&vmapple_exit_stats.hypercall_apple);
++        } else if (hvc_nr == QEMU_PSCI_0_2_FN64_CPU_ON) {
++            qatomic_inc(&vmapple_exit_stats.hypercall_psci);
++        } else {
++            qatomic_inc(&vmapple_exit_stats.hypercall_other);
++        }
++        break;
++    case KVM_EXIT_ARM_NISV:
++        qatomic_inc(&vmapple_exit_stats.nisv);
++        break;
++    case KVM_EXIT_DEBUG:
++        qatomic_inc(&vmapple_exit_stats.debug);
++        break;
++    default:
++        qatomic_inc(&vmapple_exit_stats.other);
++        break;
++    }
++
++    now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
++    last_ms = qatomic_read(&vmapple_exit_stats.last_report_ms);
++    if (last_ms == 0) {
++        qatomic_cmpxchg(&vmapple_exit_stats.last_report_ms, 0, now_ms);
++        return;
++    }
++    if (now_ms - last_ms >= 5000 &&
++        qatomic_cmpxchg(&vmapple_exit_stats.last_report_ms,
++                        last_ms, now_ms) == last_ms) {
++        info_report("vmapple: kvm_exit_stats total=%" PRIu64
++                    " hvc_apple=%" PRIu64 " hvc_psci=%" PRIu64
++                    " hvc_other=%" PRIu64 " nisv=%" PRIu64
++                    " debug=%" PRIu64 " other=%" PRIu64,
++                    qatomic_read(&vmapple_exit_stats.total),
++                    qatomic_read(&vmapple_exit_stats.hypercall_apple),
++                    qatomic_read(&vmapple_exit_stats.hypercall_psci),
++                    qatomic_read(&vmapple_exit_stats.hypercall_other),
++                    qatomic_read(&vmapple_exit_stats.nisv),
++                    qatomic_read(&vmapple_exit_stats.debug),
++                    qatomic_read(&vmapple_exit_stats.other));
++    }
++}
++
++/*
++ * Fast-path hypercall return: write only X0 (and advance PC on SMC) via
++ * KVM_SET_ONE_REG without calling kvm_cpu_synchronize_state() (~700 ioctls
++ * across core, SVE, and sysregs) or marking cs->vcpu_dirty.
++ */
++static bool vmapple_kvm_hypercall_set_ret_fast(CPUState *cs,
++                                               const struct kvm_run *run,
++                                               uint64_t ret_val)
++{
++    uint64_t pc = 0;
++    bool is_smc = (run->hypercall.flags & KVM_HYPERCALL_EXIT_SMC) != 0;
++
++    if (cs->vcpu_dirty) {
++        return false;
++    }
++    if (is_smc &&
++        kvm_get_one_reg(cs, VMAPPLE_AARCH64_CORE_REG(regs.pc), &pc) != 0) {
++        return false;
++    }
++    if (kvm_set_one_reg(cs, VMAPPLE_AARCH64_CORE_REG(regs.regs[0]),
++                        &ret_val) != 0) {
++        return false;
++    }
++    if (is_smc) {
++        pc += (run->hypercall.flags & KVM_HYPERCALL_EXIT_16BIT) ? 2 : 4;
++        if (kvm_set_one_reg(cs, VMAPPLE_AARCH64_CORE_REG(regs.pc), &pc) != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
 +static int vmapple_kvm_handle_hypercall(CPUState *cs, struct kvm_run *run)
 +{
 +    ARMCPU *cpu = ARM_CPU(cs);
 +    CPUARMState *env = &cpu->env;
 +    uint32_t func_id = (uint32_t)run->hypercall.nr;
 +
-+    kvm_cpu_synchronize_state(cs);
-+
-+    if (run->hypercall.flags & KVM_HYPERCALL_EXIT_SMC) {
-+        env->pc += (run->hypercall.flags & KVM_HYPERCALL_EXIT_16BIT) ? 2 : 4;
-+    }
-+
 +    if (cap_apple_hvc_filter && (func_id & 0xffffff00u) == 0xc1000000u) {
 +        vmapple_kvm_sync_adt_timebase();
++        if (vmapple_kvm_hypercall_set_ret_fast(cs, run, 0)) {
++            return 0;
++        }
++        kvm_cpu_synchronize_state(cs);
++        if (run->hypercall.flags & KVM_HYPERCALL_EXIT_SMC) {
++            env->pc += (run->hypercall.flags & KVM_HYPERCALL_EXIT_16BIT) ? 2 : 4;
++        }
 +        env->xregs[0] = 0;
 +        return 0;
 +    }
 +
 +    if (cap_vmapple_psci_cpu_on && func_id == QEMU_PSCI_0_2_FN64_CPU_ON) {
-+        uint64_t mpidr = env->xregs[1] & ARM64_AFFINITY_MASK;
-+        uint64_t entry = env->xregs[2];
-+        uint64_t context_id = env->xregs[3];
++        uint64_t mpidr;
++        uint64_t entry;
++        uint64_t context_id;
 +        uint64_t pac_vals[10] = { 0 };
 +        bool pac_valid[10] = { false };
 +        CPUState *target_cs = NULL;
 +        ARMCPU *target_cpu = NULL;
 +        int32_t psci_ret = QEMU_PSCI_RET_SUCCESS;
 +        size_t i;
++
++        kvm_cpu_synchronize_state(cs);
++        if (run->hypercall.flags & KVM_HYPERCALL_EXIT_SMC) {
++            env->pc += (run->hypercall.flags & KVM_HYPERCALL_EXIT_16BIT) ? 2 : 4;
++        }
++        mpidr = env->xregs[1] & ARM64_AFFINITY_MASK;
++        entry = env->xregs[2];
++        context_id = env->xregs[3];
 +
 +        for (i = 0; i < G_N_ELEMENTS(vmapple_pac_key_regs); i++) {
 +            if (kvm_get_one_reg(cs, vmapple_pac_key_regs[i],
@@ -260,6 +531,13 @@ index a54ef51e..5907e44d 100644
 +        return 0;
 +    }
 +
++    if (vmapple_kvm_hypercall_set_ret_fast(cs, run, (uint64_t)-1)) {
++        return 0;
++    }
++    kvm_cpu_synchronize_state(cs);
++    if (run->hypercall.flags & KVM_HYPERCALL_EXIT_SMC) {
++        env->pc += (run->hypercall.flags & KVM_HYPERCALL_EXIT_16BIT) ? 2 : 4;
++    }
 +    env->xregs[0] = (uint64_t)-1;
 +    return 0;
 +}
@@ -514,7 +792,7 @@ index a54ef51e..5907e44d 100644
  /**
   * kvm_arm_handle_dabt_nisv:
   * @cpu: ARMCPU
-@@ -1440,6 +1911,15 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
+@@ -1440,6 +2167,15 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
                                      uint64_t fault_ipa)
  {
      CPUARMState *env = &cpu->env;
@@ -530,7 +808,20 @@ index a54ef51e..5907e44d 100644
      /*
       * Request KVM to inject the external data abort into the guest
       */
-@@ -1560,6 +2040,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
+@@ -1549,6 +2285,12 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
+     ARMCPU *cpu = ARM_CPU(cs);
+     int ret = 0;
+ 
++    if (cap_vmapple_exit_stats) {
++        vmapple_kvm_note_exit(run->exit_reason,
++                              run->exit_reason == KVM_EXIT_HYPERCALL
++                                  ? (uint32_t)run->hypercall.nr : 0);
++    }
++
+     switch (run->exit_reason) {
+     case KVM_EXIT_DEBUG:
+         if (kvm_arm_handle_debug(cpu, &run->debug.arch)) {
+@@ -1560,6 +2302,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
          ret = kvm_arm_handle_dabt_nisv(cpu, run->arm_nisv.esr_iss,
                                         run->arm_nisv.fault_ipa);
          break;
@@ -540,7 +831,7 @@ index a54ef51e..5907e44d 100644
      default:
          qemu_log_mask(LOG_UNIMP, "%s: un-handled exit reason %d\n",
                        __func__, run->exit_reason);
-@@ -2018,6 +2501,31 @@ int kvm_arch_init_vcpu(CPUState *cs)
+@@ -2018,6 +2763,31 @@ int kvm_arch_init_vcpu(CPUState *cs)
          }
      }
  
@@ -572,7 +863,7 @@ index a54ef51e..5907e44d 100644
      if (cpu->psci_version) {
          psciver = cpu->psci_version;
          ret = kvm_set_one_reg(cs, KVM_REG_ARM_PSCI_VERSION, &psciver);
-@@ -2052,6 +2560,68 @@ int kvm_arch_init_vcpu(CPUState *cs)
+@@ -2052,6 +2822,70 @@ int kvm_arch_init_vcpu(CPUState *cs)
      }
      cpu->mp_affinity = mpidr & ARM64_AFFINITY_MASK;
  
@@ -637,6 +928,8 @@ index a54ef51e..5907e44d 100644
 +            }
 +        }
 +    }
++
++    vmapple_kvm_init_ccsidr(cpu, true);
 +
      return kvm_arm_init_cpreg_list(cpu);
  }

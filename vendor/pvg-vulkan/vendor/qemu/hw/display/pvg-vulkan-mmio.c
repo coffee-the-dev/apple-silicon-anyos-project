@@ -25,6 +25,7 @@
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/aio.h"
+#include "qemu/rcu.h"
 #include "qemu/thread.h"
 #include "qapi/error.h"
 #include "qemu-main.h"
@@ -461,6 +462,13 @@ static int64_t pvg_vulkan_mmio_guest_written_pages(void *ctx, uint64_t token,
     return pvg_vulkan_dirty_written_since(s->dirty, token, since_gen, out, max);
 }
 
+static int pvg_vulkan_mmio_harvest_guest_writes(void *ctx)
+{
+    PVGVGPUMMIOState *s = ctx;
+
+    return pvg_vulkan_dirty_harvest_sync(s->dirty) ? 1 : 0;
+}
+
 static void pvg_vulkan_mmio_action_bh(void *opaque);
 static void pvg_vulkan_mmio_deliver_actions(PVGVGPUMMIOState *s);
 static void pvg_vulkan_mmio_apply_action(PVGVGPUMMIOState *s, const PVGVgpuHostAction *a);
@@ -730,6 +738,7 @@ static void *pvg_vulkan_mmio_drain_thread(void *opaque)
 {
     PVGVGPUMMIOState *s = opaque;
 
+    rcu_register_thread();
     for (;;) {
         int rc;
 
@@ -751,6 +760,7 @@ static void *pvg_vulkan_mmio_drain_thread(void *opaque)
         }
         qemu_bh_schedule(s->action_bh);
     }
+    rcu_unregister_thread();
     return NULL;
 }
 
@@ -1541,6 +1551,7 @@ static void pvg_vulkan_mmio_realize(DeviceState *dev, Error **errp)
         .untrack_guest_writes = pvg_vulkan_mmio_untrack_guest_writes,
         .guest_write_gen = pvg_vulkan_mmio_guest_write_gen,
         .guest_written_pages = pvg_vulkan_mmio_guest_written_pages,
+        .harvest_guest_writes = pvg_vulkan_mmio_harvest_guest_writes,
     };
     s->dirty = pvg_vulkan_dirty_new();
     qemu_mutex_init(&s->drain_mutex);
