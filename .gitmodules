@@ -2,3 +2,11 @@
 	path = vendor/qemu-upstream
 	url = https://github.com/qemu/qemu.git
 	shallow = true
+[submodule "vendor/keycodemapdb"]
+	path = vendor/keycodemapdb
+	url = https://gitlab.com/qemu-project/keycodemapdb.git
+	shallow = true
+[submodule "vendor/metal2vulkan-upstream"]
+	path = vendor/metal2vulkan-upstream
+	url = https://github.com/steelbrain/metal2vulkan.git
+	shallow = true

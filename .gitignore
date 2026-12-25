@@ -20,12 +20,13 @@ DeviceTree*
 *.p12
 *.mobileprovision
 
-# Build and runtime output.
+# Build and runtime output (including locally assembled submodule workdirs).
 /target/
 /build/
 vendor/pvg-vulkan/target/
-vendor/pvg-vulkan/vendor/qemu/build/
-vendor/metal2vulkan/target/
+vendor/pvg-vulkan/vendor/qemu/
+vendor/metal2vulkan/
+vendor/metal2vulkan-upstream/target/
 logs/
 pvg-live-runs/
 *.log

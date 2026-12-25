@@ -32,16 +32,17 @@ Key QEMU/KVM changes in this repository:
 
 ## Container Image
 
-Initialize the pinned upstream QEMU submodule (`vendor/qemu-upstream`, commit
-`b83371668192a705b878e909c5ae9c1233cbd5fb`), then build natively for `linux/arm64`
-(`Dockerfile` runs `scripts/pvg_vulkan/assemble_qemu_source.sh` to overlay
-omitted upstream `target/` + `core.{c,h}` files and apply
-`patches/qemu-upstream/*.patch` without modifying the tracked git tree):
+Initialize the pinned upstream submodules (`vendor/qemu-upstream` @ `b8337166`,
+`vendor/keycodemapdb` @ `f5772a62`, and `vendor/metal2vulkan-upstream` @
+`1b013834bc`), then build natively for `linux/arm64` (`Dockerfile` runs
+`scripts/pvg_vulkan/assemble_qemu_source.sh` and
+`scripts/pvg_vulkan/assemble_metal2vulkan_source.sh` to assemble patched QEMU
+and `metal2vulkan` trees without modifying any submodule):
 
 ```bash
-git submodule update --init --depth 1
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1
 docker buildx build --platform linux/arm64 \
-  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.3 .
+  -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.3.1-metal .
 ```
 
 The runtime image runs as non-root `10001:10001` with `/scratch` writable (`emptyDir`), and bundles `qemu-system-aarch64`, `qemu-img`, `qemu-nbd`, `python3`, `curl`, `passt`, `taskset`, `sfdisk`, `mkfs.vfat`, `mcopy`, Mesa lavapipe, `llvm-dis`, and `spirv-val`.

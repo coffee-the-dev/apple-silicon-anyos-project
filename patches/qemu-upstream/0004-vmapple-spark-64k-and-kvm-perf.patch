@@ -1,0 +1,1927 @@
+From: apple-silicon-anyos-project
+Subject: [PATCH 4/4] vmapple/kvm/pci: 64 KiB DGX Spark alignment, macOS 27 compat, and dirty-log perf
+
+Applies the repository adaptations for 64 KiB host pages (DGX Spark / Talos),
+macOS 26.5.2 & 27.2.1 bring-up, dynamic bdif sectors, ascending PCI capabilities,
+and fast KVM dirty-log / physmem sync on top of patch 0003.
+---
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index f4f0e64..ff530e9 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -2014,6 +2014,297 @@ static void kvm_log_clear(MemoryListener *listener,
+     }
+ }
+ 
++bool kvm_sync_dirty_log_bql_free(void)
++{
++    KVMState *s = kvm_state;
++    KVMMemoryListener *kml;
++    bool ok = true;
++    int i;
++
++    if (!kvm_enabled() || kvm_dirty_ring_enabled() || !s) {
++        return false;
++    }
++
++    kml = &s->memory_listener;
++    kvm_slots_lock();
++    for (i = 0; i < kml->nr_slots_allocated; i++) {
++        KVMSlot *mem = &kml->slots[i];
++
++        if (mem->memory_size && (mem->flags & KVM_MEM_LOG_DIRTY_PAGES) &&
++            mem->dirty_bmap) {
++            if (kvm_slot_get_dirty_log(s, mem)) {
++                kvm_slot_sync_dirty_pages(mem);
++            } else {
++                ok = false;
++            }
++        }
++    }
++    kvm_slots_unlock();
++    return ok;
++}
++
++bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
++                                         size_t count)
++{
++    KVMState *s = kvm_state;
++    KVMMemoryListener *kml;
++    uint64_t psize = qemu_real_host_page_size();
++    uint64_t align_pages = 1ULL << KVM_CLEAR_LOG_SHIFT;
++    uint64_t total_size = 0;
++    uint64_t prev_end = 0;
++    uint64_t covered = 0;
++    bool have_prev = false;
++    int ret = 0, i;
++    size_t k;
++
++    if (!kvm_enabled() || kvm_dirty_ring_enabled() || !s) {
++        return false;
++    }
++    if (!s->manual_dirty_log_protect || count == 0) {
++        return true;
++    }
++    if (!ranges) {
++        return false;
++    }
++
++    /*
++     * Validate that every non-empty range is host-page-aligned, non-wrapping,
++     * sorted, and disjoint so `covered == total_size` cannot double-count an
++     * overlap.
++     */
++    for (k = 0; k < count; k++) {
++        uint64_t start = ranges[k].start;
++        uint64_t size = ranges[k].size;
++
++        if (size == 0) {
++            continue;
++        }
++        if (size > UINT64_MAX - start ||
++            !QEMU_IS_ALIGNED(start, psize) ||
++            !QEMU_IS_ALIGNED(size, psize) ||
++            size > UINT64_MAX - total_size) {
++            return false;
++        }
++        if (have_prev && start < prev_end) {
++            return false;
++        }
++        total_size += size;
++        prev_end = start + size;
++        have_prev = true;
++    }
++    if (total_size == 0) {
++        return true;
++    }
++
++    kml = &s->memory_listener;
++    kvm_slots_lock();
++    for (i = 0; i < kml->nr_slots_allocated; i++) {
++        KVMSlot *mem = &kml->slots[i];
++        uint64_t slot_last, slot_npages;
++        uint64_t min_pfn = UINT64_MAX;
++        uint64_t max_pfn = 0;
++        uint64_t slot_covered = 0;
++        uint64_t bmap_start, bmap_npages;
++        unsigned long *bmap_clear;
++        size_t first_idx = count;
++        size_t last_idx = 0;
++        bool any_bit = false;
++
++        if (!mem->memory_size ||
++            !(mem->flags & KVM_MEM_LOG_DIRTY_PAGES) ||
++            !mem->dirty_bmap) {
++            continue;
++        }
++        slot_last = mem->start_addr + (mem->memory_size - 1);
++
++        /* Pass 1: find overlapping ranges and bounding host-page span. */
++        for (k = 0; k < count; k++) {
++            uint64_t start = ranges[k].start;
++            uint64_t size = ranges[k].size;
++            uint64_t range_last, ov_start, ov_last, offset, len, p0, p1;
++
++            if (size == 0) {
++                continue;
++            }
++            if (start > slot_last) {
++                break;
++            }
++            range_last = start + (size - 1);
++            if (range_last < mem->start_addr) {
++                continue;
++            }
++            ov_start = MAX(start, mem->start_addr);
++            ov_last = MIN(range_last, slot_last);
++            offset = ov_start - mem->start_addr;
++            len = (ov_last - ov_start) + 1;
++            if (!QEMU_IS_ALIGNED(offset, psize) ||
++                !QEMU_IS_ALIGNED(len, psize)) {
++                ret = -EINVAL;
++                break;
++            }
++            p0 = offset / psize;
++            p1 = p0 + len / psize;
++            if (p0 < min_pfn) {
++                min_pfn = p0;
++            }
++            if (p1 > max_pfn) {
++                max_pfn = p1;
++            }
++            if (first_idx == count) {
++                first_idx = k;
++            }
++            last_idx = k;
++            slot_covered += len;
++        }
++        if (ret < 0) {
++            break;
++        }
++        if (first_idx == count) {
++            continue;
++        }
++
++        if (!QEMU_IS_ALIGNED(mem->memory_size, psize)) {
++            ret = -EINVAL;
++            break;
++        }
++        slot_npages = mem->memory_size / psize;
++        if (max_pfn > slot_npages) {
++            ret = -EINVAL;
++            break;
++        }
++
++        bmap_start = QEMU_ALIGN_DOWN(min_pfn, align_pages);
++        bmap_npages = QEMU_ALIGN_UP(max_pfn - bmap_start, align_pages);
++        if (bmap_npages > slot_npages - bmap_start) {
++            bmap_npages = slot_npages - bmap_start;
++        }
++        assert(bmap_start % BITS_PER_LONG == 0);
++
++        /*
++         * Defensive fallback if a slot ever exceeds UINT32_MAX host pages
++         * (>16 TiB on 4 KiB hosts).
++         */
++        if (unlikely(bmap_npages > UINT32_MAX)) {
++            for (k = first_idx; k <= last_idx; k++) {
++                uint64_t start = ranges[k].start;
++                uint64_t size = ranges[k].size;
++                uint64_t range_last, ov_start, ov_last, offset, len;
++
++                if (size == 0) {
++                    continue;
++                }
++                range_last = start + (size - 1);
++                if (range_last < mem->start_addr || start > slot_last) {
++                    continue;
++                }
++                ov_start = MAX(start, mem->start_addr);
++                ov_last = MIN(range_last, slot_last);
++                offset = ov_start - mem->start_addr;
++                len = (ov_last - ov_start) + 1;
++                ret = kvm_log_clear_one_slot(mem, kml->as_id, offset, len);
++                if (ret < 0) {
++                    break;
++                }
++            }
++            if (ret < 0) {
++                break;
++            }
++            covered += slot_covered;
++            continue;
++        }
++
++        /*
++         * Pass 2: build ONE sparse bitmap for this memslot containing ONLY
++         * bits that are BOTH inside `ranges[first_idx..=last_idx]` AND set in
++         * `mem->dirty_bmap` (already synced from kernel), then issue a single
++         * KVM_CLEAR_DIRTY_LOG ioctl (one mmu_lock + one remote TLB flush).
++         */
++        bmap_clear = bitmap_new(bmap_npages);
++        for (k = first_idx; k <= last_idx; k++) {
++            uint64_t start = ranges[k].start;
++            uint64_t size = ranges[k].size;
++            uint64_t range_last, ov_start, ov_last, offset, len, cur, end;
++
++            if (size == 0) {
++                continue;
++            }
++            range_last = start + (size - 1);
++            if (range_last < mem->start_addr || start > slot_last) {
++                continue;
++            }
++            ov_start = MAX(start, mem->start_addr);
++            ov_last = MIN(range_last, slot_last);
++            offset = ov_start - mem->start_addr;
++            len = (ov_last - ov_start) + 1;
++            cur = offset / psize;
++            end = cur + len / psize;
++
++            while (cur < end) {
++                unsigned long w_src = cur / BITS_PER_LONG;
++                unsigned long w_dst = (cur - bmap_start) / BITS_PER_LONG;
++                unsigned int shift = cur % BITS_PER_LONG;
++                unsigned int take = MIN(end - cur, BITS_PER_LONG - shift);
++                unsigned long mask = (take == BITS_PER_LONG)
++                                     ? ~0UL
++                                     : (((1UL << take) - 1) << shift);
++                unsigned long bits = mem->dirty_bmap[w_src] & mask;
++
++                if (bits) {
++                    bmap_clear[w_dst] |= bits;
++                    any_bit = true;
++                }
++                cur += take;
++            }
++        }
++
++        if (any_bit) {
++            struct kvm_clear_dirty_log d = {
++                .slot = mem->slot | (kml->as_id << 16),
++                .num_pages = (uint32_t)bmap_npages,
++                .first_page = bmap_start,
++                .dirty_bitmap = bmap_clear,
++            };
++
++            ret = kvm_vm_ioctl(s, KVM_CLEAR_DIRTY_LOG, &d);
++            if (ret < 0 && ret != -ENOENT) {
++                error_report("%s: KVM_CLEAR_DIRTY_LOG failed, slot=%d, "
++                             "start=0x%"PRIx64", size=0x%"PRIx32", errno=%d",
++                             __func__, d.slot, (uint64_t)d.first_page,
++                             (uint32_t)d.num_pages, ret);
++                g_free(bmap_clear);
++                break;
++            }
++            ret = 0;
++            trace_kvm_clear_dirty_log(d.slot, d.first_page, d.num_pages);
++            {
++                unsigned long w;
++                unsigned long nwords = BITS_TO_LONGS(bmap_npages);
++                unsigned long base_w = bmap_start / BITS_PER_LONG;
++
++                for (w = 0; w < nwords; w++) {
++                    if (bmap_clear[w]) {
++                        mem->dirty_bmap[base_w + w] &= ~bmap_clear[w];
++                    }
++                }
++            }
++        }
++        g_free(bmap_clear);
++        covered += slot_covered;
++    }
++    kvm_slots_unlock();
++    return ret == 0 && covered == total_size;
++}
++
++bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size)
++{
++    KVMDirtyClearRange range = {
++        .start = start,
++        .size = size,
++    };
++
++    return kvm_clear_dirty_log_ranges_bql_free(&range, size ? 1 : 0);
++}
++
+ static void kvm_mem_ioeventfd_add(MemoryListener *listener,
+                                   MemoryRegionSection *section,
+                                   bool match_data, uint64_t data,
+diff --git a/accel/stubs/kvm-stub.c b/accel/stubs/kvm-stub.c
+index c4617ca..7d31708 100644
+--- a/accel/stubs/kvm-stub.c
++++ b/accel/stubs/kvm-stub.c
+@@ -134,6 +134,22 @@ uint32_t kvm_dirty_ring_size(void)
+     return 0;
+ }
+ 
++bool kvm_sync_dirty_log_bql_free(void)
++{
++    return false;
++}
++
++bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size)
++{
++    return false;
++}
++
++bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
++                                         size_t count)
++{
++    return false;
++}
++
+ bool kvm_hwpoisoned_mem(void)
+ {
+     return false;
+diff --git a/hw/intc/arm_gicv3_kvm.c b/hw/intc/arm_gicv3_kvm.c
+index cb76887..50a1a06 100644
+--- a/hw/intc/arm_gicv3_kvm.c
++++ b/hw/intc/arm_gicv3_kvm.c
+@@ -21,6 +21,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "hw/core/cpu.h"
+ #include "hw/intc/arm_gicv3_common.h"
+ #include "hw/arm/virt.h"
+ #include "qemu/error-report.h"
+@@ -807,11 +808,16 @@ static GICv3State *kvm_arm_gicv3_nisv_gic;
+ static QemuMutex kvm_arm_gicv3_nisv_lock;
+ 
+ /*
+- * The vGIC register-state API takes every kernel vCPU mutex and returns
+- * -EBUSY while any vCPU is in KVM_RUN. NISV exits are live guest MMIO, not a
+- * migration stop. Serialize callers, kick peer KVM_RUN calls into userspace,
+- * and retry the transient collision without changing QEMU CPU stop state.
++ * The vGIC register-state API takes every kernel vCPU mutex via
++ * lock_all_vcpus() and returns -EBUSY while any vCPU is inside KVM_RUN
++ * (including powered-off PSCI peers halted in kernel space). Fast-path
++ * uncontended accesses; on -EBUSY, temporarily leave cpu_exec and take an
++ * exclusive CPU section so all peers are safely parked outside KVM_RUN
++ * without holding the BQL or racing with peer re-entry.
+  */
++bool kvm_arm_gicv3_nisv_access(uint64_t fault_ipa, bool is_write,
++                               uint32_t *data32);
++
+ static int kvm_arm_gicv3_nisv_device_access(GICv3State *s, uint32_t group,
+                                              uint64_t attr, uint32_t *data32,
+                                              bool is_write)
+@@ -822,28 +828,44 @@ static int kvm_arm_gicv3_nisv_device_access(GICv3State *s, uint32_t group,
+         .attr = attr,
+         .addr = (uintptr_t)data32,
+     };
+-    CPUState *cpu;
+-    int ret = -EBUSY;
+-    int attempt;
++    int ret;
+ 
+-    qemu_mutex_lock(&kvm_arm_gicv3_nisv_lock);
+-    /* Allow up to one second for a window with every peer out of KVM_RUN. */
+-    for (attempt = 0; attempt < 10000; attempt++) {
++    ret = kvm_device_ioctl(s->dev_fd,
++                           is_write ? KVM_SET_DEVICE_ATTR
++                                    : KVM_GET_DEVICE_ATTR,
++                           &kvmattr);
++    if (ret == -EBUSY && current_cpu) {
++        bool was_running = current_cpu->running;
++
++        if (was_running) {
++            cpu_exec_end(current_cpu);
++        }
++        start_exclusive();
+         ret = kvm_device_ioctl(s->dev_fd,
+                                is_write ? KVM_SET_DEVICE_ATTR
+                                         : KVM_GET_DEVICE_ATTR,
+                                &kvmattr);
+-        if (ret != -EBUSY) {
+-            break;
++        end_exclusive();
++        if (was_running) {
++            cpu_exec_start(current_cpu);
+         }
+-        CPU_FOREACH(cpu) {
+-            if (!qemu_cpu_is_self(cpu)) {
++    } else if (ret == -EBUSY) {
++        CPUState *cpu;
++        int attempt;
++
++        qemu_mutex_lock(&kvm_arm_gicv3_nisv_lock);
++        for (attempt = 0; attempt < 1000 && ret == -EBUSY; attempt++) {
++            CPU_FOREACH(cpu) {
+                 cpu_exit(cpu);
+             }
++            g_usleep(100);
++            ret = kvm_device_ioctl(s->dev_fd,
++                                   is_write ? KVM_SET_DEVICE_ATTR
++                                            : KVM_GET_DEVICE_ATTR,
++                                   &kvmattr);
+         }
+-        g_usleep(100);
++        qemu_mutex_unlock(&kvm_arm_gicv3_nisv_lock);
+     }
+-    qemu_mutex_unlock(&kvm_arm_gicv3_nisv_lock);
+ 
+     if (ret < 0) {
+         error_report("KVM_%s_DEVICE_ATTR failed for live GIC NISV access: "
+diff --git a/hw/pci/pci.c b/hw/pci/pci.c
+index d319160..c1a3580 100644
+--- a/hw/pci/pci.c
++++ b/hw/pci/pci.c
+@@ -99,6 +99,8 @@ static const Property pci_props[] = {
+                     QEMU_PCIE_ERR_UNC_MASK_BITNR, true),
+     DEFINE_PROP_BIT("x-pcie-ari-nextfn-1", PCIDevice, cap_present,
+                     QEMU_PCIE_ARI_NEXTFN_1_BITNR, false),
++    DEFINE_PROP_BOOL("x-ascending-capabilities", PCIDevice,
++                     ascending_capabilities, false),
+     DEFINE_PROP_SIZE32("x-max-bounce-buffer-size", PCIDevice,
+                      max_bounce_buffer_size, DEFAULT_MAX_BOUNCE_BUFFER_SIZE),
+     DEFINE_PROP_STRING("sriov-pf", PCIDevice, sriov_pf),
+@@ -2691,8 +2693,20 @@ int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,
+ 
+     config = pdev->config + offset;
+     config[PCI_CAP_LIST_ID] = cap_id;
+-    config[PCI_CAP_LIST_NEXT] = pdev->config[PCI_CAPABILITY_LIST];
+-    pdev->config[PCI_CAPABILITY_LIST] = offset;
++    if (pdev->ascending_capabilities) {
++        uint8_t prev = PCI_CAPABILITY_LIST;
++        uint8_t next = pdev->config[prev];
++
++        while (next && next < offset) {
++            prev = next + PCI_CAP_LIST_NEXT;
++            next = pdev->config[prev];
++        }
++        config[PCI_CAP_LIST_NEXT] = next;
++        pdev->config[prev] = offset;
++    } else {
++        config[PCI_CAP_LIST_NEXT] = pdev->config[PCI_CAPABILITY_LIST];
++        pdev->config[PCI_CAPABILITY_LIST] = offset;
++    }
+     pdev->config[PCI_STATUS] |= PCI_STATUS_CAP_LIST;
+     memset(pdev->used + offset, 0xFF, QEMU_ALIGN_UP(size, 4));
+     /* Make capability read-only by default */
+diff --git a/hw/vmapple/aes.c b/hw/vmapple/aes.c
+index 36120a7..9f928ef 100644
+--- a/hw/vmapple/aes.c
++++ b/hw/vmapple/aes.c
+@@ -100,6 +100,10 @@ typedef struct IV {
+ } IV;
+ 
+ static Key builtin_keys[CMD_KEY_SELECT_MAX_IDX + 1] = {
++    [0] = {
++        .key_len = 32,
++        .key = { 0x0 },
++    },
+     [1] = {
+         .key_len = 32,
+         .key = { 0x1 },
+@@ -111,7 +115,23 @@ static Key builtin_keys[CMD_KEY_SELECT_MAX_IDX + 1] = {
+     [3] = {
+         .key_len = 32,
+         .key = { 0x3 },
+-    }
++    },
++    [4] = {
++        .key_len = 32,
++        .key = { 0x4 },
++    },
++    [5] = {
++        .key_len = 32,
++        .key = { 0x5 },
++    },
++    [6] = {
++        .key_len = 32,
++        .key = { 0x6 },
++    },
++    [7] = {
++        .key_len = 32,
++        .key = { 0x7 },
++    },
+ };
+ 
+ struct AESState {
+@@ -480,10 +500,39 @@ static bool cmd_flag(AESState *s)
+     return true;
+ }
+ 
++static uint32_t cmd_payload_elems(AESState *s)
++{
++    uint32_t cmd = s->fifo[0] >> CMD_SHIFT;
++    uint32_t key_select = (s->fifo[0] & CMD_KEY_SELECT_MASK) >> CMD_KEY_SELECT_SHIFT;
++    uint32_t key_len;
++
++    switch (cmd) {
++    case CMD_KEY:
++        if (key_select) {
++            return 0;
++        }
++        key_len = key_lens[(s->fifo[0] & CMD_KEY_KEY_LEN_MASK) >> CMD_KEY_KEY_LEN_SHIFT];
++        return key_len / sizeof(uint32_t);
++    case CMD_IV:
++        return 4;
++    case CMD_DATA:
++        return 3;
++    case CMD_STORE_IV:
++        return 1;
++    case CMD_FLAG:
++    case CMD_DSB:
++    case CMD_SKG:
++        return 0;
++    default:
++        return 0;
++    }
++}
++
+ static void fifo_process(AESState *s)
+ {
+     uint32_t cmd = s->fifo[0] >> CMD_SHIFT;
+     bool success = false;
++    bool drain;
+ 
+     if (!s->fifo_idx) {
+         return;
+@@ -505,12 +554,17 @@ static void fifo_process(AESState *s)
+     case CMD_FLAG:
+         success = cmd_flag(s);
+         break;
++    case CMD_DSB:
++    case CMD_SKG:
++        success = true;
++        break;
+     default:
+         s->irq_status |= REG_IRQ_STATUS_INVALID_CMD;
+         break;
+     }
+ 
+-    if (success) {
++    drain = success || has_payload(s, cmd_payload_elems(s));
++    if (drain) {
+         s->fifo_idx = 0;
+     }
+ 
+diff --git a/hw/vmapple/bdif.c b/hw/vmapple/bdif.c
+index 4dc10c1..8bae25e 100644
+--- a/hw/vmapple/bdif.c
++++ b/hw/vmapple/bdif.c
+@@ -77,6 +77,7 @@ typedef struct VblkReq {
+ 
+ static uint64_t bdif_read(void *opaque, hwaddr offset, unsigned size)
+ {
++    VMAppleBdifState *s = opaque;
+     uint64_t ret = -1;
+     uint64_t devid = offset & REG_DEVID_MASK;
+ 
+@@ -102,9 +103,23 @@ static uint64_t bdif_read(void *opaque, hwaddr offset, unsigned size)
+     case REG_NEXT_DEVICE:
+         switch (devid) {
+         case DEVID_ROOT:
++            if (s->root) {
++                int64_t len = blk_getlength(s->root);
++                if (len > 0) {
++                    ret = (uint64_t)len / BDRV_SECTOR_SIZE;
++                    break;
++                }
++            }
+             ret = 0x8000000;
+             break;
+         case DEVID_AUX:
++            if (s->aux) {
++                int64_t len = blk_getlength(s->aux);
++                if (len > 0) {
++                    ret = (uint64_t)len / BDRV_SECTOR_SIZE;
++                    break;
++                }
++            }
+             ret = 0x10000;
+             break;
+         }
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+index a947a07..dfab179 100644
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -15,7 +15,11 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef __linux__
++#include <sys/mman.h>
++#endif
+ #include "qemu/bitops.h"
++#include "qemu/cacheflush.h"
+ #include "qemu/datadir.h"
+ #include "qemu/error-report.h"
+ #include "qemu/guest-random.h"
+@@ -71,27 +75,56 @@ struct VMAppleMachineState {
+     PCIBus *bus;
+     MemoryRegion fw_mr;
+     MemoryRegion ecam_alias;
++    MemoryRegion null_gfx_mr;
++    MemoryRegion null_iosfc_mr;
+     uint64_t uuid;
+     char *gfx_device;
+     QEMUTimer *kvm_hvc_patch_timer;
+     unsigned int kvm_hvc_patch_count;
++    unsigned int kvm_hvc_site_count;
++    unsigned int kvm_hvc_site_done_count;
++    unsigned int kvm_hvc_elided_count;
++    size_t kvm_hvc_sites[128];
++    bool kvm_hvc_site_done[128];
+     unsigned int kvm_impdef_patch_count;
+     unsigned int kvm_mdscr_patch_count;
+     unsigned int kvm_mlsie_patch_count;
+     unsigned int kvm_mdscr_el0_patch_count;
+     unsigned int kvm_mlsie_daif_patch_count;
+     unsigned int kvm_hvc_stable_ticks;
++    unsigned int kvm_adt_wait_ticks;
+     unsigned int kvm_apfs_patch_count;
+     unsigned int kvm_apfs_scan_attempts;
+     int64_t kvm_apfs_last_scan_ms;
++    QemuMutex kvm_adt_lock;
++    unsigned int kvm_adt_timebase_patch_count;
++    int64_t kvm_adt_last_scan_ms;
++    bool kvm_adt_hvc_synced;
+ };
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(VMAppleMachineState, VMAPPLE_MACHINE)
+ 
++static VMAppleMachineState *vmapple_kvm_machine;
++
++#if defined(CONFIG_KVM) && defined(KVM_REG_ARM64)
++static bool vmapple_kvm_read_one_reg(CPUState *cs, uint64_t reg_id,
++                                     uint64_t *val)
++{
++    if (!kvm_enabled() || cs->vcpu_dirty) {
++        return false;
++    }
++    return kvm_get_one_reg(cs, reg_id, val) == 0;
++}
++#endif
++
+ /*
+  * Target-owned register seam for the target-neutral PVG MMIO shim.  The
+  * callback is used synchronously from the IOSurface mapper MMIO exit, so
+  * current_cpu is the publishing vCPU and no cross-vCPU rendezvous is needed.
++ *
++ * Under KVM, fetch only the requested register via a single KVM_GET_ONE_REG
++ * ioctl instead of triggering a full cpu_synchronize_state() (~700 ioctls
++ * across core, SVE, and sysregs) and marking the vCPU dirty.
+  */
+ uint64_t vmapple_current_cpu_reg(int index)
+ {
+@@ -100,6 +133,18 @@ uint64_t vmapple_current_cpu_reg(int index)
+     if (!cs || index < 0 || index >= 32) {
+         return 0;
+     }
++#if defined(CONFIG_KVM) && defined(KVM_REG_ARM64)
++    if (index < 31) {
++        uint64_t val = 0;
++        uint64_t reg_id = KVM_REG_ARM64 | KVM_REG_SIZE_U64 |
++                          KVM_REG_ARM_CORE |
++                          (KVM_REG_ARM_CORE_REG(regs.regs[0]) +
++                           (uint64_t)index * 2u);
++        if (vmapple_kvm_read_one_reg(cs, reg_id, &val)) {
++            return val;
++        }
++    }
++#endif
+     cpu_synchronize_state(cs);
+     return ARM_CPU(cs)->env.xregs[index];
+ }
+@@ -118,6 +163,14 @@ uint64_t vmapple_current_cpu_tpidr_el1(void)
+     if (!cs) {
+         return 0;
+     }
++#if defined(CONFIG_KVM) && defined(KVM_REG_ARM64)
++    {
++        uint64_t val = 0;
++        if (vmapple_kvm_read_one_reg(cs, ARM64_SYS_REG(3, 0, 13, 0, 4), &val)) {
++            return val;
++        }
++    }
++#endif
+     cpu_synchronize_state(cs);
+     return ARM_CPU(cs)->env.cp15.tpidr_el[1];
+ }
+@@ -129,28 +182,89 @@ uint64_t vmapple_current_cpu_ttbr0_el1(void)
+     if (!cs) {
+         return 0;
+     }
++#if defined(CONFIG_KVM) && defined(KVM_REG_ARM64)
++    {
++        uint64_t val = 0;
++        if (vmapple_kvm_read_one_reg(cs, ARM64_SYS_REG(3, 0, 2, 0, 0), &val)) {
++            return val;
++        }
++    }
++#endif
+     cpu_synchronize_state(cs);
+     return ARM_CPU(cs)->env.cp15.ttbr0_el[1];
+ }
+ 
+-static bool vmapple_mlsie_string_adds(uint32_t file, uint32_t func,
+-                                      uint32_t format)
++static bool vmapple_mlsie_string_adds_26(uint32_t file, uint32_t func,
++                                         uint32_t format)
+ {
+-    /* 25F71 live-KC layout, then the matched 25F84 artifact layout. */
++    /* 25F71 (26.5) live-KC layout, then matched 25F84 (26.5.2) layout. */
+     return (file == 0x91356d29u && func == 0x9136a14au &&
+             format == 0x9135d400u) ||
+            (file == 0x913b6129u && func == 0x913c954au &&
+-           format == 0x913bc800u);
++            format == 0x913bc800u);
++}
++
++static bool vmapple_mlsie_string_adds_27(uint32_t file, uint32_t func,
++                                         uint32_t format)
++{
++    /* 26B131 (macOS 27.2.1): file in x8 (+0x0c), func in x9 (+0x14), fmt in x0 (+0x20). */
++    return file == 0x91331d08u && func == 0x91345129u &&
++           format == 0x91338400u;
++}
++
++static bool vmapple_mlsie_preamble_at(const uint8_t *ram, size_t pre_off,
++                                      size_t scan_len)
++{
++    if (pre_off + 36 > scan_len) {
++        return false;
++    }
++    if (ldl_le_p(ram + pre_off) != 0x52809cc8u) {
++        return false;
++    }
++    return vmapple_mlsie_string_adds_26(ldl_le_p(ram + pre_off + 8),
++                                        ldl_le_p(ram + pre_off + 16),
++                                        ldl_le_p(ram + pre_off + 32)) ||
++           vmapple_mlsie_string_adds_27(ldl_le_p(ram + pre_off + 12),
++                                        ldl_le_p(ram + pre_off + 20),
++                                        ldl_le_p(ram + pre_off + 32));
+ }
+ 
+ /*
+- * Explicitly authorized compatibility seam for the pinned, intentionally
+- * unencrypted 25F84 Data volume.  This is KVM-only and opt-in through the
+- * exact value VMAPPLE_APFS_UNENC_PATCH=1.  It is deliberately all-or-nothing:
+- * locate exactly two word-aligned copies of the complete six-instruction
+- * apfs_mount_crypto_check gate before changing either, then replace only each
+- * final `cbnz w8, panic` with a NOP.  Any other census leaves RAM untouched.
++ * Explicitly authorized compatibility seam for pinned, intentionally
++ * unencrypted macOS Data volumes (25F84 and 26B131 share the identical
++ * six-instruction apfs_mount_crypto_check gate).  This is KVM-only and opt-in
++ * through the exact value VMAPPLE_APFS_UNENC_PATCH=1.  It is deliberately
++ * all-or-nothing: locate exactly two word-aligned copies of the complete
++ * six-instruction gate before changing either, then replace only each final
++ * `cbnz w8, panic` with a NOP.  Any other census leaves RAM untouched.
+  */
++static void vmapple_kvm_apfs_scan_range(uint8_t *ram, size_t start_off,
++                                        size_t end_off,
++                                        const uint32_t *sig, size_t sig_bytes,
++                                        size_t *offsets, size_t max_offsets,
++                                        size_t *count)
++{
++    uint8_t *cursor = ram + start_off;
++    size_t remaining = end_off - start_off;
++
++    while (remaining >= sig_bytes) {
++        uint8_t *hit = memmem(cursor, remaining, sig, sig_bytes);
++        size_t advance;
++        size_t hit_offset;
++
++        if (!hit) {
++            break;
++        }
++        hit_offset = (size_t)(hit - ram);
++        advance = (size_t)(hit - cursor) + sizeof(uint32_t);
++        if ((hit_offset & 3u) == 0 && *count < max_offsets) {
++            offsets[(*count)++] = hit_offset;
++        }
++        cursor += advance;
++        remaining -= advance;
++    }
++}
++
+ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
+                                                 uint8_t *ram,
+                                                 uint64_t ram_size)
+@@ -166,8 +280,6 @@ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
+     int64_t now_ms;
+     size_t offsets[3];
+     size_t count = 0;
+-    uint8_t *cursor;
+-    size_t remaining;
+ 
+     if (!enable || strcmp(enable, "1") != 0) {
+         return true;
+@@ -184,24 +296,44 @@ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
+     vms->kvm_apfs_last_scan_ms = now_ms;
+     vms->kvm_apfs_scan_attempts++;
+ 
+-    cursor = ram;
+-    remaining = scan_len;
+-    while (remaining >= sizeof(sig)) {
+-        uint8_t *hit = memmem(cursor, remaining, sig, sizeof(sig));
+-        size_t advance;
+-        size_t hit_offset;
+-
+-        if (!hit) {
+-            break;
+-        }
+-        hit_offset = (size_t)(hit - ram);
+-        advance = (size_t)(hit - cursor) + sizeof(uint32_t);
+-        if ((hit_offset & 3u) == 0 && count < G_N_ELEMENTS(offsets)) {
+-            offsets[count++] = hit_offset;
++#ifdef __linux__
++    {
++        size_t psize = qemu_real_host_page_size();
++        size_t npages = (scan_len + psize - 1) / psize;
++        g_autofree unsigned char *vec = g_malloc(npages);
++
++        /* Scan only host-resident guest pages so untouched RAM stays unallocated. */
++        if (mincore(ram, scan_len, vec) == 0) {
++            size_t p = 0;
++            while (p < npages) {
++                size_t start;
++                size_t off, end;
++
++                while (p < npages && !(vec[p] & 1)) {
++                    p++;
++                }
++                if (p >= npages) {
++                    break;
++                }
++                start = p;
++                while (p < npages && (vec[p] & 1)) {
++                    p++;
++                }
++                off = start * psize;
++                end = MIN(p * psize, scan_len);
++                vmapple_kvm_apfs_scan_range(ram, off, end, sig, sizeof(sig),
++                                            offsets, G_N_ELEMENTS(offsets),
++                                            &count);
++            }
++        } else {
++            vmapple_kvm_apfs_scan_range(ram, 0, scan_len, sig, sizeof(sig),
++                                        offsets, G_N_ELEMENTS(offsets), &count);
+         }
+-        cursor += advance;
+-        remaining -= advance;
+     }
++#else
++    vmapple_kvm_apfs_scan_range(ram, 0, scan_len, sig, sizeof(sig),
++                                offsets, G_N_ELEMENTS(offsets), &count);
++#endif
+ 
+     if (count != 2) {
+         if (vms->kvm_apfs_scan_attempts == 1 ||
+@@ -220,7 +352,14 @@ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
+     }
+ 
+     stl_le_p(ram + offsets[0] + 5 * sizeof(uint32_t), nop);
++    flush_idcache_range((uintptr_t)(ram + offsets[0] + 5 * sizeof(uint32_t)),
++                        (uintptr_t)(ram + offsets[0] + 5 * sizeof(uint32_t)),
++                        sizeof(uint32_t));
+     stl_le_p(ram + offsets[1] + 5 * sizeof(uint32_t), nop);
++    flush_idcache_range((uintptr_t)(ram + offsets[1] + 5 * sizeof(uint32_t)),
++                        (uintptr_t)(ram + offsets[1] + 5 * sizeof(uint32_t)),
++                        sizeof(uint32_t));
++    smp_wmb();
+     vms->kvm_apfs_patch_count = 2;
+     info_report("vmapple: authorized APFS exact-gate NOP 1/2 at GPA 0x%" HWADDR_PRIx,
+                 ram_base + offsets[0] + 5 * sizeof(uint32_t));
+@@ -229,119 +368,440 @@ static bool vmapple_kvm_patch_apfs_unencrypted(VMAppleMachineState *vms,
+     return true;
+ }
+ 
+-/*
+- * Linux nested-KVM 6.8 consumes Apple's vendor HVC instead of forwarding it,
+- * returning SMCCC_NOT_SUPPORTED even when the userspace filter was accepted.
+- * XNU follows each `hvc #0` with `cbnz x0, .`, so it cannot leave the early
+- * identity-mapped trampoline.  The same kernel image also contains an Apple
+- * IMP-DEF instruction that is undefined on generic ARM hosts and an MDSCR.KDE
+- * enable that triggers XNU's debug assertion when KVM cannot expose Apple's
+- * OS debug lock.  These are the project's already-proven, KVM-only early-XNU
+- * fixes; each is anchored on an exact opcode or full instruction window.
+- */
+-static void vmapple_kvm_hvc_patch_tick(void *opaque)
++static unsigned int vmapple_patch_adt_timebase_range(uint8_t *buf, size_t len,
++                                                     uint64_t host_hz)
++{
++    /*
++     * Apple DeviceTreeNodeProperty binary layout:
++     *   char     name[32];  // NUL-padded ("timebase-frequency")
++     *   uint32_t length;    // bit 31 = template flag, bits [30:0] = byte len
++     *   uint8_t  val[];     // 8-byte (or 4-byte) LE frequency in Hz
++     *
++     * DeviceTree.vma2macosap hardcodes 24000000 Hz on /cpus/cpu0..31; XNU's
++     * pe_identify_machine() reads this ADT property rather than CNTFRQ_EL0,
++     * causing a (host_hz / 24 MHz) clock runaway on non-24 MHz ARM64 hosts.
++     */
++    static const uint8_t needle[32] = "timebase-frequency";
++    const uint64_t native_hz = 24000000ULL;
++    uint8_t *cur = buf;
++    uint8_t *end = buf + len;
++    unsigned int count = 0;
++
++    while ((size_t)(end - cur) >= sizeof(needle) + 8) {
++        uint8_t *hit = memmem(cur, (size_t)(end - cur), needle, sizeof(needle));
++        uint32_t prop_len;
++
++        if (!hit || (size_t)(end - hit) < sizeof(needle) + 8) {
++            break;
++        }
++        prop_len = ldl_le_p(hit + 32) & 0x7fffffffu;
++        if (prop_len == 8 && (size_t)(end - hit) >= sizeof(needle) + 12) {
++            if (ldq_le_p(hit + 36) == native_hz) {
++                stq_le_p(hit + 36, host_hz);
++                count++;
++                cur = hit + 44;
++                continue;
++            }
++        } else if (prop_len == 4 && host_hz <= UINT32_MAX) {
++            if (ldl_le_p(hit + 36) == (uint32_t)native_hz) {
++                stl_le_p(hit + 36, (uint32_t)host_hz);
++                count++;
++                cur = hit + 40;
++                continue;
++            }
++        }
++        cur = hit + 4;
++    }
++    return count;
++}
++
++static unsigned int vmapple_kvm_patch_adt_timebase(VMAppleMachineState *vms,
++                                                   bool full_resident_scan)
+ {
+-    VMAppleMachineState *vms = opaque;
+     MachineState *machine = MACHINE(vms);
+-    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+-    const size_t scan_len = MIN(machine->ram_size, 0x10000000ULL);
++    uint64_t host_hz;
++    uint8_t *ram;
++    uint64_t ram_size;
++    unsigned int patched = 0;
++
++    if (!kvm_enabled() || !first_cpu ||
++        getenv("VMAPPLE_NO_KVM_ADT_TIMEBASE_PATCH")) {
++        return 0;
++    }
++    host_hz = ARM_CPU(first_cpu)->gt_cntfrq_hz;
++    if (host_hz == 0 || host_hz == 24000000ULL) {
++        return 0;
++    }
++
++    ram = memory_region_get_ram_ptr(machine->ram);
++    ram_size = machine->ram_size;
++    if (!ram || ram_size == 0) {
++        return 0;
++    }
++
++    qemu_mutex_lock(&vms->kvm_adt_lock);
++    if (full_resident_scan) {
++#ifdef __linux__
++        size_t psize = qemu_real_host_page_size();
++        size_t npages = (size_t)((ram_size + psize - 1) / psize);
++        g_autofree unsigned char *vec = g_malloc(npages);
++
++        /* Scan only host-resident guest pages so untouched RAM stays unallocated. */
++        if (mincore(ram, (size_t)ram_size, vec) == 0) {
++            size_t p = 0;
++            while (p < npages) {
++                size_t start;
++                uint64_t off, end;
++
++                while (p < npages && !(vec[p] & 1)) {
++                    p++;
++                }
++                if (p >= npages) {
++                    break;
++                }
++                start = p;
++                while (p < npages && (vec[p] & 1)) {
++                    p++;
++                }
++                off = (uint64_t)start * psize;
++                end = MIN((uint64_t)p * psize, ram_size);
++                patched += vmapple_patch_adt_timebase_range(
++                    ram + off, (size_t)(end - off), host_hz);
++            }
++        } else {
++            patched += vmapple_patch_adt_timebase_range(
++                ram, (size_t)MIN(ram_size, 0x40000000ULL), host_hz);
++        }
++#else
++        patched += vmapple_patch_adt_timebase_range(
++            ram, (size_t)MIN(ram_size, 0x40000000ULL), host_hz);
++#endif
++    } else {
++        patched += vmapple_patch_adt_timebase_range(
++            ram, (size_t)MIN(ram_size, 0x10000000ULL), host_hz);
++    }
++    if (patched > 0) {
++        unsigned int total = qatomic_read(&vms->kvm_adt_timebase_patch_count) +
++                             patched;
++        smp_wmb();
++        qatomic_set(&vms->kvm_adt_timebase_patch_count, total);
++        info_report("vmapple: KVM ADT timebase-frequency 24000000 -> %" PRIu64
++                    " Hz (patched=%u total=%u)",
++                    host_hz, patched, total);
++    }
++    qemu_mutex_unlock(&vms->kvm_adt_lock);
++    return patched;
++}
++
++void vmapple_kvm_sync_adt_timebase(void)
++{
++    VMAppleMachineState *vms = vmapple_kvm_machine;
++    bool kc_loaded;
++    int64_t now_ms;
++
++    if (!vms || qatomic_read(&vms->kvm_adt_hvc_synced)) {
++        return;
++    }
++
++    kc_loaded = qatomic_read(&vms->kvm_hvc_patch_count) > 0;
++    now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
++    if (!kc_loaded && vms->kvm_adt_last_scan_ms &&
++        now_ms - vms->kvm_adt_last_scan_ms < 50) {
++        return;
++    }
++    vms->kvm_adt_last_scan_ms = now_ms;
++
++    vmapple_kvm_patch_adt_timebase(vms, true);
++    if (kc_loaded) {
++        qatomic_set(&vms->kvm_adt_hvc_synced, true);
++    }
++}
++
++static bool vmapple_range_is_resident(const unsigned char *vec, size_t psize,
++                                      size_t npages, size_t off, size_t len)
++{
++    size_t first, last, p;
++
++    if (!vec) {
++        return true;
++    }
++    if (len == 0) {
++        return true;
++    }
++    first = off / psize;
++    last = (off + len - 1) / psize;
++    if (last >= npages) {
++        return false;
++    }
++    for (p = first; p <= last; p++) {
++        if (!(vec[p] & 1)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void vmapple_patch_insn32(uint8_t *ram, size_t off, uint32_t insn)
++{
++    stl_le_p(ram + off, insn);
++    flush_idcache_range((uintptr_t)(ram + off), (uintptr_t)(ram + off),
++                        sizeof(uint32_t));
++}
++
++static void vmapple_record_hvc_site(VMAppleMachineState *vms, size_t off)
++{
++    unsigned int i;
++
++    for (i = 0; i < vms->kvm_hvc_site_count; i++) {
++        if (vms->kvm_hvc_sites[i] == off) {
++            /* Staging address reused with a fresh unelided copy: re-arm it. */
++            if (vms->kvm_hvc_site_done[i]) {
++                vms->kvm_hvc_site_done[i] = false;
++                if (vms->kvm_hvc_site_done_count > 0) {
++                    vms->kvm_hvc_site_done_count--;
++                }
++            }
++            return;
++        }
++    }
++    if (vms->kvm_hvc_site_count < G_N_ELEMENTS(vms->kvm_hvc_sites)) {
++        unsigned int idx = vms->kvm_hvc_site_count++;
++        vms->kvm_hvc_sites[idx] = off;
++        vms->kvm_hvc_site_done[idx] = false;
++    }
++}
++
++static unsigned int vmapple_kvm_hvc_scan_range(VMAppleMachineState *vms,
++                                               uint8_t *ram,
++                                               size_t start_off,
++                                               size_t end_off,
++                                               size_t scan_len,
++                                               const unsigned char *res_vec,
++                                               size_t psize,
++                                               size_t npages)
++{
+     const hwaddr ram_base = 0x70000000ULL; /* vmapple RAM ABI */
+-    const uint32_t nop = 0xd503201f;
++    const uint32_t nop = 0xd503201fu;
+     unsigned int patched = 0;
+-    bool apfs_complete;
+-    bool complete;
+     size_t off;
+ 
+-    for (off = 0; off + 40 <= scan_len; off += 4) {
+-        if (ldl_le_p(ram + off) == 0xd4000002u &&
++    for (off = start_off; off + 4 <= end_off; off += 4) {
++        if (off + 8 <= end_off &&
++            ldl_le_p(ram + off) == 0xd4000002u &&
+             ldl_le_p(ram + off + 4) == 0xb5000000u) {
+-            stl_le_p(ram + off + 4, nop);
+-            vms->kvm_hvc_patch_count++;
++            vmapple_patch_insn32(ram, off + 4, nop);
++            vmapple_record_hvc_site(vms, off);
++            qatomic_set(&vms->kvm_hvc_patch_count,
++                        qatomic_read(&vms->kvm_hvc_patch_count) + 1);
+             patched++;
+             info_report("vmapple: NOP Apple HVC cbnz spin at GPA 0x%" HWADDR_PRIx,
+                         ram_base + off + 4);
+         }
+ 
+         if (ldl_le_p(ram + off) == 0xe7ffdeffu) {
+-            stl_le_p(ram + off, nop);
++            vmapple_patch_insn32(ram, off, nop);
+             vms->kvm_impdef_patch_count++;
+             patched++;
+             info_report("vmapple: NOP Apple IMP-DEF instruction at GPA 0x%" HWADDR_PRIx,
+                         ram_base + off);
+         }
+ 
+-        if (ldl_le_p(ram + off) == 0xd518d09fu &&
++        if (off + 20 <= end_off &&
++            ldl_le_p(ram + off) == 0xd518d09fu &&
+             ldl_le_p(ram + off + 4) == 0xd530024cu &&
+             ldl_le_p(ram + off + 8) == 0xb274018cu &&
+             ldl_le_p(ram + off + 12) == 0xd510024cu &&
+             ldl_le_p(ram + off + 16) == 0xd538000cu) {
+-            stl_le_p(ram + off + 8, nop);
++            vmapple_patch_insn32(ram, off + 8, nop);
+             vms->kvm_mdscr_patch_count++;
+             patched++;
+             info_report("vmapple: NOP XNU MDSCR.KDE enable at GPA 0x%" HWADDR_PRIx,
+                         ram_base + off + 8);
+         }
+ 
+-        if (vmapple_mlsie_string_adds(ldl_le_p(ram + off),
+-                                      ldl_le_p(ram + off + 8),
+-                                      ldl_le_p(ram + off + 0x18)) &&
++        if (off + 0x20 <= end_off &&
++            vmapple_mlsie_string_adds_26(ldl_le_p(ram + off),
++                                         ldl_le_p(ram + off + 8),
++                                         ldl_le_p(ram + off + 0x18)) &&
+             (ldl_le_p(ram + off + 0x1c) & 0xfc000000u) == 0x94000000u) {
+-            stl_le_p(ram + off + 0x1c, nop);
++            vmapple_patch_insn32(ram, off + 0x1c, nop);
++            vms->kvm_mlsie_patch_count++;
++            patched++;
++        }
++
++        if (off + 0x1c <= end_off &&
++            vmapple_mlsie_string_adds_27(ldl_le_p(ram + off),
++                                         ldl_le_p(ram + off + 8),
++                                         ldl_le_p(ram + off + 0x14)) &&
++            (ldl_le_p(ram + off + 0x18) & 0xfc000000u) == 0x94000000u) {
++            vmapple_patch_insn32(ram, off + 0x18, nop);
+             vms->kvm_mlsie_patch_count++;
+             patched++;
+         }
+ 
+-        if (ldl_le_p(ram + off) == 0xd2800011u &&
++        if (off + 28 <= end_off &&
++            ldl_le_p(ram + off) == 0xd2800011u &&
+             ldl_le_p(ram + off + 4) == 0xd5300250u &&
+             ldl_le_p(ram + off + 8) == 0x8a200210u &&
+             ldl_le_p(ram + off + 12) == 0xaa010210u &&
+             ldl_le_p(ram + off + 16) == 0x9272fa10u &&
+             ldl_le_p(ram + off + 20) == 0xd5100250u &&
+             ldl_le_p(ram + off + 24) == 0xf273021fu) {
+-            stl_le_p(ram + off + 12, nop);
++            vmapple_patch_insn32(ram, off + 12, nop);
+             vms->kvm_mdscr_el0_patch_count++;
+             patched++;
+             info_report("vmapple: NOP XNU update_mdscr set-bits at GPA 0x%" HWADDR_PRIx,
+                         ram_base + off + 12);
+         }
+ 
+-        if (ldl_le_p(ram + off) == 0xd53b4228u) {
++        if (off + 8 <= end_off &&
++            (ldl_le_p(ram + off) & 0xffffffe0u) == 0xd53b4220u) {
++            uint32_t reg = ldl_le_p(ram + off) & 0x1fu;
+             uint32_t br = ldl_le_p(ram + off + 4);
+-            bool is_tbz = (br & 0xfff8001fu) == 0x36480008u;
+-            bool is_tbnz = (br & 0xfff8001fu) == 0x37480008u;
++            bool is_tbz = reg < 31 && (br & 0xfff8001fu) == (0x36480000u | reg);
++            bool is_tbnz = reg < 31 && (br & 0xfff8001fu) == (0x37480000u | reg);
+ 
+             if (is_tbz || is_tbnz) {
+                 int imm14 = (br >> 5) & 0x3fff;
+-                size_t pre_off;
++                ssize_t pre_off_s;
+                 bool valid;
+ 
+                 if (imm14 & 0x2000) {
+                     imm14 -= 0x4000;
+                 }
+-                pre_off = is_tbz ? off + 4 + (size_t)imm14 * 4 : off + 8;
+-                valid = is_tbz ? imm14 > 0 && imm14 <= 600 : true;
+-                valid = valid && pre_off + 36 <= scan_len;
+-                if (valid &&
+-                    ldl_le_p(ram + pre_off) == 0x52809cc8u &&
+-                    vmapple_mlsie_string_adds(
+-                        ldl_le_p(ram + pre_off + 8),
+-                        ldl_le_p(ram + pre_off + 16),
+-                        ldl_le_p(ram + pre_off + 32))) {
+-                    uint32_t replacement = nop;
+-
+-                    if (is_tbnz) {
+-                        replacement = 0x14000000u |
+-                                      ((uint32_t)imm14 & 0x03ffffffu);
++                pre_off_s = is_tbz ? (ssize_t)off + 4 + (ssize_t)imm14 * 4
++                                   : (ssize_t)off + 8;
++                valid = is_tbz ? (imm14 != 0 && imm14 >= -1024 && imm14 <= 1024)
++                               : true;
++                valid = valid && pre_off_s >= 0 &&
++                        (size_t)pre_off_s + 4 <= scan_len &&
++                        vmapple_range_is_resident(res_vec, psize, npages,
++                                                  (size_t)pre_off_s, 4);
++                if (valid) {
++                    size_t pre_off = (size_t)pre_off_s;
++                    bool matched =
++                        vmapple_range_is_resident(res_vec, psize, npages,
++                                                  pre_off, 36) &&
++                        vmapple_mlsie_preamble_at(ram, pre_off, scan_len);
++
++                    if (!matched) {
++                        /* Follow a single unconditional branch trampoline (`b`). */
++                        uint32_t maybe_b = ldl_le_p(ram + pre_off);
++                        if ((maybe_b & 0xfc000000u) == 0x14000000u) {
++                            int32_t imm26 = (int32_t)(maybe_b & 0x03ffffffu);
++                            ssize_t hop_s;
++
++                            if (imm26 & 0x02000000) {
++                                imm26 -= 0x04000000;
++                            }
++                            hop_s = (ssize_t)pre_off + (ssize_t)imm26 * 4;
++                            if (imm26 != 0 && imm26 >= -1024 && imm26 <= 1024 &&
++                                hop_s >= 0 &&
++                                (size_t)hop_s + 36 <= scan_len &&
++                                vmapple_range_is_resident(res_vec, psize,
++                                                          npages,
++                                                          (size_t)hop_s, 36)) {
++                                matched = vmapple_mlsie_preamble_at(
++                                    ram, (size_t)hop_s, scan_len);
++                            }
++                        }
++                    }
++
++                    if (matched) {
++                        uint32_t replacement = nop;
++
++                        if (is_tbnz) {
++                            replacement = 0x14000000u |
++                                          ((uint32_t)imm14 & 0x03ffffffu);
++                        }
++                        vmapple_patch_insn32(ram, off + 4, replacement);
++                        vms->kvm_mlsie_daif_patch_count++;
++                        patched++;
+                     }
+-                    stl_le_p(ram + off + 4, replacement);
+-                    vms->kvm_mlsie_daif_patch_count++;
+-                    patched++;
+                 }
+             }
+         }
+     }
+ 
+-    complete = vms->kvm_hvc_patch_count >= 1 &&
++    return patched;
++}
++
++/*
++ * Linux nested-KVM 6.8 consumes Apple's vendor HVC instead of forwarding it,
++ * returning SMCCC_NOT_SUPPORTED even when the userspace filter was accepted,
++ * while newer Linux KVM kernels forward every `hvc #0` (0xc1000000..+0x100)
++ * paravirtualized PAC call to userspace.  XNU follows each Apple PAC `hvc #0`
++ * with `cbnz x0, .`.  Once the ADT timebase-frequency property has been
++ * patched, eliding each recorded `hvc #0; nop` pair to `mov x0, #0; nop`
++ * avoids repeated KVM_EXIT_HYPERCALL round-trips while keeping identical x0=0
++ * return semantics.  The same kernel image also contains an Apple IMP-DEF
++ * instruction that is undefined on generic ARM hosts and an MDSCR.KDE enable
++ * that triggers XNU's debug assertion when KVM cannot expose Apple's OS debug
++ * lock.  These are the project's already-proven, KVM-only early-XNU fixes;
++ * each is anchored on an exact opcode or full instruction window.
++ */
++static void vmapple_kvm_hvc_patch_tick(void *opaque)
++{
++    VMAppleMachineState *vms = opaque;
++    MachineState *machine = MACHINE(vms);
++    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
++    const size_t scan_len = MIN(machine->ram_size, 0x10000000ULL);
++    const uint32_t nop = 0xd503201fu;
++    const uint32_t mov_x0_0 = 0xd2800000u;
++    unsigned int patched = 0;
++    unsigned int elided_now = 0;
++    unsigned int hvc_patch_count;
++    unsigned int adt_patch_count;
++    bool apfs_complete;
++    bool complete;
++    bool adt_needed;
++    bool adt_ready;
++    bool adt_timed_out = false;
++    bool hvc_elide_enabled;
++    bool hvc_elided;
++
++#ifdef __linux__
++    {
++        size_t psize = qemu_real_host_page_size();
++        size_t npages = (scan_len + psize - 1) / psize;
++        g_autofree unsigned char *vec = g_malloc(npages);
++
++        /* Scan only host-resident guest pages so untouched RAM stays unallocated
++         * and iBoot is not starved of the BQL scanning zero pages. */
++        if (mincore(ram, scan_len, vec) == 0) {
++            size_t p = 0;
++            while (p < npages) {
++                size_t start;
++                size_t off, end;
++
++                while (p < npages && !(vec[p] & 1)) {
++                    p++;
++                }
++                if (p >= npages) {
++                    break;
++                }
++                start = p;
++                while (p < npages && (vec[p] & 1)) {
++                    p++;
++                }
++                off = start * psize;
++                end = MIN(p * psize, scan_len);
++                patched += vmapple_kvm_hvc_scan_range(vms, ram, off, end,
++                                                      scan_len, vec, psize,
++                                                      npages);
++            }
++        } else {
++            patched += vmapple_kvm_hvc_scan_range(vms, ram, 0, scan_len,
++                                                  scan_len, NULL, 0, 0);
++        }
++    }
++#else
++    patched += vmapple_kvm_hvc_scan_range(vms, ram, 0, scan_len,
++                                          scan_len, NULL, 0, 0);
++#endif
++
++    hvc_patch_count = qatomic_read(&vms->kvm_hvc_patch_count);
++    complete = hvc_patch_count >= 1 &&
+                vms->kvm_impdef_patch_count >= 2 &&
+                vms->kvm_mdscr_patch_count >= 1 &&
+                vms->kvm_mlsie_patch_count >= 298 &&
+@@ -350,27 +810,94 @@ static void vmapple_kvm_hvc_patch_tick(void *opaque)
+     apfs_complete = !complete ||
+                     vmapple_kvm_patch_apfs_unencrypted(vms, ram,
+                                                        machine->ram_size);
++
++    adt_needed = first_cpu &&
++                 ARM_CPU(first_cpu)->gt_cntfrq_hz != 0 &&
++                 ARM_CPU(first_cpu)->gt_cntfrq_hz != 24000000ULL &&
++                 !getenv("VMAPPLE_NO_KVM_ADT_TIMEBASE_PATCH");
++    adt_patch_count = qatomic_read(&vms->kvm_adt_timebase_patch_count);
++    if (complete && (patched ||
++                     (adt_needed && adt_patch_count == 0) ||
++                     (adt_needed && vms->kvm_hvc_stable_ticks == 1))) {
++        vmapple_kvm_patch_adt_timebase(vms, true);
++        adt_patch_count = qatomic_read(&vms->kvm_adt_timebase_patch_count);
++    }
++
++    adt_ready = !adt_needed || adt_patch_count > 0 ||
++                qatomic_read(&vms->kvm_adt_hvc_synced);
++    if (complete && apfs_complete && !adt_ready) {
++        vms->kvm_adt_wait_ticks++;
++        if (vms->kvm_adt_wait_ticks >= 1200) {
++            /*
++             * Safety cap (~60s) for non-forwarding hosts whose firmware never
++             * emits a 24 MHz ADT: stop polling without eliding Apple HVC traps.
++             */
++            adt_timed_out = true;
++            warn_report("vmapple: timed out waiting for 24 MHz ADT after 60s; "
++                        "stopping patch timer with Apple HVC traps intact");
++        }
++    }
++    if (complete && adt_patch_count > 0) {
++        qatomic_set(&vms->kvm_adt_hvc_synced, true);
++    }
++
++    hvc_elide_enabled = !getenv("VMAPPLE_NO_KVM_HVC_ELIDE");
++    if (complete && adt_ready && hvc_elide_enabled &&
++        vms->kvm_hvc_site_done_count < vms->kvm_hvc_site_count) {
++        unsigned int i;
++
++        for (i = 0; i < vms->kvm_hvc_site_count; i++) {
++            size_t site_off = vms->kvm_hvc_sites[i];
++
++            if (vms->kvm_hvc_site_done[i]) {
++                continue;
++            }
++            if (site_off + 8 <= scan_len &&
++                ldl_le_p(ram + site_off) == 0xd4000002u &&
++                ldl_le_p(ram + site_off + 4) == nop) {
++                vmapple_patch_insn32(ram, site_off, mov_x0_0);
++                vms->kvm_hvc_elided_count++;
++                elided_now++;
++            }
++            /*
++             * Mark done whether elided or overwritten by an ephemeral iBoot
++             * staging buffer so stale addresses cannot leak the 50 ms timer.
++             */
++            vms->kvm_hvc_site_done[i] = true;
++            vms->kvm_hvc_site_done_count++;
++        }
++        if (elided_now > 0) {
++            smp_wmb();
++            info_report("vmapple: elided %u Apple HVC sites -> mov x0, #0 (elided=%u resolved=%u/%u)",
++                        elided_now, vms->kvm_hvc_elided_count,
++                        vms->kvm_hvc_site_done_count, vms->kvm_hvc_site_count);
++        }
++    }
++    hvc_elided = !hvc_elide_enabled ||
++                 vms->kvm_hvc_site_done_count >= vms->kvm_hvc_site_count;
++
+     if (complete && patched) {
+         info_report("vmapple: complete KVM debug-root set hvc=%u impdef=%u kde=%u panic=%u el0=%u daif=%u",
+-                    vms->kvm_hvc_patch_count,
++                    hvc_patch_count,
+                     vms->kvm_impdef_patch_count,
+                     vms->kvm_mdscr_patch_count,
+                     vms->kvm_mlsie_patch_count,
+                     vms->kvm_mdscr_el0_patch_count,
+                     vms->kvm_mlsie_daif_patch_count);
+     }
+-    if (patched) {
++    if (patched || elided_now > 0) {
+         vms->kvm_hvc_stable_ticks = 0;
+-    } else if (complete && apfs_complete) {
++    } else if (complete && apfs_complete && adt_ready && hvc_elided) {
+         vms->kvm_hvc_stable_ticks++;
+     }
+ 
+-    /* Kernel text is decompressed as one image; keep several later passes to
+-     * cover the handoff, then stop scanning permanently. */
+-    if (!complete || !apfs_complete || vms->kvm_hvc_stable_ticks < 20) {
++    /* Kernel text is decompressed as one image; keep 2 quiet passes (~100 ms)
++     * to cover any late handoff copy, then stop scanning permanently. */
++    if (!adt_timed_out &&
++        (!complete || !apfs_complete || !adt_ready || !hvc_elided ||
++         vms->kvm_hvc_stable_ticks < 2)) {
+         timer_mod(vms->kvm_hvc_patch_timer,
+-                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+-                  (complete && !apfs_complete ? 25 : 2));
++                  qemu_clock_get_ms(QEMU_CLOCK_HOST) + 50);
+     }
+ }
+ 
+@@ -507,6 +1034,27 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
+     return true;
+ }
+ 
++static uint64_t vmapple_null_gfx_read(void *opaque, hwaddr offset,
++                                      unsigned size)
++{
++    return 0;
++}
++
++static void vmapple_null_gfx_write(void *opaque, hwaddr offset,
++                                   uint64_t value, unsigned size)
++{
++}
++
++static const MemoryRegionOps vmapple_null_gfx_ops = {
++    .read = vmapple_null_gfx_read,
++    .write = vmapple_null_gfx_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++};
++
+ static void create_gfx(VMAppleMachineState *vms, MemoryRegion *mem)
+ {
+     int irq_gfx = vms->irqmap[VMAPPLE_APV_GFX];
+@@ -514,6 +1062,23 @@ static void create_gfx(VMAppleMachineState *vms, MemoryRegion *mem)
+     DeviceState *gfx_dev;
+     SysBusDevice *gfx;
+ 
++    if (strcmp(vms->gfx_device, "none") == 0) {
++        memory_region_init_io(&vms->null_gfx_mr, OBJECT(vms),
++                              &vmapple_null_gfx_ops, vms,
++                              "vmapple-null-gfx",
++                              vms->memmap[VMAPPLE_APV_GFX].size);
++        memory_region_init_io(&vms->null_iosfc_mr, OBJECT(vms),
++                              &vmapple_null_gfx_ops, vms,
++                              "vmapple-null-iosfc",
++                              vms->memmap[VMAPPLE_APV_IOSFC].size);
++        memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_GFX].base,
++                                    &vms->null_gfx_mr);
++        memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_IOSFC].base,
++                                    &vms->null_iosfc_mr);
++        info_report("vmapple: headless null gfx-device mapped (no GPU/Vulkan backend)");
++        return;
++    }
++
+     /*
+      * The platform's fixed PVG_VULKAN_GFX/PVG_VULKAN_IOSFC slots are backed by either
+      * apple-gfx-mmio (ParavirtualizedGraphics.framework host side, reference)
+@@ -866,6 +1431,14 @@ static void mach_vmapple_init(MachineState *machine)
+         object_unref(cpu);
+     }
+ 
++    if (kvm_enabled() &&
++        !QEMU_IS_ALIGNED(machine->ram_size, qemu_real_host_page_size())) {
++        error_report("vmapple: guest RAM size (0x%" PRIx64
++                     ") must be aligned to host page size (0x%zx)",
++                     (uint64_t)machine->ram_size, qemu_real_host_page_size());
++        exit(1);
++    }
++
+     memory_region_add_subregion(sysmem, vms->memmap[VMAPPLE_MEM].base,
+                                 machine->ram);
+ 
+@@ -897,12 +1470,17 @@ static void mach_vmapple_init(MachineState *machine)
+ 
+     qemu_register_reset(vmapple_reset, vms);
+ 
++    if (kvm_enabled()) {
++        qemu_mutex_init(&vms->kvm_adt_lock);
++        vmapple_kvm_machine = vms;
++    }
++
+     if (kvm_enabled() && !getenv("VMAPPLE_NO_KVM_HVC_PATCH")) {
+-        vms->kvm_hvc_patch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
++        vms->kvm_hvc_patch_timer = timer_new_ms(QEMU_CLOCK_HOST,
+                                                 vmapple_kvm_hvc_patch_tick,
+                                                 vms);
+         timer_mod(vms->kvm_hvc_patch_timer,
+-                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
++                  qemu_clock_get_ms(QEMU_CLOCK_HOST) + 50);
+     }
+ }
+ 
+@@ -954,6 +1532,13 @@ static bool vmapple_get_vgic_bases(const MachineState *ms,
+ }
+ 
+ static GlobalProperty vmapple_compat_defaults[] = {
++    /*
++     * macOS 27's AppleVirtIOPCITransport loops infinitely when PCI capability
++     * next pointers walk backwards (QEMU's default head-insertion order).
++     * Link PCI capabilities in strictly ascending config-space offset order
++     * for all PCI devices on vmapple.
++     */
++    { TYPE_PCI_DEVICE, "x-ascending-capabilities", "on" },
+     { TYPE_VIRTIO_PCI, "disable-legacy", "on" },
+     /*
+      * macOS XHCI driver attempts to schedule events onto even rings 1 & 2
+@@ -998,9 +1583,10 @@ static void vmapple_set_gfx_device(Object *obj, const char *value,
+     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+ 
+     if (strcmp(value, "apple-gfx-mmio") != 0 &&
+-        strcmp(value, "pvg-vulkan-mmio") != 0) {
++        strcmp(value, "pvg-vulkan-mmio") != 0 &&
++        strcmp(value, "none") != 0) {
+         error_setg(errp,
+-                   "invalid gfx-device '%s' (valid: apple-gfx-mmio, pvg-vulkan-mmio)",
++                   "invalid gfx-device '%s' (valid: apple-gfx-mmio, pvg-vulkan-mmio, none)",
+                    value);
+         return;
+     }
+@@ -1023,7 +1609,7 @@ static void vmapple_instance_init(Object *obj)
+                             vmapple_set_gfx_device);
+     object_property_set_description(obj, "gfx-device",
+                                     "Paravirt GPU device backing the PVG Vulkan "
+-                                    "slots (apple-gfx-mmio | pvg-vulkan-mmio)");
++                                    "slots (apple-gfx-mmio | pvg-vulkan-mmio | none)");
+ }
+ 
+ static void vmapple_instance_finalize(Object *obj)
+diff --git a/include/hw/pci/pci_device.h b/include/hw/pci/pci_device.h
+index 5cac6e1..7aaed2b 100644
+--- a/include/hw/pci/pci_device.h
++++ b/include/hw/pci/pci_device.h
+@@ -144,6 +144,9 @@ struct PCIDevice {
+     /* Version id needed for VMState */
+     int32_t version_id;
+ 
++    /* Link PCI capabilities in ascending config-space offset order */
++    bool ascending_capabilities;
++
+     /* Offset of MSI capability in config space */
+     uint8_t msi_cap;
+ 
+diff --git a/include/hw/vmapple/vmapple.h b/include/hw/vmapple/vmapple.h
+index ac710bf..00abd58 100644
+--- a/include/hw/vmapple/vmapple.h
++++ b/include/hw/vmapple/vmapple.h
+@@ -25,5 +25,6 @@
+ uint64_t vmapple_current_cpu_reg(int index);
+ uint64_t vmapple_current_cpu_tpidr_el1(void);
+ uint64_t vmapple_current_cpu_ttbr0_el1(void);
++void vmapple_kvm_sync_adt_timebase(void);
+ 
+ #endif /* HW_VMAPPLE_VMAPPLE_H */
+diff --git a/include/system/kvm.h b/include/system/kvm.h
+index 5fa33ed..897fee4 100644
+--- a/include/system/kvm.h
++++ b/include/system/kvm.h
+@@ -553,6 +553,23 @@ bool kvm_dirty_ring_enabled(void);
+ 
+ uint32_t kvm_dirty_ring_size(void);
+ 
++/**
++ * BQL-free dirty-bitmap sync and manual-protect clear over KVM's primary
++ * system address-space listener (`&address_space_memory`). Safe off the BQL
++ * from an RCU-registered thread when KVM bitmap logging is active without a
++ * dirty ring; uses only `kvm_slots_lock()` and RCU (never walks the non-RCU
++ * `memory_listeners` list or invokes non-KVM listeners).
++ */
++typedef struct KVMDirtyClearRange {
++    hwaddr start;
++    uint64_t size;
++} KVMDirtyClearRange;
++
++bool kvm_sync_dirty_log_bql_free(void);
++bool kvm_clear_dirty_log_bql_free(hwaddr start, uint64_t size);
++bool kvm_clear_dirty_log_ranges_bql_free(const KVMDirtyClearRange *ranges,
++                                         size_t count);
++
+ void kvm_mark_guest_state_protected(void);
+ 
+ /**
+diff --git a/include/system/memory.h b/include/system/memory.h
+index e143c9c..8e50ad7 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -1238,6 +1238,18 @@ typedef bool (*flatview_cb)(Int128 start,
+  */
+ void flatview_for_each_range(FlatView *fv, flatview_cb cb, void *opaque);
+ 
++/**
++ * address_space_get_flatview: Acquire a counted reference to @as's current
++ * #FlatView. Safe off the BQL from any RCU-registered thread; release with
++ * flatview_unref(), which defers #MemoryRegion unrefs via call_rcu().
++ */
++FlatView *address_space_get_flatview(const AddressSpace *as);
++
++/**
++ * flatview_unref: Drop a reference acquired from address_space_get_flatview().
++ */
++void flatview_unref(FlatView *view);
++
+ static inline bool MemoryRegionSection_eq(MemoryRegionSection *a,
+                                           MemoryRegionSection *b)
+ {
+diff --git a/meson.build b/meson.build
+index 499311f..49f9d2b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -4592,7 +4592,11 @@ endif
+ subdir('scripts')
+ subdir('tools')
+ subdir('pc-bios')
+-subdir('docs')
++build_docs = false
++sphinx_build = find_program('sphinx-build', required: false)
++if fs.is_file('docs/meson.build')
++  subdir('docs')
++endif
+ subdir('pyvenv')
+ # Tests are disabled on emscripten because they rely on host features that aren't
+ # supported by emscripten (e.g. fork and unix socket).
+diff --git a/system/memory-internal.h b/system/memory-internal.h
+index b2b9b5b..a6ec796 100644
+--- a/system/memory-internal.h
++++ b/system/memory-internal.h
+@@ -27,9 +27,6 @@ AddressSpaceDispatch *address_space_to_dispatch(const AddressSpace *as)
+     return flatview_to_dispatch(address_space_to_flatview(as));
+ }
+ 
+-FlatView *address_space_get_flatview(const AddressSpace *as);
+-void flatview_unref(FlatView *view);
+-
+ extern const MemoryRegionOps unassigned_mem_ops;
+ 
+ void flatview_add_to_dispatch(FlatView *fv, MemoryRegionSection *section);
+diff --git a/system/physmem.c b/system/physmem.c
+index 9e5b50c..39ba0cc 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -1229,6 +1229,9 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
+         unsigned long offset;
+         long k;
+         long nr = BITS_TO_LONGS(pages);
++        bool do_mig = global_dirty_tracking != 0;
++        bool dirty_rate = (global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE) != 0;
++        bool do_code = tcg_enabled();
+ 
+         idx = (start >> TARGET_PAGE_BITS) / DIRTY_MEMORY_BLOCK_SIZE;
+         offset = BIT_WORD((start >> TARGET_PAGE_BITS) %
+@@ -1246,21 +1249,26 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
+                                                   sizeof(bitmap[k]));
+ 
+                     nbits = ctpopl(temp);
+-                    qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset], temp);
+-
+-                    if (global_dirty_tracking) {
+-                        qatomic_or(
+-                                &blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
+-                                temp);
+-                        if (unlikely(
+-                            global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE)) {
++                    if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) &
++                                  temp) != temp)) {
++                        qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset], temp);
++                    }
++
++                    if (unlikely(do_mig)) {
++                        if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) &
++                                      temp) != temp)) {
++                            qatomic_or(
++                                    &blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
++                                    temp);
++                        }
++                        if (unlikely(dirty_rate)) {
+                             total_dirty_pages += nbits;
+                         }
+                     }
+ 
+                     num_dirty += nbits;
+ 
+-                    if (tcg_enabled()) {
++                    if (unlikely(do_code)) {
+                         qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
+                                    temp);
+                     }
+@@ -1276,6 +1284,161 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
+         if (xen_enabled()) {
+             xen_hvm_modified_memory(start, pages << TARGET_PAGE_BITS);
+         }
++    } else if ((((page * BITS_PER_LONG) << TARGET_PAGE_BITS) == start) &&
++               hpratio > 1 && hpratio <= BITS_PER_LONG &&
++               (hpratio & (hpratio - 1)) == 0 &&
++               BITS_PER_LONG == HOST_LONG_BITS) {
++        /*
++         * Fast word-level expansion when host pages are a power-of-2 multiple
++         * of target pages (e.g., 64 KiB host / 4 KiB target => hpratio == 16).
++         * With KVM_DIRTY_LOG_INITIALLY_SET, untracked guest RAM stays 1 in the
++         * KVM bitmap; hoisting the RCU guard and skipping already-set words
++         * avoids hundreds of thousands of per-page RCU + atomic RMW calls on
++         * every sync.
++         */
++#if HOST_LONG_BITS == 64
++        static const uint64_t expand_16[16] = {
++            0x0000000000000000ULL, 0x000000000000ffffULL,
++            0x00000000ffff0000ULL, 0x00000000ffffffffULL,
++            0x0000ffff00000000ULL, 0x0000ffff0000ffffULL,
++            0x0000ffffffff0000ULL, 0x0000ffffffffffffULL,
++            0xffff000000000000ULL, 0xffff00000000ffffULL,
++            0xffff0000ffff0000ULL, 0xffff0000ffffffffULL,
++            0xffffffff00000000ULL, 0xffffffff0000ffffULL,
++            0xffffffffffff0000ULL, 0xffffffffffffffffULL,
++        };
++#endif
++        unsigned long **blocks[DIRTY_MEMORY_NUM];
++        unsigned long idx;
++        unsigned long offset;
++        unsigned long words_per_block = BITS_TO_LONGS(DIRTY_MEMORY_BLOCK_SIZE);
++        unsigned long pages_per_word = BITS_PER_LONG / hpratio;
++        unsigned long unit_mask = (hpratio == BITS_PER_LONG)
++                                  ? ~0UL
++                                  : ((1UL << hpratio) - 1);
++        unsigned long sub_mask = (1UL << pages_per_word) - 1;
++        unsigned long k;
++        unsigned long nr = BITS_TO_LONGS(pages);
++        bool do_mig = global_dirty_tracking != 0;
++        bool dirty_rate = (global_dirty_tracking & GLOBAL_DIRTY_DIRTY_RATE) != 0;
++        bool do_code = tcg_enabled();
++
++        idx = (start >> TARGET_PAGE_BITS) / DIRTY_MEMORY_BLOCK_SIZE;
++        offset = BIT_WORD((start >> TARGET_PAGE_BITS) %
++                          DIRTY_MEMORY_BLOCK_SIZE);
++
++        WITH_RCU_READ_LOCK_GUARD() {
++            for (i = 0; i < DIRTY_MEMORY_NUM; i++) {
++                blocks[i] =
++                    qatomic_rcu_read(&ram_list.dirty_memory[i])->blocks;
++            }
++
++            for (k = 0; k < nr; k++) {
++                ram_addr_t rem = pages - (ram_addr_t)k * HOST_LONG_BITS;
++                unsigned long valid_bits = (rem < HOST_LONG_BITS)
++                                           ? (unsigned long)rem
++                                           : HOST_LONG_BITS;
++                unsigned long dst_words = DIV_ROUND_UP(valid_bits,
++                                                       pages_per_word);
++                unsigned long src = ldn_le_p(&bitmap[k], sizeof(bitmap[k]));
++
++                if (valid_bits < HOST_LONG_BITS) {
++                    src &= (1UL << valid_bits) - 1;
++                }
++                if (!src) {
++                    offset += dst_words;
++                    if (offset >= words_per_block) {
++                        offset -= words_per_block;
++                        idx++;
++                    }
++                    continue;
++                }
++
++                nbits = ctpopl(src);
++                if (unlikely(dirty_rate)) {
++                    total_dirty_pages += nbits;
++                }
++                num_dirty += nbits;
++
++                if (src == ~0UL) {
++                    unsigned long w;
++
++                    for (w = 0; w < dst_words; w++) {
++                        if (unlikely(qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) !=
++                                     ~0UL)) {
++                            qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset],
++                                       ~0UL);
++                        }
++                        if (unlikely(do_mig)) {
++                            if (unlikely(qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) !=
++                                         ~0UL)) {
++                                qatomic_or(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
++                                           ~0UL);
++                            }
++                        }
++                        if (unlikely(do_code)) {
++                            qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
++                                       ~0UL);
++                        }
++                        if (++offset >= words_per_block) {
++                            offset = 0;
++                            idx++;
++                        }
++                    }
++                } else {
++                    unsigned long w;
++
++                    for (w = 0; w < dst_words; w++) {
++                        unsigned long sub =
++                            (src >> (w * pages_per_word)) & sub_mask;
++
++                        if (sub) {
++                            unsigned long temp = 0;
++#if HOST_LONG_BITS == 64
++                            if (hpratio == 16 && BITS_PER_LONG == 64) {
++                                temp = (unsigned long)expand_16[sub];
++                            } else
++#endif
++                            if (hpratio == BITS_PER_LONG) {
++                                temp = ~0UL;
++                            } else {
++                                unsigned long b;
++
++                                for (b = 0; b < pages_per_word; b++) {
++                                    if (sub & (1UL << b)) {
++                                        temp |= unit_mask << (b * hpratio);
++                                    }
++                                }
++                            }
++                            if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_VGA][idx][offset]) &
++                                          temp) != temp)) {
++                                qatomic_or(&blocks[DIRTY_MEMORY_VGA][idx][offset],
++                                           temp);
++                            }
++                            if (unlikely(do_mig)) {
++                                if (unlikely((qatomic_read(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset]) &
++                                              temp) != temp)) {
++                                    qatomic_or(&blocks[DIRTY_MEMORY_MIGRATION][idx][offset],
++                                               temp);
++                                }
++                            }
++                            if (unlikely(do_code)) {
++                                qatomic_or(&blocks[DIRTY_MEMORY_CODE][idx][offset],
++                                           temp);
++                            }
++                        }
++                        if (++offset >= words_per_block) {
++                            offset = 0;
++                            idx++;
++                        }
++                    }
++                }
++            }
++        }
++
++        if (xen_enabled()) {
++            xen_hvm_modified_memory(start, pages * qemu_real_host_page_size());
++        }
+     } else {
+         uint8_t clients = tcg_enabled() ? DIRTY_CLIENTS_ALL
+                                         : DIRTY_CLIENTS_NOCODE;
