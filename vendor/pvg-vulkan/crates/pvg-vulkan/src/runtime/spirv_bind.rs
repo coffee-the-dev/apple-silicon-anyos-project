@@ -38,6 +38,8 @@ const OP_MEMBER_DECORATE_STRING: u16 = 5633;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_FUNCTION: u16 = 54;
 const OP_VARIABLE: u16 = 59;
@@ -1911,6 +1913,122 @@ pub fn sampled_image_bindings(words: &[u32]) -> Vec<u32> {
     let mut bindings: Vec<u32> = decorations
         .into_iter()
         .filter_map(|(id, binding)| image_vars.contains(&id).then_some(binding))
+        .collect();
+    bindings.sort_unstable();
+    bindings.dedup();
+    bindings
+}
+
+/// Set-0 `Binding` decorations carried by a *storage image* variable
+/// (`OpTypeImage` with `Dim != SubpassData` and `Sampled == 2` or `0`,
+/// directly or through `OpTypeArray` / `OpTypeRuntimeArray`).
+///
+/// The graphics draw engine (`backend::vulkan::engine::exec`) only binds
+/// `STORAGE_BUFFER`, `SAMPLED_IMAGE`, `SAMPLER`, and `INPUT_ATTACHMENT` — it
+/// has no `STORAGE_IMAGE` descriptor rail. A vertex or fragment shader that
+/// statically references a storage-image binding either leaves it absent from
+/// the pipeline layout or binds it as `SAMPLED_IMAGE` (a Vulkan descriptor-type
+/// mismatch). On Mesa lavapipe (aarch64 LLVM JIT), executing `OpImageRead` /
+/// `OpImageWrite` against that unbound or mismatched storage-image slot
+/// dereferences a null function pointer in `lp_jit_thread_data` (`pc=0x0`
+/// `SIGSEGV`, terminating QEMU). Returning those bindings lets the graphics
+/// validator decline the unsupported draw by name before pipeline creation.
+///
+/// Fast-exits with zero allocations when the module declares no storage-image
+/// `OpTypeImage` (the common case for render shaders).
+pub fn storage_image_bindings(words: &[u32]) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    if words.len() < HEADER_WORDS {
+        return Vec::new();
+    }
+    let mut has_storage_image_type = false;
+    let mut i = HEADER_WORDS;
+    while i < words.len() {
+        let word0 = words[i];
+        let word_count = (word0 >> 16) as usize;
+        let opcode = (word0 & 0xffff) as u16;
+        if word_count == 0 || i + word_count > words.len() {
+            break;
+        }
+        if opcode == OP_TYPE_IMAGE
+            && word_count >= 9
+            && words[i + 3] != DIM_SUBPASS_DATA
+            && (words[i + 7] == IMAGE_SAMPLED_STORAGE || words[i + 7] == 0)
+        {
+            has_storage_image_type = true;
+            break;
+        }
+        i += word_count;
+    }
+    if !has_storage_image_type {
+        return Vec::new();
+    }
+
+    let mut storage_image_types = HashSet::new();
+    let mut array_types = Vec::new();
+    let mut ptr_types = Vec::new();
+    let mut uc_vars = Vec::new();
+    let mut decorations = Vec::new();
+    let mut i = HEADER_WORDS;
+    while i < words.len() {
+        let word0 = words[i];
+        let word_count = (word0 >> 16) as usize;
+        let opcode = (word0 & 0xffff) as u16;
+        if word_count == 0 || i + word_count > words.len() {
+            break;
+        }
+        match opcode {
+            OP_TYPE_IMAGE
+                if word_count >= 9
+                    && words[i + 3] != DIM_SUBPASS_DATA
+                    && (words[i + 7] == IMAGE_SAMPLED_STORAGE || words[i + 7] == 0) =>
+            {
+                storage_image_types.insert(words[i + 1]);
+            }
+            OP_TYPE_ARRAY if word_count >= 4 => {
+                array_types.push((words[i + 1], words[i + 2]));
+            }
+            OP_TYPE_RUNTIME_ARRAY if word_count >= 3 => {
+                array_types.push((words[i + 1], words[i + 2]));
+            }
+            OP_TYPE_POINTER
+                if word_count >= 4 && words[i + 2] == STORAGE_CLASS_UNIFORM_CONSTANT =>
+            {
+                ptr_types.push((words[i + 1], words[i + 3]));
+            }
+            OP_VARIABLE
+                if word_count >= 4 && words[i + 3] == STORAGE_CLASS_UNIFORM_CONSTANT =>
+            {
+                uc_vars.push((words[i + 1], words[i + 2]));
+            }
+            OP_DECORATE if word_count >= 4 && words[i + 2] == DECORATION_BINDING => {
+                decorations.push((words[i + 1], words[i + 3]));
+            }
+            _ => {}
+        }
+        i += word_count;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(arr_ty, elem_ty) in &array_types {
+            if storage_image_types.contains(&elem_ty) && storage_image_types.insert(arr_ty) {
+                changed = true;
+            }
+        }
+    }
+    let storage_ptrs: HashSet<u32> = ptr_types
+        .into_iter()
+        .filter_map(|(ptr_ty, pointee)| storage_image_types.contains(&pointee).then_some(ptr_ty))
+        .collect();
+    let storage_vars: HashSet<u32> = uc_vars
+        .into_iter()
+        .filter_map(|(ptr_ty, var_id)| storage_ptrs.contains(&ptr_ty).then_some(var_id))
+        .collect();
+    let mut bindings: Vec<u32> = decorations
+        .into_iter()
+        .filter_map(|(id, binding)| storage_vars.contains(&id).then_some(binding))
         .collect();
     bindings.sort_unstable();
     bindings.dedup();
@@ -4581,5 +4699,45 @@ mod tests {
         words.extend([(4u32 << 16) | OP_DECORATE as u32, 3, DECORATION_BINDING, 66]);
         words.extend([(4u32 << 16) | OP_DECORATE as u32, 4, DECORATION_BINDING, 99]);
         assert_eq!(sampler_bindings(&words), vec![66]);
+    }
+
+    #[test]
+    fn reflects_only_storage_image_bindings_including_arrays() {
+        // %10 = storage image (Sampled=2), %11 = sampled image (Sampled=1),
+        // %12 = subpass input (Dim=SubpassData, Sampled=2), %13 = array of %10.
+        let mut words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+        // OpTypeImage: result, sampled_ty, Dim, Depth, Arrayed, MS, Sampled, Format
+        words.extend([(9u32 << 16) | OP_TYPE_IMAGE as u32, 10, 2, 1, 0, 0, 0, 2, 0]);
+        words.extend([(9u32 << 16) | OP_TYPE_IMAGE as u32, 11, 2, 1, 0, 0, 0, 1, 0]);
+        words.extend([(9u32 << 16) | OP_TYPE_IMAGE as u32, 12, 2, DIM_SUBPASS_DATA, 0, 0, 0, 2, 0]);
+        words.extend([(4u32 << 16) | OP_TYPE_ARRAY as u32, 13, 10, 3]);
+        // Pointers and variables in UniformConstant storage class
+        for (ptr, pointee, var, binding) in [
+            (20u32, 10u32, 24u32, 32u32),
+            (21, 11, 25, 33),
+            (22, 12, 26, 96),
+            (23, 13, 27, 35),
+        ] {
+            words.extend([
+                (4u32 << 16) | OP_TYPE_POINTER as u32,
+                ptr,
+                STORAGE_CLASS_UNIFORM_CONSTANT,
+                pointee,
+            ]);
+            words.extend([
+                (4u32 << 16) | OP_VARIABLE as u32,
+                ptr,
+                var,
+                STORAGE_CLASS_UNIFORM_CONSTANT,
+            ]);
+            words.extend([
+                (4u32 << 16) | OP_DECORATE as u32,
+                var,
+                DECORATION_BINDING,
+                binding,
+            ]);
+        }
+        assert_eq!(storage_image_bindings(&words), vec![32, 35]);
+        assert_eq!(sampled_image_bindings(&words), vec![33]);
     }
 }
