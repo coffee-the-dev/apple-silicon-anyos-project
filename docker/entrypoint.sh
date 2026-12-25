@@ -200,12 +200,195 @@ if [[ -n "$JITCONFIG" ]]; then
     log "Populated CISEED:/jitconfig (one-shot ARC/GHA JIT config)"
 fi
 
+# Always record host UTC epoch on CISEED as an offline/TLS-bootstrap clock fallback.
+tmp_epoch="$SCRATCH_DIR/tmp/host_utc_epoch"
+date -u +%s > "$tmp_epoch"
+mcopy -i "$SEED_PART" "$tmp_epoch" ::/host_utc_epoch
+rm -f "$tmp_epoch"
+
 if [[ -n "$SELFTEST" ]]; then
     tmp_test="$SCRATCH_DIR/tmp/selftest.sh"
     printf '%s\n' "$SELFTEST" > "$tmp_test"
     mcopy -i "$SEED_PART" "$tmp_test" ::/selftest.sh
     rm -f "$tmp_test"
     log "Populated CISEED:/selftest.sh"
+elif [[ -n "$JITCONFIG" ]]; then
+    # Synthesize CISEED:/selftest.sh so existing golden images (whose baked
+    # macos-ci-boot.sh runs selftest.sh as root when present) sync the guest
+    # UTC clock before launching the ephemeral GitHub Actions runner. This
+    # prevents macOS timed's persisted golden-image clock state from causing
+    # expired OAuth JWT assertions when NTP is slow or blocked.
+    tmp_test="$SCRATCH_DIR/tmp/selftest.sh"
+    cat <<'EOF' > "$tmp_test"
+#!/usr/bin/env bash
+set -uo pipefail
+
+RUNNER_DIR="/Users/runner/actions-runner"
+RUNNER_USER="runner"
+
+SEED_DIR=""
+for cand in /Volumes/CISEED /tmp/ciseed; do
+    if [[ -f "$cand/jitconfig" ]]; then
+        SEED_DIR="$cand"
+        break
+    fi
+done
+if [[ -z "$SEED_DIR" ]]; then
+    printf '[macos-ci] ERROR: CISEED/jitconfig not found.\n'
+    exit 4
+fi
+
+ensure_network() {
+    local max_wait="${1:-30}"
+    local i ip gw
+    for i in $(seq 1 "$max_wait"); do
+        ip=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null || true)
+        gw=$(/sbin/route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}' || true)
+        if [[ -n "$ip" && -n "$gw" ]]; then
+            return 0
+        fi
+        if (( i == 1 || i % 10 == 0 )); then
+            /usr/sbin/ipconfig set en0 DHCP 2>/dev/null || true
+            printf '[macos-ci] Waiting for en0 DHCP/default route (%s/%ss)...\n' "$i" "$max_wait"
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+guest_uptime_seconds() {
+    local boot_sec now_sec up=""
+    boot_sec=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null | awk -F'[=,]' '{gsub(/[^0-9]/, "", $2); print $2}')
+    now_sec=$(/bin/date -u +%s 2>/dev/null || true)
+    if [[ "$boot_sec" =~ ^[0-9]+$ && "$now_sec" =~ ^[0-9]+$ && "$now_sec" -ge "$boot_sec" ]]; then
+        up=$((now_sec - boot_sec))
+        if (( up > 86400 )); then
+            up=0
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        up=$(python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))' 2>/dev/null || true)
+    fi
+    if [[ ! "$up" =~ ^[0-9]+$ ]]; then
+        up=0
+    fi
+    printf '%s\n' "$up"
+}
+
+parse_http_date_epoch() {
+    local hdr="$1"
+    local ep=""
+    [[ -n "$hdr" ]] || return 1
+    ep=$(LC_ALL=C /bin/date -u -j -f "%a, %d %b %Y %H:%M:%S GMT" "$hdr" "+%s" 2>/dev/null || true)
+    if [[ ! "$ep" =~ ^[0-9]+$ ]] && command -v python3 >/dev/null 2>&1; then
+        ep=$(python3 -c 'import email.utils, sys; print(int(email.utils.parsedate_to_datetime(sys.argv[1]).timestamp()))' "$hdr" 2>/dev/null || true)
+    fi
+    if [[ "$ep" =~ ^[0-9]+$ && "$ep" -gt 1700000000 ]]; then
+        printf '%s\n' "$ep"
+        return 0
+    fi
+    return 1
+}
+
+fetch_https_utc_epoch() {
+    local hdr="" ep=""
+    # Prefer uncached /rate_limit (HTTP 200, Cache-Control: no-cache, 0 rate-limit cost).
+    hdr=$(/usr/bin/curl -fsS --max-time 5 -D - -o /dev/null https://api.github.com/rate_limit 2>/dev/null \
+        | tr -d '\r' | awk 'tolower($1) == "date:" { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+    if ep=$(parse_http_date_epoch "$hdr"); then
+        printf '%s\n' "$ep"
+        return 0
+    fi
+    # Fallback to HEAD https://api.github.com (without -f so even HTTP 403 rate-limit still yields a TLS-verified Date header).
+    hdr=$(/usr/bin/curl -sSI --max-time 5 https://api.github.com 2>/dev/null \
+        | tr -d '\r' | awk 'tolower($1) == "date:" { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+    if ep=$(parse_http_date_epoch "$hdr"); then
+        printf '%s\n' "$ep"
+        return 0
+    fi
+    return 1
+}
+
+apply_utc_epoch() {
+    local epoch="$1"
+    local spec
+    spec=$(LC_ALL=C /bin/date -u -r "$epoch" "+%m%d%H%M%Y.%S" 2>/dev/null || true)
+    [[ -n "$spec" ]] || return 1
+    /bin/date -u "$spec" >/dev/null 2>&1
+}
+
+sync_guest_clock() {
+    local before_utc after_utc target_epoch="" clock_src="" host_epoch="" uptime_s=0
+    before_utc=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+
+    if target_epoch=$(fetch_https_utc_epoch); then
+        clock_src="https-github"
+        if ! apply_utc_epoch "$target_epoch"; then
+            printf '[macos-ci] WARN: failed applying UTC clock from %s (epoch=%s)\n' "$clock_src" "$target_epoch"
+            return 1
+        fi
+    elif [[ -f "$SEED_DIR/host_utc_epoch" ]]; then
+        host_epoch=$(tr -dc '0-9' < "$SEED_DIR/host_utc_epoch")
+        if [[ "$host_epoch" =~ ^[0-9]+$ && "$host_epoch" -gt 1700000000 ]]; then
+            uptime_s=$(guest_uptime_seconds)
+            target_epoch=$((host_epoch + uptime_s))
+            clock_src="ciseed-host-epoch"
+            if apply_utc_epoch "$target_epoch"; then
+                # Retry HTTPS once after coarse sync (recovers TLS NotBefore skew on aged golden images).
+                local refined_epoch=""
+                if refined_epoch=$(fetch_https_utc_epoch); then
+                    if apply_utc_epoch "$refined_epoch"; then
+                        clock_src="https-github-after-ciseed"
+                    fi
+                fi
+            else
+                printf '[macos-ci] WARN: failed applying UTC clock from %s (epoch=%s)\n' "$clock_src" "$target_epoch"
+                return 1
+            fi
+        fi
+    fi
+
+    if [[ -n "$clock_src" ]]; then
+        after_utc=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+        printf '[macos-ci] Synced guest UTC clock: %s -> %s (source=%s)\n' "$before_utc" "$after_utc" "$clock_src"
+        return 0
+    fi
+    printf '[macos-ci] WARN: unable to sync guest UTC clock (current=%s)\n' "$before_utc"
+    return 1
+}
+
+if ! ensure_network 30; then
+    printf '[macos-ci] ERROR: Network unavailable for GitHub Actions runner.\n'
+    exit 3
+fi
+
+sync_guest_clock || true
+
+JITCONFIG=$(tr -d '\r\n' < "$SEED_DIR/jitconfig")
+if [[ -z "$JITCONFIG" ]]; then
+    printf '[macos-ci] ERROR: CISEED/jitconfig is empty.\n'
+    exit 4
+fi
+if [[ ! -x "$RUNNER_DIR/run.sh" ]]; then
+    printf '[macos-ci] ERROR: GitHub Actions runner missing at %s/run.sh\n' "$RUNNER_DIR"
+    exit 5
+fi
+
+printf '[macos-ci] Found jitconfig (%s bytes); launching ephemeral GitHub Actions runner as %s...\n' "${#JITCONFIG}" "$RUNNER_USER"
+# Run one-shot ephemeral job as non-root `runner` user (never log raw jitconfig).
+/usr/bin/sudo -u "$RUNNER_USER" -H \
+    env HOME="/Users/$RUNNER_USER" \
+        USER="$RUNNER_USER" \
+        LOGNAME="$RUNNER_USER" \
+        LANG="${LANG:-en_US.UTF-8}" \
+        PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Library/Developer/CommandLineTools/usr/bin" \
+    /bin/bash -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' _ "$RUNNER_DIR" "$JITCONFIG"
+rc=$?
+printf '[macos-ci] RUNNER_EXIT_CODE=%s\n' "$rc"
+exit "$rc"
+EOF
+    mcopy -i "$SEED_PART" "$tmp_test" ::/selftest.sh
+    rm -f "$tmp_test"
+    log "Synthesized CISEED:/selftest.sh (guest UTC clock sync + ephemeral runner launcher)"
 fi
 
 dd if="$SEED_PART" of="$SEED_IMG" bs=512 seek=2048 conv=notrunc status=none
