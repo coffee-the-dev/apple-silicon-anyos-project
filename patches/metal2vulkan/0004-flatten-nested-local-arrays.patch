@@ -1,0 +1,3119 @@
+From: apple-silicon-anyos-project
+Subject: [PATCH] metal2vulkan: flatten multi-dimensional Function/Private OpTypeArray variables to 1D
+
+Flattens eligible rank >= 2 Function and Private OpTypeArray variables into 1D
+row-major arrays with 32-bit unsigned linearized indices (constant-folding pure
+constant index chains and unwrapping lossless widening conversions while
+preserving zero- vs sign-extension semantics). This prevents downstream Vulkan
+shader compilers from miscomputing outer-dimension bounds on dynamically indexed
+multi-dimensional local arrays.
+---
+diff --git a/src/passes/flatten_local_array.rs b/src/passes/flatten_local_array.rs
+new file mode 100644
+index 0000000..8757e58
+--- /dev/null
++++ b/src/passes/flatten_local_array.rs
+@@ -0,0 +1,3080 @@
++//! Flatten multi-dimensional `Function` and `Private` `OpTypeArray` variables into 1D arrays.
++//!
++//! Some Vulkan driver shader compilers miscompile multi-dimensional `Function`/`Private`
++//! `OpTypeArray` variables (`OpTypeArray (OpTypeArray T D_inner) D_outer`) when an outer dimension
++//! is indexed dynamically while an inner dimension is indexed by a constant (including after inner
++//! loop unrolling), silently dropping accesses whose outer index exceeds the inner dimension length.
++//!
++//! Flattening every eligible rank >= 2 `Function` or `Private` `OpTypeArray` variable
++//! `[D_0][D_1]...[D_{k-1}] T` into a 1D `[D_0 * D_1 * ... * D_{k-1}] T` array with row-major
++//! 32-bit unsigned linearized indices eliminates multi-dimensional local-array lowering while
++//! preserving exact element addressing, constant-folding purely constant index chains, and keeping
++//! SROA / loop unrolling friendly 32-bit index arithmetic.
++//!
++//! Soundness invariants enforced before rewriting any variable (fail-closed):
++//! - Variable storage class is `Function` (function entry block) or `Private` (module global).
++//! - Variable has either no initializer or an `OpConstantNull` of the nested array type.
++//! - Neither the variable's pointer type nor any collapsed `OpTypeArray` level carries decorations.
++//! - Every collapsed dimension length is a positive `OpConstant` integer (never `OpSpecConstant`),
++//!   with total flattened element count fitting cleanly in `u32`.
++//! - No global instruction (other than the variable's own declaration, entry-point interface list,
++//!   debug names, or decorations on the variable itself) references the variable or any collapsed
++//!   intermediate pointer.
++//! - Every use of the variable (and of any intermediate sub-array pointer derived from it) is an
++//!   `OpAccessChain` or `OpInBoundsAccessChain` whose base operand is that pointer, reaching at
++//!   least `rank` scalar-integer index operands; intermediate sub-array pointers carry no
++//!   decorations and are deleted once folded into their leaf access chains.
++//! - Every leaf access chain keeps its original result ID, result type, decorations, and any
++//!   trailing indices beyond the flattened array dimensions (e.g. vector lane or struct member).
++
++use super::*;
++use spirv::{Op, StorageClass, Word};
++use std::collections::{HashMap, HashSet};
++
++#[derive(Clone, Copy)]
++struct IntTypeInfo {
++    width: u32,
++    signed: bool,
++}
++
++#[derive(Clone, Copy)]
++struct ConstIntInfo {
++    width: u32,
++    signed: bool,
++    bits: u64,
++}
++
++struct NestedArrayShape {
++    leaf_ty: Word,
++    dims: Vec<u32>,
++    strides: Vec<u32>,
++    total_len: u32,
++}
++
++struct FlattenCandidate {
++    var_id: Word,
++    storage_class: StorageClass,
++    /// `Some(fn_idx)` for `Function` variables; `None` for `Private` globals.
++    owner_fn: Option<usize>,
++    has_null_init: bool,
++    shape: NestedArrayShape,
++    /// Intermediate sub-array pointers (`depth < rank`) to remove after leaf rewrites.
++    intermediate_ptrs: HashSet<Word>,
++    /// Leaf access-chain result ID -> `(all_indices_from_var, is_in_bounds)`.
++    leaf_chains: HashMap<Word, (Vec<Word>, bool)>,
++}
++
++/// Flatten eligible multi-dimensional `Function` and `Private` `OpTypeArray` variables to 1D.
++pub(in crate::passes) fn flatten_nested_local_arrays(ctx: &mut Ctx) {
++    let decorated_ids = collect_decorated_ids(&ctx.module);
++    let type_defs = collect_global_defs(ctx);
++    let int_types = collect_int_types(&type_defs);
++    let const_ints = collect_const_ints(&type_defs, &int_types);
++
++    // Collect every `Function` and `Private` OpVariable whose pointee is a rank >= 2 OpTypeArray.
++    let mut raw_candidates: Vec<(Word, StorageClass, Option<usize>, bool, NestedArrayShape)> =
++        Vec::new();
++
++    // 1. Private variables in module.types_global_values and ctx.new_globals.
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if inst.class.opcode != Op::Variable
++            || inst.operands.first() != Some(&Operand::StorageClass(StorageClass::Private))
++        {
++            continue;
++        }
++        if let Some(cand) = inspect_var_decl(
++            inst,
++            StorageClass::Private,
++            None,
++            &type_defs,
++            &const_ints,
++            &decorated_ids,
++        ) {
++            raw_candidates.push(cand);
++        }
++    }
++
++    // 2. Function variables in each function's entry block.
++    for (fn_idx, func) in ctx.module.functions.iter().enumerate() {
++        let Some(entry_blk) = func.blocks.first() else {
++            continue;
++        };
++        for inst in &entry_blk.instructions {
++            if inst.class.opcode != Op::Variable
++                || inst.operands.first() != Some(&Operand::StorageClass(StorageClass::Function))
++            {
++                continue;
++            }
++            if let Some(cand) = inspect_var_decl(
++                inst,
++                StorageClass::Function,
++                Some(fn_idx),
++                &type_defs,
++                &const_ints,
++                &decorated_ids,
++            ) {
++                raw_candidates.push(cand);
++            }
++        }
++    }
++
++    if raw_candidates.is_empty() {
++        return;
++    }
++
++    // Audit every candidate against the entire module (fail-closed) before mutating anything.
++    let mut approved = Vec::new();
++    for (var_id, storage_class, owner_fn, has_null_init, shape) in raw_candidates {
++        if let Some((intermediate_ptrs, leaf_chains)) = audit_candidate_uses(
++            ctx,
++            var_id,
++            owner_fn,
++            &shape,
++            &int_types,
++            &type_defs,
++            &decorated_ids,
++        ) {
++            approved.push(FlattenCandidate {
++                var_id,
++                storage_class,
++                owner_fn,
++                has_null_init,
++                shape,
++                intermediate_ptrs,
++                leaf_chains,
++            });
++        }
++    }
++
++    if approved.is_empty() {
++        return;
++    }
++
++    // Apply all approved rewrites.
++    let u32_ty = ctx.ty_uint();
++    let mut all_dead_intermediates: HashSet<Word> = HashSet::new();
++
++    for cand in approved {
++        // 1. Synthesize (or reuse) undecorated flattened 1D array type, pointer type, and optional
++        //    OpConstantNull, bypassing synth_cache so decorated storage-buffer types are never reused.
++        let flat_arr_ty = find_or_create_flat_array_type(
++            ctx,
++            cand.shape.leaf_ty,
++            cand.shape.total_len,
++            &decorated_ids,
++        );
++        let flat_ptr_ty =
++            find_or_create_flat_ptr_type(ctx, cand.storage_class, flat_arr_ty, &decorated_ids);
++        let flat_null = if cand.has_null_init {
++            Some(find_or_create_flat_null(ctx, flat_arr_ty, &decorated_ids))
++        } else {
++            None
++        };
++
++        // 2. Rewrite OpVariable declaration.
++        match cand.owner_fn {
++            Some(fn_idx) => {
++                if let Some(entry_blk) = ctx.module.functions[fn_idx].blocks.first_mut() {
++                    for inst in &mut entry_blk.instructions {
++                        if inst.class.opcode == Op::Variable && inst.result_id == Some(cand.var_id)
++                        {
++                            inst.result_type = Some(flat_ptr_ty);
++                            if let Some(null_id) = flat_null {
++                                if inst.operands.len() >= 2 {
++                                    inst.operands[1] = Operand::IdRef(null_id);
++                                }
++                            }
++                            break;
++                        }
++                    }
++                }
++            }
++            None => {
++                // Private OpVariable: relocate to the end of ctx.new_globals so flat_arr_ty,
++                // flat_ptr_ty, and flat_null strictly precede it after finalize drains new_globals.
++                let mut relocated = None;
++                if let Some(pos) = ctx
++                    .module
++                    .types_global_values
++                    .iter()
++                    .position(|i| i.class.opcode == Op::Variable && i.result_id == Some(cand.var_id))
++                {
++                    relocated = Some(ctx.module.types_global_values.remove(pos));
++                } else if let Some(pos) = ctx
++                    .new_globals
++                    .iter()
++                    .position(|i| i.class.opcode == Op::Variable && i.result_id == Some(cand.var_id))
++                {
++                    relocated = Some(ctx.new_globals.remove(pos));
++                }
++                if let Some(mut var_inst) = relocated {
++                    var_inst.result_type = Some(flat_ptr_ty);
++                    if let Some(null_id) = flat_null {
++                        if var_inst.operands.len() >= 2 {
++                            var_inst.operands[1] = Operand::IdRef(null_id);
++                        }
++                    }
++                    ctx.new_globals.push(var_inst);
++                }
++            }
++        }
++
++        // 3. Rewrite leaf access chains and remove folded intermediate sub-array access chains.
++        let fn_indices: Vec<usize> = match cand.owner_fn {
++            Some(fn_idx) => vec![fn_idx],
++            None => (0..ctx.module.functions.len()).collect(),
++        };
++        let rank = cand.shape.dims.len();
++
++        for fn_idx in fn_indices {
++            // Skip functions that do not contain any leaf chain or dead intermediate for this var.
++            let touches_fn = ctx.module.functions[fn_idx].blocks.iter().any(|b| {
++                b.instructions.iter().any(|i| {
++                    i.result_id.is_some_and(|rid| {
++                        cand.leaf_chains.contains_key(&rid) || cand.intermediate_ptrs.contains(&rid)
++                    })
++                })
++            });
++            if !touches_fn {
++                continue;
++            }
++
++            // Index value definitions in this function for lossless widening unwrap & type lookup.
++            let fn_defs = collect_function_value_defs(ctx, fn_idx, &type_defs);
++            let block_count = ctx.module.functions[fn_idx].blocks.len();
++
++            for blk_idx in 0..block_count {
++                let old_insts =
++                    std::mem::take(&mut ctx.module.functions[fn_idx].blocks[blk_idx].instructions);
++                let mut new_insts = Vec::with_capacity(old_insts.len());
++
++                for mut inst in old_insts {
++                    if let Some(rid) = inst.result_id {
++                        if cand.intermediate_ptrs.contains(&rid) {
++                            // Dead folded intermediate sub-array pointer: drop it.
++                            continue;
++                        }
++                        if let Some((all_indices, is_in_bounds)) = cand.leaf_chains.get(&rid) {
++                            let flat_idx = emit_linearized_u32_index(
++                                ctx,
++                                &mut new_insts,
++                                u32_ty,
++                                &all_indices[..rank],
++                                &cand.shape.strides,
++                                &const_ints,
++                                &int_types,
++                                &fn_defs,
++                            );
++                            inst.class = Instruction::new(
++                                if *is_in_bounds {
++                                    Op::InBoundsAccessChain
++                                } else {
++                                    Op::AccessChain
++                                },
++                                None,
++                                None,
++                                vec![],
++                            )
++                            .class;
++                            let mut new_ops = Vec::with_capacity(2 + (all_indices.len() - rank));
++                            new_ops.push(Operand::IdRef(cand.var_id));
++                            new_ops.push(Operand::IdRef(flat_idx));
++                            for &tail_idx in &all_indices[rank..] {
++                                new_ops.push(Operand::IdRef(tail_idx));
++                            }
++                            inst.operands = new_ops;
++                        }
++                    }
++                    new_insts.push(inst);
++                }
++
++                ctx.module.functions[fn_idx].blocks[blk_idx].instructions = new_insts;
++            }
++        }
++
++        all_dead_intermediates.extend(cand.intermediate_ptrs);
++    }
++
++    if !all_dead_intermediates.is_empty() {
++        ctx.module.debug_names.retain(|inst| {
++            !(inst.class.opcode == Op::Name
++                && matches!(
++                    inst.operands.first(),
++                    Some(Operand::IdRef(id)) if all_dead_intermediates.contains(id)
++                ))
++        });
++    }
++}
++
++fn collect_decorated_ids(module: &Module) -> HashSet<Word> {
++    let mut decorated = HashSet::new();
++    for inst in &module.annotations {
++        for op in &inst.operands {
++            if let Operand::IdRef(id) = op {
++                decorated.insert(*id);
++            }
++        }
++    }
++    decorated
++}
++
++fn collect_global_defs(ctx: &Ctx) -> HashMap<Word, Instruction> {
++    let mut defs = HashMap::new();
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if let Some(id) = inst.result_id {
++            defs.insert(id, inst.clone());
++        }
++    }
++    defs
++}
++
++fn collect_int_types(type_defs: &HashMap<Word, Instruction>) -> HashMap<Word, IntTypeInfo> {
++    let mut out = HashMap::new();
++    for (&id, inst) in type_defs {
++        if inst.class.opcode == Op::TypeInt {
++            if let (Some(Operand::LiteralBit32(width)), Some(Operand::LiteralBit32(signed))) =
++                (inst.operands.first(), inst.operands.get(1))
++            {
++                if matches!(*width, 8 | 16 | 32 | 64) {
++                    out.insert(
++                        id,
++                        IntTypeInfo {
++                            width: *width,
++                            signed: *signed != 0,
++                        },
++                    );
++                }
++            }
++        }
++    }
++    out
++}
++
++fn collect_const_ints(
++    type_defs: &HashMap<Word, Instruction>,
++    int_types: &HashMap<Word, IntTypeInfo>,
++) -> HashMap<Word, ConstIntInfo> {
++    let mut out = HashMap::new();
++    for (&id, inst) in type_defs {
++        if inst.class.opcode != Op::Constant {
++            continue;
++        }
++        let Some(ty) = inst.result_type else {
++            continue;
++        };
++        let Some(&info) = int_types.get(&ty) else {
++            continue;
++        };
++        let bits = match inst.operands.first() {
++            Some(Operand::LiteralBit32(v)) => *v as u64,
++            Some(Operand::LiteralBit64(v)) => *v,
++            _ => continue,
++        };
++        out.insert(
++            id,
++            ConstIntInfo {
++                width: info.width,
++                signed: info.signed,
++                bits,
++            },
++        );
++    }
++    out
++}
++
++fn const_int_positive_u32(c: ConstIntInfo) -> Option<u32> {
++    if c.signed {
++        let signed_val: i64 = match c.width {
++            8 => (c.bits as i8) as i64,
++            16 => (c.bits as i16) as i64,
++            32 => (c.bits as i32) as i64,
++            64 => c.bits as i64,
++            _ => return None,
++        };
++        if signed_val <= 0 || signed_val > u32::MAX as i64 {
++            return None;
++        }
++        Some(signed_val as u32)
++    } else {
++        if c.bits == 0 || c.bits > u32::MAX as u64 {
++            return None;
++        }
++        Some(c.bits as u32)
++    }
++}
++
++fn unwrap_nested_array_type(
++    arr_ty: Word,
++    type_defs: &HashMap<Word, Instruction>,
++    const_ints: &HashMap<Word, ConstIntInfo>,
++    decorated_ids: &HashSet<Word>,
++) -> Option<NestedArrayShape> {
++    let mut dims = Vec::new();
++    let mut total_len: u32 = 1;
++    let mut cur = arr_ty;
++
++    while let Some(def) = type_defs.get(&cur) {
++        if def.class.opcode != Op::TypeArray || decorated_ids.contains(&cur) {
++            break;
++        }
++        let (Some(&Operand::IdRef(elem)), Some(&Operand::IdRef(len_id))) =
++            (def.operands.first(), def.operands.get(1))
++        else {
++            break;
++        };
++        let &len_const = const_ints.get(&len_id)?;
++        let dim = const_int_positive_u32(len_const)?;
++        total_len = total_len.checked_mul(dim)?;
++        dims.push(dim);
++        cur = elem;
++    }
++
++    if dims.len() < 2 {
++        return None;
++    }
++
++    let mut strides = vec![1u32; dims.len()];
++    for d in (0..dims.len() - 1).rev() {
++        strides[d] = dims[d + 1].checked_mul(strides[d + 1])?;
++    }
++
++    Some(NestedArrayShape {
++        leaf_ty: cur,
++        dims,
++        strides,
++        total_len,
++    })
++}
++
++fn inspect_var_decl(
++    inst: &Instruction,
++    storage_class: StorageClass,
++    owner_fn: Option<usize>,
++    type_defs: &HashMap<Word, Instruction>,
++    const_ints: &HashMap<Word, ConstIntInfo>,
++    decorated_ids: &HashSet<Word>,
++) -> Option<(Word, StorageClass, Option<usize>, bool, NestedArrayShape)> {
++    let (Some(ptr_ty), Some(var_id)) = (inst.result_type, inst.result_id) else {
++        return None;
++    };
++    if decorated_ids.contains(&ptr_ty) {
++        return None;
++    }
++    let ptr_def = type_defs.get(&ptr_ty)?;
++    if ptr_def.class.opcode != Op::TypePointer
++        || ptr_def.operands.first() != Some(&Operand::StorageClass(storage_class))
++    {
++        return None;
++    }
++    let Some(&Operand::IdRef(arr_ty)) = ptr_def.operands.get(1) else {
++        return None;
++    };
++    let shape = unwrap_nested_array_type(arr_ty, type_defs, const_ints, decorated_ids)?;
++
++    // Validate optional initializer: only absent or OpConstantNull of arr_ty.
++    let has_null_init = match inst.operands.get(1) {
++        None => false,
++        Some(Operand::IdRef(init_id)) => {
++            let init_def = type_defs.get(init_id)?;
++            if init_def.class.opcode != Op::ConstantNull || init_def.result_type != Some(arr_ty) {
++                return None;
++            }
++            true
++        }
++        Some(_) => return None,
++    };
++
++    Some((var_id, storage_class, owner_fn, has_null_init, shape))
++}
++
++fn operand_id_ref(op: &Operand) -> Option<Word> {
++    match op {
++        Operand::IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) => Some(*id),
++        _ => None,
++    }
++}
++
++fn collect_function_value_defs(
++    ctx: &Ctx,
++    fn_idx: usize,
++    global_defs: &HashMap<Word, Instruction>,
++) -> HashMap<Word, Instruction> {
++    let mut defs = global_defs.clone();
++    let func = &ctx.module.functions[fn_idx];
++    for p in &func.parameters {
++        if let Some(id) = p.result_id {
++            defs.insert(id, p.clone());
++        }
++    }
++    for blk in &func.blocks {
++        for inst in &blk.instructions {
++            if let Some(id) = inst.result_id {
++                defs.insert(id, inst.clone());
++            }
++        }
++    }
++    defs
++}
++
++/// Exhaustively audit every reference to `var_id` (and any derived intermediate sub-array
++/// pointers) across the module. Returns `Some((intermediate_ptrs, leaf_chains))` iff flattening
++/// `var_id` is 100% sound.
++fn audit_candidate_uses(
++    ctx: &Ctx,
++    var_id: Word,
++    owner_fn: Option<usize>,
++    shape: &NestedArrayShape,
++    int_types: &HashMap<Word, IntTypeInfo>,
++    global_defs: &HashMap<Word, Instruction>,
++    decorated_ids: &HashSet<Word>,
++) -> Option<(HashSet<Word>, HashMap<Word, (Vec<Word>, bool)>)> {
++    let rank = shape.dims.len();
++
++    // Global instructions must not reference var_id as an operand.
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if inst.result_id == Some(var_id) {
++            continue;
++        }
++        if inst
++            .operands
++            .iter()
++            .any(|op| operand_id_ref(op) == Some(var_id))
++        {
++            return None;
++        }
++    }
++    // Function variables must not appear in OpEntryPoint.
++    if owner_fn.is_some() {
++        for ep in &ctx.module.entry_points {
++            if ep
++                .operands
++                .iter()
++                .any(|op| operand_id_ref(op) == Some(var_id))
++            {
++                return None;
++            }
++        }
++    }
++
++    // Track chain provenance for var_id and any intermediate sub-array pointers (`len < rank`).
++    let mut active_ptrs: HashMap<Word, (Vec<Word>, bool)> = HashMap::new();
++    active_ptrs.insert(var_id, (Vec::new(), true));
++    let mut intermediate_ptrs: HashSet<Word> = HashSet::new();
++    let mut leaf_chains: HashMap<Word, (Vec<Word>, bool)> = HashMap::new();
++
++    // Per-function value type map (lazily populated for functions that touch active_ptrs).
++    let mut fn_val_types: HashMap<usize, HashMap<Word, Word>> = HashMap::new();
++
++    // Fixed-point expansion bounded by `rank + 1` hops.
++    for _ in 0..=rank {
++        let mut newly_discovered: Vec<(Word, Vec<Word>, bool)> = Vec::new();
++
++        for (fn_idx, func) in ctx.module.functions.iter().enumerate() {
++            for blk in &func.blocks {
++                for inst in &blk.instructions {
++                    // Check if any operand references an active pointer (`var_id` or intermediate).
++                    let mut referenced_active: Option<(usize, Word)> = None;
++                    let mut ref_count = 0usize;
++                    for (op_idx, op) in inst.operands.iter().enumerate() {
++                        if let Some(id) = operand_id_ref(op) {
++                            if active_ptrs.contains_key(&id) {
++                                ref_count += 1;
++                                referenced_active = Some((op_idx, id));
++                            }
++                        }
++                    }
++                    if ref_count == 0 {
++                        continue;
++                    }
++                    // Function variables must only be referenced inside their owning function.
++                    if let Some(owner) = owner_fn {
++                        if fn_idx != owner {
++                            return None;
++                        }
++                    }
++                    // Must be used ONLY as the base operand (index 0) of AccessChain /
++                    // InBoundsAccessChain, and not in any index operand.
++                    if ref_count != 1 {
++                        return None;
++                    }
++                    let Some((0, base_id)) = referenced_active else {
++                        return None;
++                    };
++                    if !matches!(
++                        inst.class.opcode,
++                        Op::AccessChain | Op::InBoundsAccessChain
++                    ) {
++                        return None;
++                    }
++                    let rid = inst.result_id?;
++                    if inst.operands.len() < 2 {
++                        return None;
++                    }
++
++                    let (parent_indices, parent_in_bounds) = &active_ptrs[&base_id];
++                    let mut combined = parent_indices.clone();
++                    for op in &inst.operands[1..] {
++                        let Operand::IdRef(idx_id) = op else {
++                            return None;
++                        };
++                        combined.push(*idx_id);
++                    }
++                    let combined_in_bounds =
++                        *parent_in_bounds && inst.class.opcode == Op::InBoundsAccessChain;
++
++                    // Verify every collapsed index has a supported scalar OpTypeInt type.
++                    let val_types = fn_val_types.entry(fn_idx).or_insert_with(|| {
++                        let mut map = HashMap::new();
++                        for (&id, def) in global_defs {
++                            if let Some(ty) = def.result_type {
++                                map.insert(id, ty);
++                            }
++                        }
++                        for p in &func.parameters {
++                            if let (Some(id), Some(ty)) = (p.result_id, p.result_type) {
++                                map.insert(id, ty);
++                            }
++                        }
++                        for b in &func.blocks {
++                            for i in &b.instructions {
++                                if let (Some(id), Some(ty)) = (i.result_id, i.result_type) {
++                                    map.insert(id, ty);
++                                }
++                            }
++                        }
++                        map
++                    });
++                    for &idx_id in &combined[..rank.min(combined.len())] {
++                        let &idx_ty = val_types.get(&idx_id)?;
++                        if !int_types.contains_key(&idx_ty) {
++                            return None;
++                        }
++                    }
++
++                    if combined.len() < rank {
++                        // Intermediate sub-array pointer: must have no decorations and no global refs.
++                        if decorated_ids.contains(&rid) {
++                            return None;
++                        }
++                        if !active_ptrs.contains_key(&rid) {
++                            newly_discovered.push((rid, combined, combined_in_bounds));
++                        }
++                    } else {
++                        leaf_chains.insert(rid, (combined, combined_in_bounds));
++                    }
++                }
++            }
++        }
++
++        if newly_discovered.is_empty() {
++            break;
++        }
++        for (rid, indices, in_bounds) in newly_discovered {
++            // Ensure intermediate pointer is not referenced by globals or entry points.
++            for inst in ctx
++                .module
++                .types_global_values
++                .iter()
++                .chain(ctx.new_globals.iter())
++                .chain(ctx.module.entry_points.iter())
++            {
++                if inst.operands.iter().any(|op| operand_id_ref(op) == Some(rid)) {
++                    return None;
++                }
++            }
++            intermediate_ptrs.insert(rid);
++            active_ptrs.insert(rid, (indices, in_bounds));
++        }
++    }
++
++    if leaf_chains.is_empty() {
++        return None;
++    }
++
++    // Verify no newly discovered intermediate pointer had an un-audited use on the final hop
++    // (guaranteed because we only exit when newly_discovered is empty, so every active_ptr was
++    // scanned across all instructions in the final pass).
++    Some((intermediate_ptrs, leaf_chains))
++}
++
++fn find_or_create_flat_array_type(
++    ctx: &mut Ctx,
++    leaf_ty: Word,
++    total_len: u32,
++    decorated_ids: &HashSet<Word>,
++) -> Word {
++    let len_c = ctx.const_uint(total_len);
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if inst.class.opcode == Op::TypeArray
++            && inst.operands.as_slice() == [Operand::IdRef(leaf_ty), Operand::IdRef(len_c)]
++        {
++            if let Some(id) = inst.result_id {
++                if !decorated_ids.contains(&id) {
++                    return id;
++                }
++            }
++        }
++    }
++    // Mint directly into ctx.new_globals without consulting ctx.synth_cache so an earlier
++    // Block/StorageBuffer ArrayStride-decorated OpTypeArray cached under (leaf_ty, len_c) is
++    // never reused for a Function/Private local array.
++    let id = ctx.module.fresh_id();
++    ctx.new_globals.push(type_inst(
++        Op::TypeArray,
++        id,
++        vec![Operand::IdRef(leaf_ty), Operand::IdRef(len_c)],
++    ));
++    id
++}
++
++fn find_or_create_flat_ptr_type(
++    ctx: &mut Ctx,
++    sc: StorageClass,
++    pointee: Word,
++    decorated_ids: &HashSet<Word>,
++) -> Word {
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if inst.class.opcode == Op::TypePointer
++            && inst.operands.as_slice() == [Operand::StorageClass(sc), Operand::IdRef(pointee)]
++        {
++            if let Some(id) = inst.result_id {
++                if !decorated_ids.contains(&id) {
++                    return id;
++                }
++            }
++        }
++    }
++    // Mint directly into ctx.new_globals without consulting ctx.synth_cache so a decorated
++    // OpTypePointer (e.g. carrying ArrayStride) is never reused.
++    let id = ctx.module.fresh_id();
++    ctx.new_globals.push(type_inst(
++        Op::TypePointer,
++        id,
++        vec![Operand::StorageClass(sc), Operand::IdRef(pointee)],
++    ));
++    id
++}
++
++fn find_or_create_flat_null(
++    ctx: &mut Ctx,
++    flat_arr_ty: Word,
++    decorated_ids: &HashSet<Word>,
++) -> Word {
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if inst.class.opcode == Op::ConstantNull
++            && inst.result_type == Some(flat_arr_ty)
++            && inst.operands.is_empty()
++        {
++            if let Some(id) = inst.result_id {
++                if !decorated_ids.contains(&id) {
++                    return id;
++                }
++            }
++        }
++    }
++    let id = ctx.module.fresh_id();
++    ctx.new_globals.push(Instruction::new(
++        Op::ConstantNull,
++        Some(flat_arr_ty),
++        Some(id),
++        vec![],
++    ));
++    id
++}
++
++enum IndexTerm {
++    Const(u32),
++    Dynamic(Word),
++}
++
++fn eval_const_u32(c: ConstIntInfo, sign_extend: bool) -> u32 {
++    if c.width >= 32 {
++        c.bits as u32
++    } else if sign_extend {
++        let shift = 64 - c.width;
++        (((c.bits as i64) << shift) >> shift) as u32
++    } else {
++        let mask = (1u64 << c.width) - 1;
++        (c.bits & mask) as u32
++    }
++}
++
++/// Coerce an integer index operand to an unsigned 32-bit `u32_ty` value (or constant), unwrapping
++/// lossless widening conversions (`OpUConvert`/`OpSConvert` from `<= 32`-bit integers to `> 32`-bit)
++/// while preserving the original conversion's zero- vs sign-extension semantics.
++fn coerce_index_to_u32(
++    ctx: &mut Ctx,
++    out_insts: &mut Vec<Instruction>,
++    u32_ty: Word,
++    idx_id: Word,
++    const_ints: &HashMap<Word, ConstIntInfo>,
++    int_types: &HashMap<Word, IntTypeInfo>,
++    fn_defs: &HashMap<Word, Instruction>,
++) -> IndexTerm {
++    if let Some(&c) = const_ints.get(&idx_id) {
++        return IndexTerm::Const(eval_const_u32(c, c.signed));
++    }
++
++    // Unwrap widening OpUConvert / OpSConvert from a <= 32-bit integer to > 32-bit integer:
++    // truncate_u32(extend_64(x)) is bit-identical to extending/casting x directly to 32 bits
++    // using the SAME zero- vs sign-extension opcode (`unwrap_op`), regardless of src's signedness.
++    let mut cur_id = idx_id;
++    let mut forced_narrow_op: Option<Op> = None;
++    if let Some(def) = fn_defs.get(&cur_id) {
++        let cur_width = def
++            .result_type
++            .and_then(|ty| int_types.get(&ty))
++            .map(|info| info.width)
++            .unwrap_or(0);
++        if cur_width > 32 && matches!(def.class.opcode, Op::UConvert | Op::SConvert) {
++            let unwrap_op = def.class.opcode;
++            if let Some(&Operand::IdRef(src_id)) = def.operands.first() {
++                if let Some(&c) = const_ints.get(&src_id) {
++                    return IndexTerm::Const(eval_const_u32(c, unwrap_op == Op::SConvert));
++                }
++                if let Some(src_width) = fn_defs
++                    .get(&src_id)
++                    .and_then(|d| d.result_type)
++                    .and_then(|ty| int_types.get(&ty))
++                    .map(|info| info.width)
++                {
++                    if src_width <= 32 {
++                        cur_id = src_id;
++                        if src_width < 32 {
++                            forced_narrow_op = Some(unwrap_op);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    let cur_ty = fn_defs
++        .get(&cur_id)
++        .and_then(|d| d.result_type)
++        .expect("audited index must have integer type");
++    let info = int_types[&cur_ty];
++
++    if cur_ty == u32_ty {
++        return IndexTerm::Dynamic(cur_id);
++    }
++
++    let coerced_id = ctx.module.fresh_id();
++    let op = if info.width == 32 {
++        // Signed 32-bit -> unsigned 32-bit (or duplicate u32 type): same width requires OpBitcast.
++        Op::Bitcast
++    } else if info.width > 32 {
++        Op::UConvert
++    } else if let Some(forced) = forced_narrow_op {
++        forced
++    } else if info.signed {
++        Op::SConvert
++    } else {
++        Op::UConvert
++    };
++    out_insts.push(Instruction::new(
++        op,
++        Some(u32_ty),
++        Some(coerced_id),
++        vec![Operand::IdRef(cur_id)],
++    ));
++    IndexTerm::Dynamic(coerced_id)
++}
++
++#[allow(clippy::too_many_arguments)]
++fn emit_linearized_u32_index(
++    ctx: &mut Ctx,
++    out_insts: &mut Vec<Instruction>,
++    u32_ty: Word,
++    indices: &[Word],
++    strides: &[u32],
++    const_ints: &HashMap<Word, ConstIntInfo>,
++    int_types: &HashMap<Word, IntTypeInfo>,
++    fn_defs: &HashMap<Word, Instruction>,
++) -> Word {
++    let mut const_sum: u32 = 0;
++    let mut dyn_sum: Option<Word> = None;
++
++    for (&idx_id, &stride) in indices.iter().zip(strides.iter()) {
++        match coerce_index_to_u32(
++            ctx, out_insts, u32_ty, idx_id, const_ints, int_types, fn_defs,
++        ) {
++            IndexTerm::Const(c) => {
++                const_sum = const_sum.wrapping_add(c.wrapping_mul(stride));
++            }
++            IndexTerm::Dynamic(val_u32) => {
++                let term = if stride == 1 {
++                    val_u32
++                } else if stride.is_power_of_two() {
++                    let shift_c = ctx.const_uint(stride.trailing_zeros());
++                    let shifted = ctx.module.fresh_id();
++                    out_insts.push(Instruction::new(
++                        Op::ShiftLeftLogical,
++                        Some(u32_ty),
++                        Some(shifted),
++                        vec![Operand::IdRef(val_u32), Operand::IdRef(shift_c)],
++                    ));
++                    shifted
++                } else {
++                    let stride_c = ctx.const_uint(stride);
++                    let scaled = ctx.module.fresh_id();
++                    out_insts.push(Instruction::new(
++                        Op::IMul,
++                        Some(u32_ty),
++                        Some(scaled),
++                        vec![Operand::IdRef(val_u32), Operand::IdRef(stride_c)],
++                    ));
++                    scaled
++                };
++
++                dyn_sum = Some(match dyn_sum {
++                    None => term,
++                    Some(acc) => {
++                        let sum = ctx.module.fresh_id();
++                        out_insts.push(Instruction::new(
++                            Op::IAdd,
++                            Some(u32_ty),
++                            Some(sum),
++                            vec![Operand::IdRef(acc), Operand::IdRef(term)],
++                        ));
++                        sum
++                    }
++                });
++            }
++        }
++    }
++
++    match (dyn_sum, const_sum) {
++        (None, c) => ctx.const_uint(c),
++        (Some(acc), 0) => acc,
++        (Some(acc), c) => {
++            let c_id = ctx.const_uint(c);
++            let sum = ctx.module.fresh_id();
++            out_insts.push(Instruction::new(
++                Op::IAdd,
++                Some(u32_ty),
++                Some(sum),
++                vec![Operand::IdRef(acc), Operand::IdRef(c_id)],
++            ));
++            sum
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::spirv_module::{Block, Function, Instruction, Module, ModuleHeader};
++    use spirv::{
++        AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel,
++    };
++
++    fn validate_if_available(module: &Module, tag: &str) {
++        if std::process::Command::new("spirv-val")
++            .arg("--version")
++            .output()
++            .is_err()
++        {
++            return;
++        }
++        let bytes: Vec<u8> = module
++            .assemble()
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let tmp = std::env::temp_dir().join(format!(
++            "metal2vulkan_flatarr_{tag}_{}",
++            std::process::id()
++        ));
++        let _ = std::fs::create_dir_all(&tmp);
++        crate::tools::spirv_val_bytes(&bytes, &tmp).unwrap_or_else(|e| {
++            panic!("spirv-val failed for {tag}:\n{e}\n{}", module.disassemble())
++        });
++        let _ = std::fs::remove_dir_all(&tmp);
++    }
++
++    fn run_pass(module: Module) -> Module {
++        let mut ctx = Ctx::new(module);
++        flatten_nested_local_arrays(&mut ctx);
++        ctx.module.types_global_values.append(&mut ctx.new_globals);
++        let max_id = ctx
++            .module
++            .all_inst_iter()
++            .filter_map(|i| i.result_id)
++            .max()
++            .unwrap_or(0);
++        if let Some(h) = ctx.module.header.as_mut() {
++            h.bound = h.bound.max(max_id + 1);
++        }
++        ctx.module
++    }
++
++    struct MiniBuilder {
++        module: Module,
++        void_ty: Word,
++        fn_void_ty: Word,
++        uint_ty: Word,
++        sint_ty: Word,
++        ulong_ty: Word,
++        float_ty: Word,
++        u0: Word,
++        u1: Word,
++        u2: Word,
++        u3: Word,
++        u8_c: Word,
++        f1: Word,
++        fn_id: Word,
++        ssbo_var: Word,
++        ptr_sb_uint: Word,
++    }
++
++    impl MiniBuilder {
++        fn new() -> Self {
++            let mut m = Module::new();
++            let mut hdr = ModuleHeader::new(100);
++            hdr.set_version(1, 4);
++            m.header = Some(hdr);
++            m.capabilities.push(Instruction::new(
++                Op::Capability,
++                None,
++                None,
++                vec![Operand::Capability(Capability::Shader)],
++            ));
++            m.capabilities.push(Instruction::new(
++                Op::Capability,
++                None,
++                None,
++                vec![Operand::Capability(Capability::Int64)],
++            ));
++            m.memory_model = Some(Instruction::new(
++                Op::MemoryModel,
++                None,
++                None,
++                vec![
++                    Operand::AddressingModel(AddressingModel::Logical),
++                    Operand::MemoryModel(MemoryModel::GLSL450),
++                ],
++            ));
++
++            let mut next = 1u32;
++            let mut id = || {
++                let v = next;
++                next += 1;
++                v
++            };
++
++            let void_ty = id();
++            let fn_void_ty = id();
++            let uint_ty = id();
++            let sint_ty = id();
++            let ulong_ty = id();
++            let float_ty = id();
++            let u0 = id();
++            let u1 = id();
++            let u2 = id();
++            let u3 = id();
++            let u8_c = id();
++            let f1 = id();
++            let rarr_u = id();
++            let sb_struct = id();
++            let ptr_sb_struct = id();
++            let ssbo_var = id();
++            let ptr_sb_uint = id();
++            let fn_id = id();
++
++            m.types_global_values.extend([
++                Instruction::new(Op::TypeVoid, None, Some(void_ty), vec![]),
++                Instruction::new(
++                    Op::TypeFunction,
++                    None,
++                    Some(fn_void_ty),
++                    vec![Operand::IdRef(void_ty)],
++                ),
++                Instruction::new(
++                    Op::TypeInt,
++                    None,
++                    Some(uint_ty),
++                    vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
++                ),
++                Instruction::new(
++                    Op::TypeInt,
++                    None,
++                    Some(sint_ty),
++                    vec![Operand::LiteralBit32(32), Operand::LiteralBit32(1)],
++                ),
++                Instruction::new(
++                    Op::TypeInt,
++                    None,
++                    Some(ulong_ty),
++                    vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
++                ),
++                Instruction::new(
++                    Op::TypeFloat,
++                    None,
++                    Some(float_ty),
++                    vec![Operand::LiteralBit32(32)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u0),
++                    vec![Operand::LiteralBit32(0)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u1),
++                    vec![Operand::LiteralBit32(1)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u2),
++                    vec![Operand::LiteralBit32(2)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u3),
++                    vec![Operand::LiteralBit32(3)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(uint_ty),
++                    Some(u8_c),
++                    vec![Operand::LiteralBit32(8)],
++                ),
++                Instruction::new(
++                    Op::Constant,
++                    Some(float_ty),
++                    Some(f1),
++                    vec![Operand::LiteralBit32(1.0f32.to_bits())],
++                ),
++                Instruction::new(
++                    Op::TypeRuntimeArray,
++                    None,
++                    Some(rarr_u),
++                    vec![Operand::IdRef(uint_ty)],
++                ),
++                Instruction::new(
++                    Op::TypeStruct,
++                    None,
++                    Some(sb_struct),
++                    vec![Operand::IdRef(rarr_u)],
++                ),
++                Instruction::new(
++                    Op::TypePointer,
++                    None,
++                    Some(ptr_sb_struct),
++                    vec![
++                        Operand::StorageClass(StorageClass::StorageBuffer),
++                        Operand::IdRef(sb_struct),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_sb_struct),
++                    Some(ssbo_var),
++                    vec![Operand::StorageClass(StorageClass::StorageBuffer)],
++                ),
++                Instruction::new(
++                    Op::TypePointer,
++                    None,
++                    Some(ptr_sb_uint),
++                    vec![
++                        Operand::StorageClass(StorageClass::StorageBuffer),
++                        Operand::IdRef(uint_ty),
++                    ],
++                ),
++            ]);
++
++            m.annotations.extend([
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(rarr_u),
++                        Operand::Decoration(Decoration::ArrayStride),
++                        Operand::LiteralBit32(4),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(sb_struct),
++                        Operand::Decoration(Decoration::Block),
++                    ],
++                ),
++                Instruction::new(
++                    Op::MemberDecorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(sb_struct),
++                        Operand::LiteralBit32(0),
++                        Operand::Decoration(Decoration::Offset),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(ssbo_var),
++                        Operand::Decoration(Decoration::DescriptorSet),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Decorate,
++                    None,
++                    None,
++                    vec![
++                        Operand::IdRef(ssbo_var),
++                        Operand::Decoration(Decoration::Binding),
++                        Operand::LiteralBit32(0),
++                    ],
++                ),
++            ]);
++
++            m.entry_points.push(Instruction::new(
++                Op::EntryPoint,
++                None,
++                None,
++                vec![
++                    Operand::ExecutionModel(ExecutionModel::GLCompute),
++                    Operand::IdRef(fn_id),
++                    Operand::LiteralString("main".into()),
++                    Operand::IdRef(ssbo_var),
++                ],
++            ));
++            m.execution_modes.push(Instruction::new(
++                Op::ExecutionMode,
++                None,
++                None,
++                vec![
++                    Operand::IdRef(fn_id),
++                    Operand::ExecutionMode(spirv::ExecutionMode::LocalSize),
++                    Operand::LiteralBit32(1),
++                    Operand::LiteralBit32(1),
++                    Operand::LiteralBit32(1),
++                ],
++            ));
++            m.header.as_mut().unwrap().bound = next;
++
++            Self {
++                module: m,
++                void_ty,
++                fn_void_ty,
++                uint_ty,
++                sint_ty,
++                ulong_ty,
++                float_ty,
++                u0,
++                u1,
++                u2,
++                u3,
++                u8_c,
++                f1,
++                fn_id,
++                ssbo_var,
++                ptr_sb_uint,
++            }
++        }
++
++        fn fresh(&mut self) -> Word {
++            self.module.fresh_id()
++        }
++
++        fn finish(mut self, build: impl FnOnce(&mut Self) -> Vec<Instruction>) -> Module {
++            let insts = build(&mut self);
++            let entry = self.fresh();
++            self.module.functions.push(Function {
++                def: Some(Instruction::new(
++                    Op::Function,
++                    Some(self.void_ty),
++                    Some(self.fn_id),
++                    vec![
++                        Operand::FunctionControl(FunctionControl::NONE),
++                        Operand::IdRef(self.fn_void_ty),
++                    ],
++                )),
++                parameters: vec![],
++                blocks: vec![Block {
++                    label: Some(Instruction::new(Op::Label, None, Some(entry), vec![])),
++                    instructions: insts,
++                }],
++                end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
++            });
++            self.module
++        }
++    }
++
++    #[test]
++    fn flattens_2d_function_array_unwraps_u64_and_constant_folds() {
++        let mut b = MiniBuilder::new();
++        let inner_ty = b.fresh();
++        let outer_ty = b.fresh();
++        let ptr_outer = b.fresh();
++        let ptr_f = b.fresh();
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner_ty),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer_ty),
++                vec![Operand::IdRef(inner_ty), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++        ]);
++
++        let arr_var = b.fresh();
++        let p_in = b.fresh();
++        let k_u32 = b.fresh();
++        let k_u64 = b.fresh();
++        let ac_dyn_const = b.fresh();
++        let ac_const_const = b.fresh();
++        let val = b.fresh();
++        let bits = b.fresh();
++        let p_out = b.fresh();
++
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_outer),
++                    Some(arr_var),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(b.ptr_sb_uint),
++                    Some(p_in),
++                    vec![
++                        Operand::IdRef(b.ssbo_var),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.uint_ty),
++                    Some(k_u32),
++                    vec![Operand::IdRef(p_in)],
++                ),
++                Instruction::new(
++                    Op::UConvert,
++                    Some(b.ulong_ty),
++                    Some(k_u64),
++                    vec![Operand::IdRef(k_u32)],
++                ),
++                // Dynamic u64 outer index + constant inner index 1 -> (k_u32 << 1) + 1.
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_dyn_const),
++                    vec![
++                        Operand::IdRef(arr_var),
++                        Operand::IdRef(k_u64),
++                        Operand::IdRef(b.u1),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_dyn_const), Operand::IdRef(b.f1)],
++                ),
++                // Pure constant [3][1] -> folded directly to constant 7.
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_const_const),
++                    vec![
++                        Operand::IdRef(arr_var),
++                        Operand::IdRef(b.u3),
++                        Operand::IdRef(b.u1),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.float_ty),
++                    Some(val),
++                    vec![Operand::IdRef(ac_const_const)],
++                ),
++                Instruction::new(
++                    Op::Bitcast,
++                    Some(b.uint_ty),
++                    Some(bits),
++                    vec![Operand::IdRef(val)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(b.ptr_sb_uint),
++                    Some(p_out),
++                    vec![
++                        Operand::IdRef(b.ssbo_var),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(b.u1),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(p_out), Operand::IdRef(bits)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "2d_func_u64_and_const");
++
++        let blk = &out.functions[0].blocks[0];
++        // Both access chains on arr_var must now be 1-index chains.
++        let acs: Vec<&Instruction> = blk
++            .instructions
++            .iter()
++            .filter(|i| {
++                i.class.opcode == Op::InBoundsAccessChain
++                    && i.operands.first() == Some(&Operand::IdRef(arr_var))
++            })
++            .collect();
++        assert_eq!(acs.len(), 2);
++        assert_eq!(acs[0].operands.len(), 2, "expected 1D index on dynamic chain");
++        assert_eq!(acs[1].operands.len(), 2, "expected 1D index on constant chain");
++
++        // Dynamic chain should unwrap k_u64 -> k_u32 and shift left by 1 (power-of-two stride 2).
++        assert!(
++            blk.instructions
++                .iter()
++                .any(|i| i.class.opcode == Op::ShiftLeftLogical
++                    && i.operands.first() == Some(&Operand::IdRef(k_u32))),
++            "expected ShiftLeftLogical on unwrapped u32 k:\n{}",
++            out.disassemble()
++        );
++        // Constant [3][1] should fold to OpConstant uint 7 without extra arithmetic.
++        let Operand::IdRef(const_idx_id) = acs[1].operands[1] else {
++            panic!("expected IdRef");
++        };
++        let const_val = out
++            .types_global_values
++            .iter()
++            .find(|g| g.result_id == Some(const_idx_id) && g.class.opcode == Op::Constant)
++            .and_then(|g| g.operands.first())
++            .cloned();
++        assert_eq!(const_val, Some(Operand::LiteralBit32(7)));
++    }
++
++    #[test]
++    fn flattens_non_pow2_3d_chained_access_and_private_null_init() {
++        let mut b = MiniBuilder::new();
++        // Private float[8][3][2] = float[48] with OpConstantNull initializer, accessed via 2-step
++        // chained OpAccessChain / OpInBoundsAccessChain + signed i32 outer index.
++        let ty_2 = b.fresh();
++        let ty_3x2 = b.fresh();
++        let ty_8x3x2 = b.fresh();
++        let ptr_priv_arr = b.fresh();
++        let ptr_priv_3x2 = b.fresh();
++        let ptr_priv_f = b.fresh();
++        let null_init = b.fresh();
++        let priv_var = b.fresh();
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(ty_2),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(ty_3x2),
++                vec![Operand::IdRef(ty_2), Operand::IdRef(b.u3)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(ty_8x3x2),
++                vec![Operand::IdRef(ty_3x2), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_priv_arr),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(ty_8x3x2),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_priv_3x2),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(ty_3x2),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_priv_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            Instruction::new(Op::ConstantNull, Some(ty_8x3x2), Some(null_init), vec![]),
++            Instruction::new(
++                Op::Variable,
++                Some(ptr_priv_arr),
++                Some(priv_var),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(null_init),
++                ],
++            ),
++        ]);
++        // Register Private variable in OpEntryPoint (SPIR-V 1.4).
++        b.module.entry_points[0]
++            .operands
++            .push(Operand::IdRef(priv_var));
++
++        let p_in = b.fresh();
++        let u_in = b.fresh();
++        let s_in = b.fresh();
++        let mid_ptr = b.fresh();
++        let leaf_ptr = b.fresh();
++        let loaded = b.fresh();
++        let bits = b.fresh();
++
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(b.ptr_sb_uint),
++                    Some(p_in),
++                    vec![
++                        Operand::IdRef(b.ssbo_var),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.uint_ty),
++                    Some(u_in),
++                    vec![Operand::IdRef(p_in)],
++                ),
++                Instruction::new(
++                    Op::Bitcast,
++                    Some(b.sint_ty),
++                    Some(s_in),
++                    vec![Operand::IdRef(u_in)],
++                ),
++                // 2-step chain: mid = AC priv[s_in]; leaf = InBoundsAC mid[2][1] -> s_in * 6 + 5.
++                Instruction::new(
++                    Op::AccessChain,
++                    Some(ptr_priv_3x2),
++                    Some(mid_ptr),
++                    vec![Operand::IdRef(priv_var), Operand::IdRef(s_in)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_priv_f),
++                    Some(leaf_ptr),
++                    vec![
++                        Operand::IdRef(mid_ptr),
++                        Operand::IdRef(b.u2),
++                        Operand::IdRef(b.u1),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.float_ty),
++                    Some(loaded),
++                    vec![Operand::IdRef(leaf_ptr)],
++                ),
++                Instruction::new(
++                    Op::Bitcast,
++                    Some(b.uint_ty),
++                    Some(bits),
++                    vec![Operand::IdRef(loaded)],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(p_in), Operand::IdRef(bits)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "3d_private_chained_null_init");
++
++        let blk = &out.functions[0].blocks[0];
++        // Intermediate pointer must be deleted; leaf must now be OpAccessChain (non-in-bounds link)
++        // directly off priv_var with 1 index, using OpIMul by 6 + OpIAdd 5.
++        assert!(
++            !blk.instructions.iter().any(|i| i.result_id == Some(mid_ptr)),
++            "intermediate pointer should be removed"
++        );
++        let leaf = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(leaf_ptr))
++            .expect("leaf present");
++        assert_eq!(leaf.class.opcode, Op::AccessChain);
++        assert_eq!(leaf.operands.len(), 2);
++        assert_eq!(leaf.operands[0], Operand::IdRef(priv_var));
++        assert!(blk.instructions.iter().any(|i| i.class.opcode == Op::IMul));
++        assert!(blk.instructions.iter().any(|i| i.class.opcode == Op::IAdd));
++    }
++
++    #[test]
++    fn preserves_trailing_vector_index_after_flattening() {
++        let mut b = MiniBuilder::new();
++        let v4f = b.fresh();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_outer = b.fresh();
++        let ptr_f = b.fresh();
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeVector,
++                None,
++                Some(v4f),
++                vec![Operand::IdRef(b.float_ty), Operand::LiteralBit32(4)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(v4f), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u3)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++        ]);
++
++        let arr = b.fresh();
++        let leaf = b.fresh();
++        let u2 = b.u2;
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_outer),
++                    Some(arr),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                // arr[2][1].z -> flat[5].z (keeps trailing lane index 2!)
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(leaf),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u2),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(b.u2),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(leaf), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "trailing_vector_lane");
++
++        let leaf_inst = out.functions[0].blocks[0]
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(leaf))
++            .expect("leaf");
++        // [arr, const_5, u2] -> 3 operands (base + flat_idx + trailing lane index).
++        assert_eq!(leaf_inst.operands.len(), 3);
++        assert_eq!(leaf_inst.operands[2], Operand::IdRef(u2));
++    }
++
++    #[test]
++    fn rejects_whole_array_load_or_workgroup_storage_fail_closed() {
++        let mut b = MiniBuilder::new();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_fn_outer = b.fresh();
++        let ptr_fn_f = b.fresh();
++        let ptr_wg_outer = b.fresh();
++        let ptr_wg_f = b.fresh();
++        let wg_var = b.fresh();
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_wg_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Workgroup),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_wg_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Workgroup),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::Variable,
++                Some(ptr_wg_outer),
++                Some(wg_var),
++                vec![Operand::StorageClass(StorageClass::Workgroup)],
++            ),
++        ]);
++        b.module.entry_points[0]
++            .operands
++            .push(Operand::IdRef(wg_var));
++
++        let fn_var = b.fresh();
++        let fn_ac = b.fresh();
++        let whole_load = b.fresh();
++        let wg_ac = b.fresh();
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_fn_outer),
++                    Some(fn_var),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_fn_f),
++                    Some(fn_ac),
++                    vec![
++                        Operand::IdRef(fn_var),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(fn_ac), Operand::IdRef(b.f1)],
++                ),
++                // Whole-array OpLoad forces fail-closed skip on fn_var.
++                Instruction::new(
++                    Op::Load,
++                    Some(outer),
++                    Some(whole_load),
++                    vec![Operand::IdRef(fn_var)],
++                ),
++                // Workgroup 2D array must also stay untouched.
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_wg_f),
++                    Some(wg_ac),
++                    vec![
++                        Operand::IdRef(wg_var),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(wg_ac), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "fail_closed_whole_load_and_wg");
++
++        let blk = &out.functions[0].blocks[0];
++        let fn_ac_inst = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(fn_ac))
++            .unwrap();
++        let wg_ac_inst = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(wg_ac))
++            .unwrap();
++        assert_eq!(fn_ac_inst.operands.len(), 3, "fn_var must stay 2D");
++        assert_eq!(wg_ac_inst.operands.len(), 3, "wg_var must stay 2D");
++    }
++
++    #[test]
++    fn coerces_narrow_and_wide_dynamic_indices_and_rejects_decorated_or_spec_arrays() {
++        let mut b = MiniBuilder::new();
++        b.module.capabilities.push(Instruction::new(
++            Op::Capability,
++            None,
++            None,
++            vec![Operand::Capability(Capability::Int16)],
++        ));
++        let u16_ty = b.fresh();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_outer = b.fresh();
++        let ptr_f = b.fresh();
++        let dec_inner = b.fresh();
++        let dec_outer = b.fresh();
++        let ptr_dec_outer = b.fresh();
++        let spec_len = b.fresh();
++        let spec_outer = b.fresh();
++        let ptr_spec_outer = b.fresh();
++        let ul_1 = b.fresh();
++
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(u16_ty),
++                vec![Operand::LiteralBit32(16), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(b.ulong_ty),
++                Some(ul_1),
++                vec![Operand::LiteralBit64(1)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u3)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            // Decorated inner array (ArrayStride) must be rejected fail-closed.
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(dec_inner),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(dec_outer),
++                vec![Operand::IdRef(dec_inner), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_dec_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(dec_outer),
++                ],
++            ),
++            // SpecConstant length outer array must be rejected fail-closed.
++            Instruction::new(
++                Op::SpecConstant,
++                Some(b.uint_ty),
++                Some(spec_len),
++                vec![Operand::LiteralBit32(4)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(spec_outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(spec_len)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_spec_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(spec_outer),
++                ],
++            ),
++        ]);
++        b.module.annotations.push(Instruction::new(
++            Op::Decorate,
++            None,
++            None,
++            vec![
++                Operand::IdRef(dec_inner),
++                Operand::Decoration(Decoration::ArrayStride),
++                Operand::LiteralBit32(4),
++            ],
++        ));
++
++        let arr_ok = b.fresh();
++        let arr_dec = b.fresh();
++        let arr_spec = b.fresh();
++        let p_in = b.fresh();
++        let u_in = b.fresh();
++        let u64_base = b.fresh();
++        let u64_dyn = b.fresh();
++        let u16_dyn = b.fresh();
++        let ac_ok = b.fresh();
++        let ac_dec = b.fresh();
++        let ac_spec = b.fresh();
++
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_outer),
++                    Some(arr_ok),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_dec_outer),
++                    Some(arr_dec),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_spec_outer),
++                    Some(arr_spec),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(b.ptr_sb_uint),
++                    Some(p_in),
++                    vec![
++                        Operand::IdRef(b.ssbo_var),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.uint_ty),
++                    Some(u_in),
++                    vec![Operand::IdRef(p_in)],
++                ),
++                Instruction::new(
++                    Op::UConvert,
++                    Some(b.ulong_ty),
++                    Some(u64_base),
++                    vec![Operand::IdRef(u_in)],
++                ),
++                // Genuine 64-bit dynamic value (OpIAdd ulong, not a direct UConvert).
++                Instruction::new(
++                    Op::IAdd,
++                    Some(b.ulong_ty),
++                    Some(u64_dyn),
++                    vec![Operand::IdRef(u64_base), Operand::IdRef(ul_1)],
++                ),
++                // Narrow 16-bit unsigned index.
++                Instruction::new(
++                    Op::UConvert,
++                    Some(u16_ty),
++                    Some(u16_dyn),
++                    vec![Operand::IdRef(u_in)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_ok),
++                    vec![
++                        Operand::IdRef(arr_ok),
++                        Operand::IdRef(u64_dyn),
++                        Operand::IdRef(u16_dyn),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_ok), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_dec),
++                    vec![
++                        Operand::IdRef(arr_dec),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_dec), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_spec),
++                    vec![
++                        Operand::IdRef(arr_spec),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_spec), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "narrow_wide_and_rejects");
++
++        let blk = &out.functions[0].blocks[0];
++        let ok_inst = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(ac_ok))
++            .unwrap();
++        let dec_inst = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(ac_dec))
++            .unwrap();
++        let spec_inst = blk
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(ac_spec))
++            .unwrap();
++        assert_eq!(ok_inst.operands.len(), 2, "arr_ok should flatten to 1D");
++        assert_eq!(dec_inst.operands.len(), 3, "decorated array must stay 2D");
++        assert_eq!(spec_inst.operands.len(), 3, "spec-len array must stay 2D");
++    }
++
++    #[test]
++    fn full_pipeline_flattens_2d_alloca_inside_if_converted_loop() {
++        // Synthetic LLVM IR combining a 2D Function alloca `[8 x [2 x float]]`, a loop with a
++        // pure-diamond selection inside the body, dynamic outer index + constant inner indices,
++        // and final readback to a storage buffer. Proves if_conversion + flatten_nested_local_arrays
++        // compose cleanly through the full native pipeline and validate with spirv-val.
++        let ll = r#"
++target triple = "air64-apple-macosx14.0.0"
++
++define void @k_nested_2d_local(ptr addrspace(1) %out, ptr addrspace(1) %params, i32 %tid) {
++entry:
++  %arr = alloca [8 x [2 x float]], align 4
++  %n = load i32, ptr addrspace(1) %params, align 4
++  br label %init_loop
++
++init_loop:
++  %ik = phi i32 [ 0, %entry ], [ %ik_next, %init_loop ]
++  %ik64 = zext i32 %ik to i64
++  %p0 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %ik64, i64 0
++  store float -1.000000e+00, ptr %p0, align 4
++  %p1 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %ik64, i64 1
++  store float -1.000000e+00, ptr %p1, align 4
++  %ik_next = add nuw nsw i32 %ik, 1
++  %ik_done = icmp eq i32 %ik_next, 8
++  br i1 %ik_done, label %work_loop, label %init_loop
++
++work_loop:
++  %k = phi i32 [ 0, %init_loop ], [ %k_next, %work_merge ]
++  %cond = icmp ugt i32 %k, 3
++  br i1 %cond, label %arm_hi, label %arm_lo
++
++arm_hi:
++  %hi = add i32 %k, 100
++  br label %work_merge
++
++arm_lo:
++  %lo = add i32 %k, 10
++  br label %work_merge
++
++work_merge:
++  %sel = phi i32 [ %hi, %arm_hi ], [ %lo, %arm_lo ]
++  %v0 = uitofp i32 %sel to float
++  %v1 = fadd float %v0, 1.000000e+00
++  %k64 = zext i32 %k to i64
++  %w0 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %k64, i64 0
++  store float %v0, ptr %w0, align 4
++  %w1 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %k64, i64 1
++  store float %v1, ptr %w1, align 4
++  %k_next = add i32 %k, 1
++  %k_done = icmp eq i32 %k_next, %n
++  br i1 %k_done, label %read_loop, label %work_loop
++
++read_loop:
++  %rk = phi i32 [ 0, %work_merge ], [ %rk_next, %read_loop ]
++  %rk64 = zext i32 %rk to i64
++  %r0 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %rk64, i64 0
++  %rv0 = load float, ptr %r0, align 4
++  %r1 = getelementptr inbounds [8 x [2 x float]], ptr %arr, i64 0, i64 %rk64, i64 1
++  %rv1 = load float, ptr %r1, align 4
++  %sum = fadd float %rv0, %rv1
++  %op = getelementptr inbounds float, ptr addrspace(1) %out, i64 %rk64
++  store float %sum, ptr addrspace(1) %op, align 4
++  %rk_next = add nuw nsw i32 %rk, 1
++  %rk_done = icmp eq i32 %rk_next, 8
++  br i1 %rk_done, label %exit, label %read_loop
++
++exit:
++  ret void
++}
++
++!air.kernel = !{!0}
++!0 = !{ptr @k_nested_2d_local, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
++"#;
++        let tmp = std::env::temp_dir().join(format!(
++            "metal2vulkan_flatarr_full_{}",
++            std::process::id()
++        ));
++        let _ = std::fs::create_dir_all(&tmp);
++        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
++            .expect("translate 2D alloca kernel");
++        let asm = crate::disassemble(&spv).expect("disassemble");
++        // The pure diamond inside work_loop should collapse to OpSelect.
++        assert!(asm.contains("OpSelect"), "expected OpSelect:\n{asm}");
++        // The 2D `[8 x [2 x float]]` alloca must be flattened to 1D `[16 x float]` with no
++        // nested Function OpTypeArray remaining.
++        let mut arr_types: HashMap<String, String> = HashMap::new();
++        for line in asm.lines() {
++            let toks: Vec<&str> = line.split_whitespace().collect();
++            if toks.len() >= 5 && toks[1] == "=" && toks[2] == "OpTypeArray" {
++                arr_types.insert(toks[0].to_string(), toks[3].to_string());
++            }
++        }
++        assert!(
++            !arr_types.values().any(|elem| arr_types.contains_key(elem)),
++            "expected all nested Function OpTypeArray types to be flattened:\n{asm}"
++        );
++        if std::process::Command::new("spirv-val")
++            .arg("--version")
++            .output()
++            .is_ok()
++        {
++            crate::tools::spirv_val_bytes(&spv, &tmp)
++                .unwrap_or_else(|e| panic!("spirv-val failed:\n{e}\n{asm}"));
++        }
++        let _ = std::fs::remove_dir_all(&tmp);
++    }
++
++    #[test]
++    fn preserves_narrow_uconvert_and_sconvert_extension_semantics_on_u64_unwrap() {
++        let mut b = MiniBuilder::new();
++        b.module.capabilities.push(Instruction::new(
++            Op::Capability,
++            None,
++            None,
++            vec![Operand::Capability(Capability::Int8)],
++        ));
++        let u8_ty = b.fresh();
++        let i8_ty = b.fresh();
++        let u256 = b.fresh();
++        let c_i8_neg56 = b.fresh();
++        let c_u8_200 = b.fresh();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_outer = b.fresh();
++        let ptr_f = b.fresh();
++
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(u8_ty),
++                vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(i8_ty),
++                vec![Operand::LiteralBit32(8), Operand::LiteralBit32(1)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(b.uint_ty),
++                Some(u256),
++                vec![Operand::LiteralBit32(256)],
++            ),
++            // Signed 8-bit constant -56 (0xC8), sign-extended to 32 bits per SPIR-V binary spec.
++            Instruction::new(
++                Op::Constant,
++                Some(i8_ty),
++                Some(c_i8_neg56),
++                vec![Operand::LiteralBit32(0xFFFF_FFC8)],
++            ),
++            // Unsigned 8-bit constant 200 (0xC8).
++            Instruction::new(
++                Op::Constant,
++                Some(u8_ty),
++                Some(c_u8_200),
++                vec![Operand::LiteralBit32(0x0000_00C8)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(u256)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++        ]);
++
++        let arr = b.fresh();
++        let p_in = b.fresh();
++        let u_in = b.fresh();
++        let x_i8 = b.fresh();
++        let x_u8 = b.fresh();
++        let dyn_uconv_i8 = b.fresh();
++        let dyn_sconv_u8 = b.fresh();
++        let const_uconv_i8 = b.fresh();
++        let const_sconv_u8 = b.fresh();
++        let ac_dyn_u = b.fresh();
++        let ac_dyn_s = b.fresh();
++        let ac_const_u = b.fresh();
++        let ac_const_s = b.fresh();
++
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_outer),
++                    Some(arr),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(b.ptr_sb_uint),
++                    Some(p_in),
++                    vec![
++                        Operand::IdRef(b.ssbo_var),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(b.u0),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Load,
++                    Some(b.uint_ty),
++                    Some(u_in),
++                    vec![Operand::IdRef(p_in)],
++                ),
++                Instruction::new(
++                    Op::SConvert,
++                    Some(i8_ty),
++                    Some(x_i8),
++                    vec![Operand::IdRef(u_in)],
++                ),
++                Instruction::new(
++                    Op::UConvert,
++                    Some(u8_ty),
++                    Some(x_u8),
++                    vec![Operand::IdRef(u_in)],
++                ),
++                // Dynamic signed i8 -> OpUConvert %ulong (must zero-extend -> OpUConvert %uint).
++                Instruction::new(
++                    Op::UConvert,
++                    Some(b.ulong_ty),
++                    Some(dyn_uconv_i8),
++                    vec![Operand::IdRef(x_i8)],
++                ),
++                // Dynamic unsigned u8 -> OpSConvert %ulong (must sign-extend -> OpSConvert %uint).
++                Instruction::new(
++                    Op::SConvert,
++                    Some(b.ulong_ty),
++                    Some(dyn_sconv_u8),
++                    vec![Operand::IdRef(x_u8)],
++                ),
++                // Constant signed i8 (-56 = 0xFFFF_FFC8) -> OpUConvert %ulong => 200 (0xC8).
++                Instruction::new(
++                    Op::UConvert,
++                    Some(b.ulong_ty),
++                    Some(const_uconv_i8),
++                    vec![Operand::IdRef(c_i8_neg56)],
++                ),
++                // Constant unsigned u8 (200 = 0xC8) -> OpSConvert %ulong => 0xFFFF_FFC8 (-56).
++                Instruction::new(
++                    Op::SConvert,
++                    Some(b.ulong_ty),
++                    Some(const_sconv_u8),
++                    vec![Operand::IdRef(c_u8_200)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_dyn_u),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(dyn_uconv_i8),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_dyn_u), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_dyn_s),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u0),
++                        Operand::IdRef(dyn_sconv_u8),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_dyn_s), Operand::IdRef(b.f1)],
++                ),
++                // [1][OpUConvert(i8 -56)] -> 256 + 200 = 456.
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_const_u),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(const_uconv_i8),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_const_u), Operand::IdRef(b.f1)],
++                ),
++                // [1][OpSConvert(u8 200)] -> 256 + (-56) = 200.
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac_const_s),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u1),
++                        Operand::IdRef(const_sconv_u8),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac_const_s), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        let out = run_pass(module);
++        validate_if_available(&out, "narrow_convert_extension_semantics");
++
++        let blk = &out.functions[0].blocks[0];
++        let def_of = |id: Word| -> &Instruction {
++            blk.instructions
++                .iter()
++                .find(|i| i.result_id == Some(id))
++                .or_else(|| out.types_global_values.iter().find(|i| i.result_id == Some(id)))
++                .expect("def present")
++        };
++
++        // 1. Dynamic OpUConvert %u64 %x_i8 must emit OpUConvert %uint %x_i8 (never OpSConvert).
++        let Operand::IdRef(idx_dyn_u) = def_of(ac_dyn_u).operands[1] else {
++            panic!("expected IdRef");
++        };
++        let dyn_u_def = def_of(idx_dyn_u);
++        assert_eq!(dyn_u_def.class.opcode, Op::UConvert);
++        assert_eq!(dyn_u_def.operands, vec![Operand::IdRef(x_i8)]);
++
++        // 2. Dynamic OpSConvert %u64 %x_u8 must emit OpSConvert %uint %x_u8 (never OpUConvert).
++        let Operand::IdRef(idx_dyn_s) = def_of(ac_dyn_s).operands[1] else {
++            panic!("expected IdRef");
++        };
++        let dyn_s_def = def_of(idx_dyn_s);
++        assert_eq!(dyn_s_def.class.opcode, Op::SConvert);
++        assert_eq!(dyn_s_def.operands, vec![Operand::IdRef(x_u8)]);
++
++        // 3. Constant [1][OpUConvert(i8 -56)] must fold to 256 + 200 = 456.
++        let Operand::IdRef(idx_const_u) = def_of(ac_const_u).operands[1] else {
++            panic!("expected IdRef");
++        };
++        assert_eq!(def_of(idx_const_u).class.opcode, Op::Constant);
++        assert_eq!(
++            def_of(idx_const_u).operands.first(),
++            Some(&Operand::LiteralBit32(456))
++        );
++
++        // 4. Constant [1][OpSConvert(u8 200)] must fold to 256 + (-56) = 200.
++        let Operand::IdRef(idx_const_s) = def_of(ac_const_s).operands[1] else {
++            panic!("expected IdRef");
++        };
++        assert_eq!(def_of(idx_const_s).class.opcode, Op::Constant);
++        assert_eq!(
++            def_of(idx_const_s).operands.first(),
++            Some(&Operand::LiteralBit32(200))
++        );
++    }
++
++    #[test]
++    fn avoids_precached_array_stride_decorated_array_and_pointer_types() {
++        let mut b = MiniBuilder::new();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_outer = b.fresh();
++        let ptr_f = b.fresh();
++        let float_ty = b.float_ty;
++        b.module.types_global_values.extend([
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u8_c)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(float_ty),
++                ],
++            ),
++        ]);
++
++        let arr = b.fresh();
++        let ac = b.fresh();
++        let module = b.finish(|b| {
++            vec![
++                Instruction::new(
++                    Op::Variable,
++                    Some(ptr_outer),
++                    Some(arr),
++                    vec![Operand::StorageClass(StorageClass::Function)],
++                ),
++                Instruction::new(
++                    Op::InBoundsAccessChain,
++                    Some(ptr_f),
++                    Some(ac),
++                    vec![
++                        Operand::IdRef(arr),
++                        Operand::IdRef(b.u3),
++                        Operand::IdRef(b.u1),
++                    ],
++                ),
++                Instruction::new(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ac), Operand::IdRef(b.f1)],
++                ),
++                Instruction::new(Op::Return, None, None, vec![]),
++            ]
++        });
++
++        // Pre-populate Ctx::synth_cache with ArrayStride-decorated OpTypeArray(float, 16) and
++        // OpTypePointer(Function, arr16), simulating an earlier Block-layout / PtrAccessChain pass.
++        let mut ctx = Ctx::new(module);
++        let cached_dec_arr = ctx.ty_array(float_ty, 16);
++        let cached_dec_ptr = ctx.ty_ptr(StorageClass::Function, cached_dec_arr);
++        ctx.module.annotations.extend([
++            Instruction::new(
++                Op::Decorate,
++                None,
++                None,
++                vec![
++                    Operand::IdRef(cached_dec_arr),
++                    Operand::Decoration(Decoration::ArrayStride),
++                    Operand::LiteralBit32(4),
++                ],
++            ),
++            Instruction::new(
++                Op::Decorate,
++                None,
++                None,
++                vec![
++                    Operand::IdRef(cached_dec_ptr),
++                    Operand::Decoration(Decoration::ArrayStride),
++                    Operand::LiteralBit32(64),
++                ],
++            ),
++        ]);
++
++        flatten_nested_local_arrays(&mut ctx);
++        ctx.module.types_global_values.append(&mut ctx.new_globals);
++        let max_id = ctx
++            .module
++            .all_inst_iter()
++            .filter_map(|i| i.result_id)
++            .max()
++            .unwrap_or(0);
++        if let Some(h) = ctx.module.header.as_mut() {
++            h.bound = h.bound.max(max_id + 1);
++        }
++        let out = ctx.module;
++
++        let var_inst = out.functions[0].blocks[0]
++            .instructions
++            .iter()
++            .find(|i| i.result_id == Some(arr))
++            .expect("arr var");
++        let new_ptr_ty = var_inst.result_type.expect("ptr ty");
++        assert_ne!(
++            new_ptr_ty, cached_dec_ptr,
++            "must not reuse decorated OpTypePointer from synth_cache"
++        );
++        let ptr_def = out
++            .types_global_values
++            .iter()
++            .find(|g| g.result_id == Some(new_ptr_ty))
++            .expect("new ptr def");
++        let Operand::IdRef(new_arr_ty) = ptr_def.operands[1] else {
++            panic!("expected pointee IdRef");
++        };
++        assert_ne!(
++            new_arr_ty, cached_dec_arr,
++            "must not reuse decorated OpTypeArray from synth_cache"
++        );
++        let decorated = collect_decorated_ids(&out);
++        assert!(!decorated.contains(&new_ptr_ty));
++        assert!(!decorated.contains(&new_arr_ty));
++        // Remove the synthetic unused decorated pointer/array annotations before spirv-val
++        // (ArrayStride on Function pointer is only legal for physical/variable pointers in val).
++        let mut clean = out.clone();
++        clean.annotations.retain(|a| {
++            !matches!(
++                a.operands.first(),
++                Some(Operand::IdRef(id)) if *id == cached_dec_ptr || *id == cached_dec_arr
++            )
++        });
++        validate_if_available(&clean, "avoids_precached_decorated_types");
++    }
++
++    #[test]
++    fn handles_shared_cross_block_intermediate_and_rejects_cross_fn_private_and_composite_init() {
++        let mut b = MiniBuilder::new();
++        let bool_ty = b.fresh();
++        let inner = b.fresh();
++        let outer = b.fresh();
++        let ptr_fn_outer = b.fresh();
++        let ptr_fn_inner = b.fresh();
++        let ptr_fn_f = b.fresh();
++        let ptr_priv_outer = b.fresh();
++        let ptr_priv_f = b.fresh();
++        let priv_cross_fn = b.fresh();
++        let priv_comp_var = b.fresh();
++        let inner_comp = b.fresh();
++        let outer_comp = b.fresh();
++        let helper_fn = b.fresh();
++
++        b.module.types_global_values.extend([
++            Instruction::new(Op::TypeBool, None, Some(bool_ty), vec![]),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(inner),
++                vec![Operand::IdRef(b.float_ty), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypeArray,
++                None,
++                Some(outer),
++                vec![Operand::IdRef(inner), Operand::IdRef(b.u2)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_inner),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(inner),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_priv_outer),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(outer),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_priv_f),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(b.float_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::ConstantComposite,
++                Some(inner),
++                Some(inner_comp),
++                vec![Operand::IdRef(b.f1), Operand::IdRef(b.f1)],
++            ),
++            Instruction::new(
++                Op::ConstantComposite,
++                Some(outer),
++                Some(outer_comp),
++                vec![Operand::IdRef(inner_comp), Operand::IdRef(inner_comp)],
++            ),
++            // Private 2D array used validly in main() and via whole-array OpLoad in helper_fn().
++            Instruction::new(
++                Op::Variable,
++                Some(ptr_priv_outer),
++                Some(priv_cross_fn),
++                vec![Operand::StorageClass(StorageClass::Private)],
++            ),
++            // Private 2D array with non-null OpConstantComposite initializer (must be rejected).
++            Instruction::new(
++                Op::Variable,
++                Some(ptr_priv_outer),
++                Some(priv_comp_var),
++                vec![
++                    Operand::StorageClass(StorageClass::Private),
++                    Operand::IdRef(outer_comp),
++                ],
++            ),
++        ]);
++        b.module.entry_points[0]
++            .operands
++            .extend([Operand::IdRef(priv_cross_fn), Operand::IdRef(priv_comp_var)]);
++
++        let fn_arr = b.fresh();
++        let p_in = b.fresh();
++        let idx = b.fresh();
++        let cond = b.fresh();
++        let shared_p1 = b.fresh();
++        let leaf_b1 = b.fresh();
++        let leaf_b2 = b.fresh();
++        let cross_ac = b.fresh();
++        let comp_ac = b.fresh();
++        let call_res = b.fresh();
++        let b0 = b.fresh();
++        let b1 = b.fresh();
++        let b2 = b.fresh();
++        let bm = b.fresh();
++        let helper_entry = b.fresh();
++        let whole_load = b.fresh();
++
++        let main_fn = Function {
++            def: Some(Instruction::new(
++                Op::Function,
++                Some(b.void_ty),
++                Some(b.fn_id),
++                vec![
++                    Operand::FunctionControl(FunctionControl::NONE),
++                    Operand::IdRef(b.fn_void_ty),
++                ],
++            )),
++            parameters: vec![],
++            blocks: vec![
++                Block {
++                    label: Some(Instruction::new(Op::Label, None, Some(b0), vec![])),
++                    instructions: vec![
++                        Instruction::new(
++                            Op::Variable,
++                            Some(ptr_fn_outer),
++                            Some(fn_arr),
++                            vec![Operand::StorageClass(StorageClass::Function)],
++                        ),
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(b.ptr_sb_uint),
++                            Some(p_in),
++                            vec![
++                                Operand::IdRef(b.ssbo_var),
++                                Operand::IdRef(b.u0),
++                                Operand::IdRef(b.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Load,
++                            Some(b.uint_ty),
++                            Some(idx),
++                            vec![Operand::IdRef(p_in)],
++                        ),
++                        Instruction::new(
++                            Op::IEqual,
++                            Some(bool_ty),
++                            Some(cond),
++                            vec![Operand::IdRef(idx), Operand::IdRef(b.u0)],
++                        ),
++                        // Shared intermediate pointer in B0 feeding two leaves in B1 and B2.
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(ptr_fn_inner),
++                            Some(shared_p1),
++                            vec![Operand::IdRef(fn_arr), Operand::IdRef(idx)],
++                        ),
++                        // Valid access to priv_cross_fn in main(); invalid use in helper_fn().
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(ptr_priv_f),
++                            Some(cross_ac),
++                            vec![
++                                Operand::IdRef(priv_cross_fn),
++                                Operand::IdRef(idx),
++                                Operand::IdRef(b.u0),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(cross_ac), Operand::IdRef(b.f1)],
++                        ),
++                        // Valid access to priv_comp_var (rejected due to OpConstantComposite init).
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(ptr_priv_f),
++                            Some(comp_ac),
++                            vec![
++                                Operand::IdRef(priv_comp_var),
++                                Operand::IdRef(idx),
++                                Operand::IdRef(b.u1),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(comp_ac), Operand::IdRef(b.f1)],
++                        ),
++                        Instruction::new(
++                            Op::FunctionCall,
++                            Some(b.void_ty),
++                            Some(call_res),
++                            vec![Operand::IdRef(helper_fn)],
++                        ),
++                        Instruction::new(
++                            Op::SelectionMerge,
++                            None,
++                            None,
++                            vec![
++                                Operand::IdRef(bm),
++                                Operand::SelectionControl(spirv::SelectionControl::NONE),
++                            ],
++                        ),
++                        Instruction::new(
++                            Op::BranchConditional,
++                            None,
++                            None,
++                            vec![Operand::IdRef(cond), Operand::IdRef(b1), Operand::IdRef(b2)],
++                        ),
++                    ],
++                },
++                Block {
++                    label: Some(Instruction::new(Op::Label, None, Some(b1), vec![])),
++                    instructions: vec![
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(ptr_fn_f),
++                            Some(leaf_b1),
++                            vec![Operand::IdRef(shared_p1), Operand::IdRef(b.u0)],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(leaf_b1), Operand::IdRef(b.f1)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(bm)]),
++                    ],
++                },
++                Block {
++                    label: Some(Instruction::new(Op::Label, None, Some(b2), vec![])),
++                    instructions: vec![
++                        Instruction::new(
++                            Op::InBoundsAccessChain,
++                            Some(ptr_fn_f),
++                            Some(leaf_b2),
++                            vec![Operand::IdRef(shared_p1), Operand::IdRef(b.u1)],
++                        ),
++                        Instruction::new(
++                            Op::Store,
++                            None,
++                            None,
++                            vec![Operand::IdRef(leaf_b2), Operand::IdRef(b.f1)],
++                        ),
++                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(bm)]),
++                    ],
++                },
++                Block {
++                    label: Some(Instruction::new(Op::Label, None, Some(bm), vec![])),
++                    instructions: vec![Instruction::new(Op::Return, None, None, vec![])],
++                },
++            ],
++            end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
++        };
++        let helper = Function {
++            def: Some(Instruction::new(
++                Op::Function,
++                Some(b.void_ty),
++                Some(helper_fn),
++                vec![
++                    Operand::FunctionControl(FunctionControl::NONE),
++                    Operand::IdRef(b.fn_void_ty),
++                ],
++            )),
++            parameters: vec![],
++            blocks: vec![Block {
++                label: Some(Instruction::new(Op::Label, None, Some(helper_entry), vec![])),
++                instructions: vec![
++                    // Whole-array OpLoad in second function must reject flattening priv_cross_fn.
++                    Instruction::new(
++                        Op::Load,
++                        Some(outer),
++                        Some(whole_load),
++                        vec![Operand::IdRef(priv_cross_fn)],
++                    ),
++                    Instruction::new(Op::Return, None, None, vec![]),
++                ],
++            }],
++            end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
++        };
++        b.module.functions.extend([main_fn, helper]);
++
++        let out = run_pass(b.module);
++        validate_if_available(&out, "shared_cross_block_and_cross_fn_reject");
++
++        let main_insts: Vec<&Instruction> = out.functions[0]
++            .blocks
++            .iter()
++            .flat_map(|blk| blk.instructions.iter())
++            .collect();
++        // 1. Shared cross-block intermediate shared_p1 removed; both leaves rewritten directly off fn_arr.
++        assert!(!main_insts.iter().any(|i| i.result_id == Some(shared_p1)));
++        let l1 = main_insts
++            .iter()
++            .find(|i| i.result_id == Some(leaf_b1))
++            .expect("leaf_b1");
++        let l2 = main_insts
++            .iter()
++            .find(|i| i.result_id == Some(leaf_b2))
++            .expect("leaf_b2");
++        assert_eq!(l1.operands.len(), 2);
++        assert_eq!(l1.operands[0], Operand::IdRef(fn_arr));
++        assert_eq!(l2.operands.len(), 2);
++        assert_eq!(l2.operands[0], Operand::IdRef(fn_arr));
++
++        // 2. Cross-function Private array untouched in main() because helper_fn() does whole-array load.
++        let ca = main_insts
++            .iter()
++            .find(|i| i.result_id == Some(cross_ac))
++            .expect("cross_ac");
++        assert_eq!(ca.operands.len(), 3, "priv_cross_fn must remain 2D");
++
++        // 3. OpConstantComposite-initialized Private array untouched.
++        let cmp = main_insts
++            .iter()
++            .find(|i| i.result_id == Some(comp_ac))
++            .expect("comp_ac");
++        assert_eq!(cmp.operands.len(), 3, "priv_comp_var must remain 2D");
++    }
++}
+diff --git a/src/passes/mod.rs b/src/passes/mod.rs
+index 5cf8b9d..0bb0b6b 100644
+--- a/src/passes/mod.rs
++++ b/src/passes/mod.rs
+@@ -890,6 +890,7 @@ mod air_calls;
+ mod cfg_repair;
+ mod emitted_inline;
+ mod finalize;
++mod flatten_local_array;
+ mod if_conversion;
+ #[cfg(test)]
+ mod lowering_regression_tests;
+@@ -1659,6 +1660,10 @@ pub(crate) fn transform_with_options_and_sidecar(
+     // 2j) collapse small side-effect-free structured selection diamonds into branchless OpSelect
+     //     chains before finalize attaches NoContraction / capability closure.
+     if_conversion::if_convert_pure_diamonds(&mut ctx);
++    // 2k) flatten multi-dimensional Function/Private OpTypeArray variables into 1D row-major
++    //     arrays with 32-bit linearized indices so downstream Vulkan shader compilers cannot
++    //     miscompute outer-dimension bounds on dynamically indexed nested local arrays.
++    flatten_local_array::flatten_nested_local_arrays(&mut ctx);
+     // 3) finalize: append synthesized globals, drop dead air.* decls, add entry point + exec modes,
+     //    bump the bound.
+     finalize(&mut ctx, entry_idx, &stage)?;
