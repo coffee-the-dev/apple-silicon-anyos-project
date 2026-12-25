@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copy, check, and build the repository-owned PVG QEMU inside Linux/arm64.
+# Copy, assemble, check, and build the PVG QEMU + metal2vulkan stack inside Linux/arm64.
 set -euo pipefail
 
 [[ $(uname -s) == Linux && $(uname -m) == aarch64 ]] || {
@@ -50,10 +50,10 @@ translator=$workdir/metal2vulkan
 
 "$repo/scripts/pvg_vulkan/preflight.sh"
 mkdir -p "$workdir"
-rsync -a --delete --exclude=/target/ --exclude=/vendor/qemu/build/ \
+rsync -a --delete --exclude=/target/ --exclude=/vendor/qemu/ \
     "$repo/vendor/pvg-vulkan/" "$checkout/"
-"$repo/scripts/pvg_vulkan/assemble_qemu_source.sh" "$checkout/vendor/qemu"
-rsync -a --delete --exclude=/target/ "$repo/vendor/metal2vulkan/" "$translator/"
+PVG_PROJECT_ROOT="$repo" "$repo/scripts/pvg_vulkan/assemble_qemu_source.sh" "$checkout/vendor/qemu"
+PVG_PROJECT_ROOT="$repo" "$repo/scripts/pvg_vulkan/assemble_metal2vulkan_source.sh" "$translator"
 
 cd "$checkout"
 scripts/qemu-build/qemu-build.sh --target aarch64 --backend vulkan

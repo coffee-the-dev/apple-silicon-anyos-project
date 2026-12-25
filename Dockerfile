@@ -3,8 +3,8 @@
 # build VMs on Talos Linux / DGX Spark (64 KiB host pages, unprivileged KVM).
 #
 # Build:
-#   git submodule update --init --depth 1
-#   docker buildx build --platform linux/arm64 -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.2.3 .
+#   GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1
+#   docker buildx build --platform linux/arm64 -t ghcr.io/coffee-the-dev/macos-qemu-runner:v0.3.1-metal .
 #
 # Contains ZERO Apple proprietary binaries, firmware, or disk images.
 
@@ -47,11 +47,13 @@ COPY patches/ /src/patches/
 COPY scripts/ /src/scripts/
 COPY vendor/ /src/vendor/
 
-# Validate all repository-owned seams, then assemble the complete QEMU tree
-# from vendor/pvg-vulkan + pinned vendor/qemu-upstream + patches/qemu-upstream.
+# Validate all repository seams and submodules, then assemble the complete
+# patched QEMU and metal2vulkan source trees from pinned upstream submodules
+# plus patches/{qemu-upstream,metal2vulkan}/ and vendor/pvg-vulkan/qemu-device/.
 RUN bash /src/scripts/pvg_vulkan/preflight.sh && \
     bash /src/scripts/pvg_vulkan/assemble_qemu_source.sh /src/vendor/pvg-vulkan/vendor/qemu && \
-    rm -rf /src/vendor/qemu-upstream
+    bash /src/scripts/pvg_vulkan/assemble_metal2vulkan_source.sh /src/vendor/metal2vulkan && \
+    rm -rf /src/vendor/qemu-upstream /src/vendor/keycodemapdb /src/vendor/metal2vulkan-upstream
 
 # Build patched qemu-system-aarch64 (KVM + vmapple + pvg-vulkan/vulkan + slirp)
 # plus qemu-img and qemu-nbd tools for CoW overlay creation & cache serving.

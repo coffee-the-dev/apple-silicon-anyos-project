@@ -1,131 +1,110 @@
-# macOS 26 virtual machine on non-Apple ARM
+# macOS 26 / 27 virtual machine on non-Apple ARM64 (QEMU/KVM + Metal-to-Vulkan)
 
-This is an end-to-end QEMU virtual-machine stack for running macOS 26 on an ARM
-Linux host. It covers the hard parts below the desktop—firmware handoff, ARM
-CPU behavior, signed pointers, interrupts, timers, storage, and Apple-specific
-devices—as well as the paravirtual GPU and Vulkan renderer that make the guest
-visible.
+This repository is an end-to-end QEMU/KVM + paravirtual Metal-to-Vulkan stack
+for running **arm64 macOS 26 (Tahoe) and macOS 27** guests on non-Apple ARM64
+Linux hosts—including **64 KiB host-page NVIDIA DGX Spark (GB10) / Talos
+Kubernetes** CI nodes and Google Cloud Axion bare metal.
+
+> **Upstream lineage:** Forked from
+> [`medfa12/apple-silicon-anyos-project`](https://github.com/medfa12/apple-silicon-anyos-project)
+> and built on upstream open-source work by **Anees Iqbal (`steelbrain`)**
+> ([`metal2vulkan`](https://github.com/steelbrain/metal2vulkan),
+> [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu),
+> [`qemu-reims-vgpu`](https://github.com/steelbrain/qemu-reims-vgpu)) and the
+> **QEMU Project** ([`qemu/qemu`](https://github.com/qemu/qemu)). See
+> [Credits & Upstream Attribution](#credits--upstream-attribution) below.
 
 The guest is unchanged: there is no replacement macOS graphics driver and no
-custom kext to install. The project adapts QEMU and KVM to the assumptions made
-by macOS, then runs the built-in macOS paravirtual graphics driver and translates
-its Metal work to Vulkan.
+custom kext to install. The stack adapts QEMU and Linux KVM to XNU's
+assumptions, then runs macOS's built-in `AppleParavirtGPU` driver and translates
+its Metal command streams and AIR shaders to Vulkan (hardware NVIDIA Vulkan ICD
+or Mesa lavapipe).
 
-The current source has rendered the macOS 26 Welcome and Language screens on a
-non-Apple ARM machine, including the lake wallpaper, translucent material,
-animated greeting, globe, localized text, list, and controls. The remaining
-goal is a later Aqua screen or the completed desktop.
+No Apple software is included. You must supply your own licensed macOS image,
+firmware (`AVPBooter.vmapple2.bin`), AUX/NVRAM state, and VM identity files.
 
-> **Tested host:** Google Cloud Axion bare metal,
-> `c4a-highmem-96-metal`, Ubuntu 24.04 arm64. Other ARM64 KVM machines have not
-> been validated. This is research software, not a general macOS VM product.
+## What this fork adds
 
-No Apple software is included. You must provide your own licensed macOS image,
-firmware, and VM identity files.
+Building on `medfa12/apple-silicon-anyos-project` (`59fd73a`), this fork adds:
 
-## What the project had to solve
+- **64 KiB host-page & Talos Kubernetes ARM64 CI runner support**
+  ([`docs/kubernetes-spark-ci.md`](docs/kubernetes-spark-ci.md)):
+  - 64 KiB-aligned `vmapple` RAM/ROM/GICv3 slots and `qemu_real_host_page_size()`
+    dirty-log alignment for NVIDIA DGX Spark (GB10, `7.3.10-talos-64k`).
+  - Automatic PSCI 1.1 capping on Linux 6.13+/7.x hosts, host `CNTFRQ_EL0`
+    propagation + synchronous ADT `timebase-frequency` patching, `KVM_EXIT_ARM_NISV`
+    GICv3 handling, dynamic `bdif` disk sizing, and ascending PCI capability
+    chaining (`x-ascending-capabilities=on`) for **macOS 26.5.2 (`25F84`)** and
+    **macOS 27.2.1 (`26B131`)**.
+  - Containerized multi-stage ARM64 runner (`Dockerfile`, `docker/entrypoint.sh`)
+    compatible with `restricted` Pod Security Admission (UID `10001`, read-only
+    rootfs, P-core `taskset` pinning, NBD/HTTP CoW overlays, `CISEED` ephemeral
+    GitHub Actions runner bootstrap) plus reproducible macOS golden-image scripts
+    (`scripts/golden-image/`).
+- **Hardware NVIDIA Vulkan (Blackwell) & Metal compute acceleration**:
+  - Automatic Vulkan ICD selection (`nvidia_icd.json` with lavapipe fallback),
+    headless PVG Vulkan controls, GPU compute buffer residency/witness cache,
+    off-lock pipeline prewarming, and synchronous dirty-page harvesting.
+  - `metal2vulkan` SPIR-V lowering fixes preserving FP16 denorms / `NoContraction`
+    semantics and promoting small immutable constant arrays to workgroup memory.
+  - Fast ARM64 KVM boot (~30s cold boot to userland) via single-register HVC
+    fast-paths, realistic `CCSIDR_EL1` cache geometry, and parallelized cache
+    fetching.
+- **Un-vendored submodules + clean patch queues**:
+  - Upstream QEMU (`vendor/qemu-upstream`), `keycodemapdb`
+    (`vendor/keycodemapdb`), and `steelbrain/metal2vulkan`
+    (`vendor/metal2vulkan-upstream`) are pinned as shallow Git submodules with
+    auditable patch queues under `patches/` instead of vendoring multi-million-line
+    upstream copies (and fixing the broken Git LFS checkout failure from the
+    original vendored `metal2vulkan` corpus).
 
-The screenshot is the easiest result to recognize, but it is the end of a much
-longer boot chain. Before macOS could draw anything, the VM had to make Tahoe's
-kernel and services run correctly on a generic ARM KVM host.
+## What the stack solves
 
-On the CPU and machine side, this repository adds or repairs:
+Before macOS can boot or draw anything on a non-Apple ARM64 KVM host, the
+machine and CPU layer must bridge Apple Silicon assumptions that upstream QEMU
+`vmapple` does not handle:
 
-- the AVPBooter-to-XNU firmware and memory handoff;
-- Apple vendor hypercalls that generic Linux KVM does not normally implement;
-- exact compatibility handling for privileged instructions and debug state
-  expected by XNU but unavailable on the tested host;
-- pointer-authentication key sharing when secondary CPUs start, so signed
-  kernel pointers remain valid across vCPUs;
-- interrupt-controller accesses that KVM cannot decode from Tahoe's instruction
-  form, including safe live access while other vCPUs are running;
-- host timer-frequency adaptation and the Axion PMU setting required to enter
-  KVM successfully;
-- the vmapple storage, NVRAM, AES, PCI, UART, RTC, and other devices needed to
-  reach macOS userland.
+- AVPBooter-to-XNU firmware, DeviceTree (`ADT`), and memory handoff;
+- Apple vendor hypercalls (`0xC1000000..+0x100`) via `KVM_ARM_VM_SMCCC_FILTER`;
+- privileged instruction, debug-exception, and `CCSIDR_EL1` compatibility
+  expected by XNU;
+- pointer-authentication (PAC) key sharing across secondary vCPUs on
+  `PSCI_0_2_FN64_CPU_ON`;
+- `KVM_EXIT_ARM_NISV` emulation for GICv3 accesses KVM cannot decode directly;
+- host timer-frequency adaptation (`CNTFRQ_EL0`) and PMU configuration;
+- `vmapple` storage (`bdif`), NVRAM (`aux`), AES completion IRQ, PCI, UART, and
+  RTC devices.
 
-On the display side, it adds the complete guest-GPU command path: resources,
-queues, Metal shader translation, Vulkan execution, completion signaling, and
-presentation to the QEMU display.
+On the graphics side, because Apple's private `ParavirtualizedGraphics.framework`
+only exists on macOS hosts, the paravirtual GPU stack supplies the host side:
 
-Neither half substitutes for the other. A perfect renderer is useless if XNU
-cannot survive CPU bring-up, and a booting kernel does not produce a usable GUI
-without the missing graphics host.
-
-## What this adds beyond upstream `vmapple`
-
-QEMU's upstream `vmapple` machine is the starting blueprint for a virtual Apple
-Silicon computer. It describes the basic memory map, CPUs, timers, interrupt
-controller, storage, firmware handoff, and the place where a graphics device
-attaches. It is necessary, but it is not a turnkey macOS 26 VM on generic ARM
-Linux.
-
-The machine and KVM changes in this repository bridge CPU and platform
-differences that upstream `vmapple` does not handle. Those changes are what let
-Tahoe pass early firmware, XNU, device matching, and userland. Multi-vCPU
-bring-up is validated on the local nested-KVM development rail; the Axion
-bare-metal profile currently uses one guest CPU because its secondaries stayed
-powered off in the measured runs.
-
-On an Apple host, QEMU's usual `apple-gfx` path asks Apple's private
-`ParavirtualizedGraphics.framework` to perform the graphics work. That
-framework is not present on Linux or Windows, so compiling or booting
-`vmapple` alone cannot give a macOS guest accelerated graphics on non-Apple
-hardware.
-
-For graphics, this repository supplies the other missing host side:
-
-1. a QEMU device that speaks to macOS's existing `AppleParavirtGPU` driver;
-2. resource and command decoding for the guest's graphics queues;
-3. a translator from Metal AIR programs to SPIR-V;
-4. a Vulkan renderer, including render, compute, tile, depth/stencil, texture,
-   synchronization, and presentation paths;
-5. completion stamps and display interrupts so macOS knows work finished;
-6. a QEMU display surface available over VNC.
-
-It does **not** emulate an Apple AGX GPU. It translates the paravirtual command
-stream to a host graphics API. On the tested machine Vulkan runs through Mesa's
-CPU renderer, lavapipe/llvmpipe. That makes the result portable and faithful,
-but it is not hardware acceleration.
-
-## The full stack in plain language
+1. QEMU `pvg-vulkan-mmio` / `pvg-vulkan-pci` devices speaking to macOS's
+   built-in `AppleParavirtGPU` driver;
+2. resource, paging, and command-queue decoding (`vendor/pvg-vulkan/`);
+3. Metal AIR → SPIR-V shader translation (`vendor/metal2vulkan-upstream/` +
+   `patches/metal2vulkan/`);
+4. Vulkan render, compute, tile, depth/stencil, texture, synchronization, and
+   presentation execution (hardware Vulkan ICD or Mesa lavapipe);
+5. completion stamps, display interrupts, and optional QEMU VNC surface.
 
 ```text
-Apple AVPBooter and the user's VM identity
+Apple AVPBooter + user-supplied VM identity
         |
-QEMU vmapple machine + this project's CPU/KVM and device work
+QEMU vmapple + ARM64 KVM/device patches (vendor/qemu-upstream + patches/qemu-upstream)
         |
-Linux KVM on a non-Apple ARM CPU
+Linux KVM on non-Apple ARM64 (DGX Spark 64 KiB / Axion 4 KiB)
         |
-macOS kernel, drivers, launchd, and WindowServer
+macOS 26 / 27 kernel, drivers, launchd, and userland
         |
-macOS applications
+AppleParavirtGPU.kext (built into macOS)
         |
-AppleParavirtGPU.kext (already included in macOS)
+pvg-vulkan QEMU device (vendor/pvg-vulkan/qemu-device)
         |
-virtual device queues exposed by QEMU
+PVG decoder, resource manager & Vulkan engine (vendor/pvg-vulkan/crates)
         |
-this project's decoder and resource manager
+Metal AIR -> SPIR-V translator (vendor/metal2vulkan-upstream + patches/metal2vulkan)
         |
-Metal AIR -> SPIR-V translation
-        |
-Vulkan -> Mesa lavapipe/llvmpipe -> CPU
-        |
-QEMU display surface -> VNC window
-```
-
-The main pieces built from this repository are:
-
-- `vendor/pvg-vulkan/vendor/qemu`: the full QEMU tree, including the vmapple
-  machine, ARM/KVM compatibility work, devices, and display integration;
-- `vendor/pvg-vulkan`: the paravirtual GPU device and command renderer;
-- `vendor/metal2vulkan`: the AIR-to-SPIR-V translator;
-- `scripts/pvg_vulkan`: source checks and snapshot-safe launch/stop scripts.
-
-The final executable is:
-
-```text
-$HOME/pvg-live-src/pvg-vulkan/vendor/qemu/build/qemu-system-aarch64
+Host Vulkan ICD (NVIDIA hardware Vulkan or Mesa lavapipe)
 ```
 
 ## What you must supply
@@ -134,249 +113,159 @@ The repository deliberately excludes all Apple-proprietary inputs:
 
 | Input | What it is | How to obtain it |
 |---|---|---|
-| `AVPBooter.vmapple2.bin` | Apple's arm64 VM booter | Copy it from `/System/Library/Frameworks/Virtualization.framework/Versions/A/Resources/` on an Apple Silicon Mac you control. |
-| `disk.img` | Installed arm64 macOS system disk | Create a macOS VM from a UniversalMac IPSW you are licensed to use, using Apple's Virtualization framework or a tool such as `macosvm`. |
-| `aux.img` | AUX/NVRAM state paired with that VM | Keep the AUX/NVRAM file produced with the same VM. Do not mix it with another disk. |
-| `config.json` | VM identity containing the ECID | Keep the configuration produced with the VM. You may instead pass the numeric ECID as `MACOS_ECID`. |
+| `AVPBooter.vmapple2.bin` | Apple's arm64 VM booter | Copy from `/System/Library/Frameworks/Virtualization.framework/Versions/A/Resources/` on an Apple Silicon Mac you control. |
+| `disk.img` | Installed arm64 macOS system disk | Create from a UniversalMac IPSW you are licensed to use (see [`scripts/golden-image/README.md`](scripts/golden-image/README.md) or Apple's `Virtualization.framework`). |
+| `aux.img` | Paired 32 MiB raw `HUFA` AUX/NVRAM state | Extracted from the same VM's `VZMacAuxiliaryStorage`. Never mix across disks. |
+| `config.json` | VM identity containing the ECID | Keep with the VM (or pass numeric `MACOS_ECID`). |
 
-The proven run used an already-installed macOS 26 guest whose owner had
-disabled SIP and AMFI. Those are owner-controlled guest security settings; this
-repository does not change them for you. Do not publish or redistribute any of
-the four inputs above.
+Do not publish or redistribute any Apple firmware, disk images, or VM identity
+files.
 
-Put the files on the Linux host:
+## Clone & Initialize Submodules
+
+Clone the repository and fetch the three pinned shallow upstream submodules
+(`GIT_LFS_SKIP_SMUDGE=1` avoids downloading ~542 MiB of unused offline
+`metal2vulkan` validation corpus ledgers):
 
 ```bash
-mkdir -p "$HOME/anyos-artifacts"
-cp /your/path/AVPBooter.vmapple2.bin "$HOME/anyos-artifacts/"
-cp /your/path/disk.img "$HOME/anyos-artifacts/"
-cp /your/path/aux.img "$HOME/anyos-artifacts/"
-cp /your/path/config.json "$HOME/anyos-artifacts/"
-chmod 0444 "$HOME/anyos-artifacts/"{AVPBooter.vmapple2.bin,disk.img,aux.img,config.json}
+git clone https://github.com/coffee-the-dev/apple-silicon-anyos-project.git
+cd apple-silicon-anyos-project
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1
 ```
-
-Read-only bases are mandatory. The launcher also uses QEMU's `-snapshot`, so a
-failed experiment cannot modify the golden disk or AUX image.
-
-## Host requirements
-
-- ARM64 Linux with working KVM (`/dev/kvm` readable and writable);
-- Ubuntu 24.04 for the tested package set;
-- at least 6 GiB of free 2 MiB hugepages for the guest;
-- enough ordinary RAM and storage to build QEMU and Rust dependencies;
-- Vulkan loader plus Mesa lavapipe;
-- Rust stable, LLVM, SPIR-V Tools, Ninja, a C compiler, and QEMU build
-  dependencies.
-
-The tested Axion host has 96 CPU cores, but the fastest measured setup used one
-macOS vCPU and two llvmpipe threads. A request for 48 renderer threads was
-capped at 32 actual workers and was slower; extra guest CPUs remained powered
-off on this host. More CPU cores do not become GPU execution units.
 
 ## Build
 
-Clone the repository and initialize the pinned upstream QEMU submodule
-(`vendor/qemu-upstream`, used to supply upstream `target/` and `core.{c,h}`
-files overlaid with `patches/qemu-upstream/` into the build workdir):
+### Option A: Containerized ARM64 CI Runner (DGX Spark / Talos Kubernetes)
+
+See [`docs/kubernetes-spark-ci.md`](docs/kubernetes-spark-ci.md) for the full
+DGX Spark (64 KiB) / Talos Kubernetes deployment guide. To build the ARM64
+runner image locally:
 
 ```bash
-git clone https://github.com/medfa12/apple-silicon-anyos-project.git
-cd apple-silicon-anyos-project
-git submodule update --init --depth 1
+docker buildx build --platform linux/arm64 \
+  -t ghcr.io/coffee-the-dev/macos-qemu-runner:local .
 ```
 
-Install the tested Ubuntu packages:
+The `Dockerfile` validates all submodules (`scripts/pvg_vulkan/preflight.sh`),
+assembles patched QEMU (`scripts/pvg_vulkan/assemble_qemu_source.sh`) and
+`metal2vulkan` (`scripts/pvg_vulkan/assemble_metal2vulkan_source.sh`) trees,
+compiles `qemu-system-aarch64`, `qemu-img`, and `qemu-nbd` with the Vulkan
+backend, and verifies 64 KiB ELF `LOAD` segment alignment.
+
+### Option B: Bare-Metal ARM64 Ubuntu 24.04 Host
+
+Install host dependencies:
 
 ```bash
 bash scripts/setup-ubuntu-arm64.sh
 ```
 
-If the script adds you to the `kvm` group, log out and back in once. Confirm
-that KVM and Vulkan are available:
+Verify KVM and Vulkan access (log out and back in if added to the `kvm` group):
 
 ```bash
 test -r /dev/kvm && test -w /dev/kvm && echo "KVM ready"
 vulkaninfo --summary
 ```
 
-Build the translator, device, and QEMU:
+Assemble and build the translator, PVG device staticlib, and QEMU into
+`$HOME/pvg-live-src`:
 
 ```bash
 bash scripts/build-linux-arm64.sh
 ```
 
-The build script first checks that every repository-owned source seam and the
-`vendor/qemu-upstream` submodule are present, copies a clean source tree to
-`$HOME/pvg-live-src`, overlays the missing upstream `target/` and `core.{c,h}`
-files plus `patches/qemu-upstream/*.patch` via
-`scripts/pvg_vulkan/assemble_qemu_source.sh`, then builds QEMU with the Vulkan
-backend. It does not download Apple software. The public build disables QEMU's
-GnuTLS feature because this release deliberately omits QEMU's bundled TLS
-private-key test fixtures; the proven display is loopback-only VNC and does not
-use QEMU TLS.
+The final executable is written to:
 
-## Run
+```text
+$HOME/pvg-live-src/pvg-vulkan/vendor/qemu/build/qemu-system-aarch64
+```
 
-The convenience wrapper uses the only profile validated on Axion:
+## Run (Bare-Metal Snapshot Profile)
+
+Stage your read-only artifacts:
+
+```bash
+mkdir -p "$HOME/anyos-artifacts"
+cp /your/path/{AVPBooter.vmapple2.bin,disk.img,aux.img,config.json} "$HOME/anyos-artifacts/"
+chmod 0444 "$HOME/anyos-artifacts/"{AVPBooter.vmapple2.bin,disk.img,aux.img,config.json}
+```
+
+Launch using the snapshot-only wrapper (defaults: 6 GiB hugepage RAM, 1 vCPU,
+`-cpu host,pmu=off`, loopback VNC on `127.0.0.1:5900`):
 
 ```bash
 bash scripts/run-linux-arm64.sh
 ```
 
-Its defaults are:
-
-- artifacts in `$HOME/anyos-artifacts`;
-- 6 GiB guest RAM backed by an exact hugepage pool;
-- one macOS vCPU;
-- two lavapipe threads;
-- `-cpu host,pmu=off`, required by the tested Axion KVM host;
-- no guest network;
-- QEMU VNC bound to `127.0.0.1:5900`;
-- snapshot-only disk and AUX access.
-
-The command prints a run directory such as:
-
-```text
-$HOME/pvg-live-runs/20260817-165226
-```
-
-On a Linux desktop, open the live guest locally:
-
-```bash
-xtigervncviewer 127.0.0.1:5900
-```
-
-For a headless host, use a secured desktop on that host and run the VNC viewer
-inside it. Do not expose port 5900 to the public Internet.
-
-The first 1440×1080 surface appeared at about 52 seconds in the final Axion
-run. The wallpaper appeared around 233 seconds and the complete Language panel
-around 320 seconds. A black window during early boot is normal; logs alone do
-not count as a rendered result.
-
-### Stop safely
-
-Use the exact run directory printed by the launcher:
-
-```bash
-MACOS_DISK="$HOME/anyos-artifacts/disk.img" \
-MACOS_AUX="$HOME/anyos-artifacts/aux.img" \
-bash scripts/pvg_vulkan/stop_nested_kvm.sh \
-  "$HOME/pvg-live-runs/YYYYMMDD-HHMMSS"
-```
-
-The stop script asks QEMU to exit, then verifies that the disk and AUX size,
-modification time, and inode are unchanged.
-
-## Useful overrides
-
-Defaults are intentionally conservative. Set overrides on the run command:
+Common overrides:
 
 ```bash
 MACOS_ECID=123456789 \
-MACOS_CPUS=1 \
+MACOS_CPUS=4 \
 PVG_LAVAPIPE_THREADS=2 \
-MACOS_RAM=6G \
-bash scripts/run-linux-arm64.sh
-```
-
-Important paths can also be changed:
-
-```bash
+MACOS_RAM=8G \
 ANYOS_ARTIFACT_ROOT=/data/macos-vm \
 PVG_RUN_ROOT=/data/pvg-runs \
 bash scripts/run-linux-arm64.sh
 ```
 
-## Expected status and limits
+Stop safely and verify read-only disk/AUX integrity:
 
-What is live-proven on non-Apple ARM:
-
-- AVPBooter hands off to XNU under Linux KVM;
-- macOS reaches kernel, driver matching, userland, and Setup Assistant;
-- the virtual CPU, timer, interrupt, storage, NVRAM, and AES paths are sufficient
-  for the tested guest to run;
-- secondary vCPUs can start with valid pointer-authentication state on the
-  validated local nested-KVM rail;
-- the built-in paravirtual GPU driver attaches;
-- real guest render and compute work reaches Vulkan;
-- wallpaper, blur, translucent material, greeting, globe, text, list, and
-  controls render in the QEMU display;
-- the Welcome and Language Setup Assistant screens are interactive;
-- direct VNC display works from the Linux host.
-
-What is not yet claimed:
-
-- a completed Aqua desktop on non-Apple ARM;
-- useful real-time performance;
-- support for ARM hosts other than Google Axion C4A bare metal;
-- support for arbitrary macOS releases or mismatched disk/AUX/firmware sets;
-- AGX hardware emulation or passthrough;
-- Windows ARM/WHPX support in this release.
+```bash
+MACOS_DISK="$HOME/anyos-artifacts/disk.img" \
+MACOS_AUX="$HOME/anyos-artifacts/aux.img" \
+bash scripts/pvg_vulkan/stop_nested_kvm.sh "$HOME/pvg-live-runs/YYYYMMDD-HHMMSS"
+```
 
 ## Troubleshooting
 
-`/dev/kvm` is not writable:
-
-```bash
-sudo usermod -aG kvm "$USER"
-```
-
-Then log out and back in. Do not run the complete VM as root merely to bypass
-group membership.
-
-`KVM_RUN` returns `EINVAL` immediately on Axion:
-
-Use the wrapper's `host,pmu=off` CPU setting. The tested host rejected its PMU
-shape before firmware executed.
-
-Hugepage allocation fails:
-
-Stop other large VMs, confirm `/dev/hugepages` is mounted, and check:
-
-```bash
-grep -E 'HugePages|Hugepagesize' /proc/meminfo
-```
-
-The launcher requests exactly the number of hugepages needed for `MACOS_RAM`.
-
-The display remains black:
-
-- wait through the early boot window;
-- confirm the `serial.log` in the run directory reached the end of iBootStage2;
-- check `pvg-vulkan-fail.log` for `present_content` lines;
-- keep one guest vCPU and two renderer threads on Axion;
-- verify that disk, AUX, AVPBooter, and ECID came from the same VM.
+- **`/dev/kvm` permission denied**: `sudo usermod -aG kvm "$USER"` and re-login.
+- **`KVM_RUN` returns `EINVAL`**: keep `-cpu host,pmu=off` (`VM_KVM_CPU=host,pmu=off`).
+- **Submodule not initialized**: run `GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1` and re-run `bash scripts/pvg_vulkan/preflight.sh`.
+- **Hugepage allocation fails on bare-metal launcher**: check `grep -E 'HugePages|Hugepagesize' /proc/meminfo` (container CI pods on 64 KiB hosts use anonymous RAM instead of hugepages).
+- **Black display**: verify `serial.log` reached `iBootStage2`/userland, check `pvg-vulkan-fail.log`, and ensure `disk.img`, `aux.img`, `AVPBooter.vmapple2.bin`, and `config.json` all belong to the same VM.
 
 ## Repository layout
 
 ```text
-README.md                       this complete public guide
-Dockerfile                      multi-stage ARM64 container for K8s/Spark CI runners
-docker/entrypoint.sh            restricted-PSA P-core-pinned QEMU/KVM CI entrypoint
-docs/kubernetes-spark-ci.md     DGX Spark (64 KiB) + Talos Kubernetes CI runner guide
-patches/qemu-upstream/          unified patches applied over vendor/qemu-upstream
-scripts/golden-image/           reproducible macOS 26.5.2 / 27.2.1 VM builder scripts
-scripts/setup-ubuntu-arm64.sh   tested Ubuntu dependencies and host setup
-scripts/build-linux-arm64.sh    clean source check and QEMU/Vulkan build
-scripts/run-linux-arm64.sh      measured snapshot-only Axion profile
-scripts/pvg_vulkan/             lower-level assembly, build, launch, and safe-stop tools
-vendor/pvg-vulkan/              device model plus repository-owned QEMU source
-vendor/qemu-upstream/           pinned upstream QEMU submodule (target/ + core.{c,h} base)
-vendor/metal2vulkan/            Metal AIR to SPIR-V translator
+README.md                                this guide
+Dockerfile                               multi-stage ARM64 container for K8s/Spark CI runners
+docker/entrypoint.sh                     restricted-PSA P-core-pinned QEMU/KVM CI entrypoint
+docs/kubernetes-spark-ci.md              DGX Spark (64 KiB) + Talos Kubernetes CI runner guide
+patches/qemu-upstream/                   ordered QEMU patches over vendor/qemu-upstream (b8337166)
+patches/metal2vulkan/                    ordered patches over vendor/metal2vulkan-upstream (1b013834bc)
+scripts/golden-image/                    reproducible macOS 26.5.2 / 27.2.1 VM builder scripts
+scripts/setup-ubuntu-arm64.sh            Ubuntu 24.04 arm64 host dependency setup
+scripts/build-linux-arm64.sh             clean preflight, source assembly, and QEMU/Vulkan build
+scripts/run-linux-arm64.sh               snapshot-only bare-metal launch profile
+scripts/pvg_vulkan/                      preflight, QEMU/metal2vulkan assembly, launch & stop tools
+vendor/pvg-vulkan/                       PVG/Vulkan Rust workspace + QEMU device overlay (qemu-device/)
+vendor/qemu-upstream/                    git submodule -> qemu/qemu @ b8337166 (shallow)
+vendor/keycodemapdb/                     git submodule -> qemu-project/keycodemapdb @ f5772a62 (shallow)
+vendor/metal2vulkan-upstream/            git submodule -> steelbrain/metal2vulkan @ 1b013834bc (shallow)
 ```
 
-Private research notes, captures, Apple-derived binaries, guest images, and
-machine credentials are intentionally absent from the public repository.
+## Credits & Upstream Attribution
+
+This project stands on the work of the following upstream projects and authors:
+
+| Project | Author / Maintainer | Upstream Repository | Role in This Stack | License |
+|---|---|---|---|---|
+| **apple-silicon-anyos-project** | `medfa12` (`apple-silicon-anyos`) | [`medfa12/apple-silicon-anyos-project`](https://github.com/medfa12/apple-silicon-anyos-project) | Direct upstream base (`59fd73a`): ARM64 Linux KVM `vmapple` bring-up, AES/GICv3/debug-exception boot fixes, and integrated non-Apple ARM renderer stack. | `GPL-2.0` |
+| **metal2vulkan** | Anees Iqbal (`steelbrain`) | [`steelbrain/metal2vulkan`](https://github.com/steelbrain/metal2vulkan) | Metal AIR / LLVM IR → Vulkan SPIR-V translator (pinned submodule at `1b013834bc` + `patches/metal2vulkan/`). | `LGPL-3.0-or-later` (upstream dual `GPL-2.0-or-later OR LGPL-3.0-or-later`) |
+| **reims-vgpu** | Anees Iqbal (`steelbrain`) | [`steelbrain/reims-vgpu`](https://github.com/steelbrain/reims-vgpu) | Original upstream architecture and Rust PVG/Vulkan implementation from which `vendor/pvg-vulkan/` (`crates/pvg-vulkan{,-paging,-wire,-efi}`) was derived and adapted. | `GPL-2.0-or-later OR LGPL-3.0-or-later` |
+| **qemu-reims-vgpu** | Anees Iqbal (`steelbrain`) | [`steelbrain/qemu-reims-vgpu`](https://github.com/steelbrain/qemu-reims-vgpu) | Original QEMU `vmapple` HVF & PVG device integration (`pvg-vulkan-{mmio,pci,dirty,shim}`) carried in `vendor/pvg-vulkan/qemu-device/` and `patches/qemu-upstream/`. | `GPL-2.0-or-later` |
+| **QEMU** (`vmapple` & `keycodemapdb`) | QEMU Project & `vmapple` contributors | [`qemu/qemu`](https://github.com/qemu/qemu), [`qemu-project/keycodemapdb`](https://gitlab.com/qemu-project/keycodemapdb) | Core ARM64 hypervisor, `vmapple` machine blueprint, and keymap generator (pinned submodules at `b8337166` and `f5772a62`). | `GPL-2.0` (`keycodemapdb`: `BSD-2-Clause` / `GPL-2.0-or-later`) |
 
 ## License and independence
 
-Each source component retains its own license. The QEMU tree is distributed
-under QEMU's GPL terms; the paravirtual graphics device is LGPL-3.0-or-later;
-the translator retains the license in `vendor/metal2vulkan/LICENSE`. See the
-license files beside each component.
+Each component retains its own license:
+
+- Repository root & QEMU patches: **GNU GPL v2.0** (`LICENSE`, `vendor/qemu-upstream/COPYING`).
+- `vendor/pvg-vulkan/`: **GPL-2.0-or-later / LGPL-3.0-or-later** (`vendor/pvg-vulkan/LICENSE` and per-crate `Cargo.toml` manifests), derived from `steelbrain/reims-vgpu`.
+- `vendor/metal2vulkan-upstream/` + `patches/metal2vulkan/`: **LGPL-3.0-or-later** (`vendor/metal2vulkan-upstream/LICENSE`, upstream `steelbrain/metal2vulkan`).
 
 This is an independent clean-room interoperability project. It is not
-affiliated with, sponsored by, or endorsed by Apple or the QEMU project. macOS,
-Metal, Apple Silicon, and related names are trademarks of their respective
-owners.
+affiliated with, sponsored by, or endorsed by Apple, NVIDIA, or the QEMU
+project. macOS, Metal, Apple Silicon, and related names are trademarks of their
+respective owners.
