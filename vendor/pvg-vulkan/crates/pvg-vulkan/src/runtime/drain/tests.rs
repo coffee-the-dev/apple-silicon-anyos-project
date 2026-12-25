@@ -1017,6 +1017,79 @@ fn free_fifo_clears_translation_scheduler_state() {
     assert_eq!(state.present_translation_hold_mask & bit, 0);
 }
 
+/// If the guest GPU watchdog aborts a translation-deferred EXEC packet in-place
+/// by patching its ring opcode to `CHILD_OP_NOP` (0x1e), completing that head
+/// packet must clear `translation_deferred_mask` so sibling channels and the
+/// root FIFO resume instead of deadlocking forever on unmet cross-channel
+/// stamp waits.
+#[test]
+fn completed_nop_clears_stale_translation_deferred_bit_and_unblocks_siblings() {
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let mut host = FakeHost::new();
+    let page_size = state.page_size() as usize;
+    let producer_ch = 1u32;
+    let sibling_ch = 2u32;
+    let producer_bit = 1u32 << producer_ch;
+    let sibling_bit = 1u32 << sibling_ch;
+    let root_pfn = 0x10u32;
+    let stamp_pfn = 0x40u32;
+    let prod_list_pfn = 0x20u32;
+    let prod_ring_pfn = 0x30u32;
+    let sib_list_pfn = 0x21u32;
+    let sib_ring_pfn = 0x31u32;
+    for pfn in [
+        root_pfn,
+        stamp_pfn,
+        prod_list_pfn,
+        prod_ring_pfn,
+        sib_list_pfn,
+        sib_ring_pfn,
+    ] {
+        host.map_range(state.pfn_gpa(pfn), page_size, 0);
+    }
+
+    // Producer channel head packet patched in-place by guest watchdog to NOP
+    // (preserving non-empty payload bytes from the aborted ExecIndirect3).
+    let nop_pkt = packet_bytes(CHILD_OP_NOP, 0x300, &[0u8; 16]);
+    host.write_gpa(state.pfn_gpa(prod_ring_pfn), &nop_pkt)
+        .unwrap();
+    host.put_u32(state.pfn_gpa(prod_list_pfn), prod_ring_pfn);
+    let prod_regs = state.pfn_gpa(root_pfn) + child_reg_block_offset(producer_ch).unwrap();
+    host.put_u32(prod_regs + CHILD_REG_HEAD, 0);
+    host.put_u32(prod_regs + CHILD_REG_TAIL, nop_pkt.len() as u32);
+    host.put_u32(prod_regs + CHILD_REG_STAMP_INDEX, 1);
+    host.put_u32(prod_regs + CHILD_REG_BASE_PFN, prod_list_pfn);
+
+    // Sibling channel has a pending NOP whose stamp 0x400 unblocks downstream work.
+    let sib_pkt = packet_bytes(CHILD_OP_NOP, 0x400, &[]);
+    host.write_gpa(state.pfn_gpa(sib_ring_pfn), &sib_pkt)
+        .unwrap();
+    host.put_u32(state.pfn_gpa(sib_list_pfn), sib_ring_pfn);
+    let sib_regs = state.pfn_gpa(root_pfn) + child_reg_block_offset(sibling_ch).unwrap();
+    host.put_u32(sib_regs + CHILD_REG_HEAD, 0);
+    host.put_u32(sib_regs + CHILD_REG_TAIL, sib_pkt.len() as u32);
+    host.put_u32(sib_regs + CHILD_REG_STAMP_INDEX, 2);
+    host.put_u32(sib_regs + CHILD_REG_BASE_PFN, sib_list_pfn);
+
+    state.gfx.root_page = root_pfn;
+    state.gfx.fifo_base_page = stamp_pfn;
+    state.active_child_mask = producer_bit | sibling_bit;
+    state.pending.child_mask = sibling_bit;
+    state.translation_deferred_mask = producer_bit;
+
+    drain_pending(&mut state, &mut host);
+
+    assert_eq!(
+        state.translation_deferred_mask, 0,
+        "completing the patched head packet must clear the channel's deferred bit"
+    );
+    assert_eq!(state.translation_order_hold_mask, 0);
+    assert_eq!(host.get_u32(prod_regs + CHILD_REG_HEAD), nop_pkt.len() as u32);
+    assert_eq!(host.get_u32(state.pfn_gpa(stamp_pfn) + 4), 0x300);
+    assert_eq!(host.get_u32(sib_regs + CHILD_REG_HEAD), sib_pkt.len() as u32);
+    assert_eq!(host.get_u32(state.pfn_gpa(stamp_pfn) + 8), 0x400);
+}
+
 /// First Composite present takes the leave-BAR1 boundary.
 #[test]
 fn composite_present_sets_frame_flush_boundary() {
