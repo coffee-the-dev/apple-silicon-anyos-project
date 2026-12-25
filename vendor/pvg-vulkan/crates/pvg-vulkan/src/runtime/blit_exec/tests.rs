@@ -2553,3 +2553,284 @@ fn a_copy_refuses_a_view_chain_the_sample_arm_also_refuses() {
         "the copy arm followed a chain the sample arm refused"
     );
 }
+
+#[cfg(feature = "backend-vulkan")]
+fn install_private_buffer(
+    host: &mut FakeHost,
+    state: &mut DeviceState,
+    obj_ref: u32,
+    handle: u32,
+    size: u64,
+) {
+    assert!(state.set_object_list(1, 0, 16));
+    let mut desc = vec![0u8; LINEAR_DESC_MIN_LEN];
+    st64(&mut desc[LINEAR_DESC_SIZE..], size);
+    // Byte +0xC bit 0 (`flags & 1`) marks `MTLStorageModePrivate`.
+    st64(&mut desc[LINEAR_DESC_HANDLE..], (handle as u64) | (1u64 << 32));
+    let desc_gva = 0x100u64 + (obj_ref as u64) * 0x20;
+    write_task_gva_arm64e(host, &state.tasks[1], desc_gva, &desc);
+    write_list_entry(
+        host,
+        state,
+        obj_ref,
+        OBJECT_TYPE_BUFFER as u32,
+        LINEAR_DESC_MIN_LEN as u32,
+        desc_gva,
+    );
+    let e = objects::lookup_list_entry(state, host, 1, obj_ref).expect("entry");
+    assert_eq!(e.object_type, OBJECT_TYPE_BUFFER);
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn private_buffer_pre_enroll_fill_and_pattern4_arm_gather_from_guest() {
+    use crate::backend::vulkan::engine::{GuestRunSource, PrivateBufferInit};
+    use crate::runtime::compute_buffer_witness::ObservePrivateParams;
+    use std::sync::Arc;
+
+    let (mut host, mut state) = blit_device();
+    // Private buffer ref=1 at page 2 (gva 0x8000, size 256), ref=2 at page 3 (gva 0xc000, size 256).
+    install_private_buffer(&mut host, &mut state, 1, 2, 256);
+    install_private_buffer(&mut host, &mut state, 2, 3, 256);
+
+    // 1. Pre-enroll byte fill on Private ref=1.
+    let mut fill = Command::default();
+    fill.kind = Kind::FillBuffer;
+    fill.buffer = 1;
+    fill.range_location = 16;
+    fill.range_length = 64;
+    fill.fill_value = 0x5A;
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &fill), BlitStatus::Ok);
+
+    let mut check = [0u8; 64];
+    gva_mem::read_task_gva_by_id(
+        &host,
+        &state.tasks,
+        1,
+        (2u64 << RESOURCE_PAGE_SHIFT) + 16,
+        &mut check,
+        RESOURCE_PAGE_SHIFT,
+    )
+    .expect("read filled");
+    assert_eq!(check, [0x5A; 64]);
+
+    // 2. Pre-enroll pattern4 fill on Private ref=2.
+    let mut fill4 = Command::default();
+    fill4.kind = Kind::FillBufferPattern4;
+    fill4.buffer = 2;
+    fill4.range_location = 8;
+    fill4.range_length = 16;
+    fill4.fill_pattern = 0x1122_3344;
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &fill4), BlitStatus::Ok);
+
+    // Next compute enrollment for BOTH buffers MUST choose `GatherFromGuest`
+    // (preserving the pre-enroll blit bytes) instead of `ZeroFill`!
+    let dummy_runs = Arc::new(vec![crate::backend::vulkan::engine::GuestRun {
+        host_ptr: 0x1000,
+        len: 256,
+    }]);
+    let src = GuestRunSource {
+        runs: dummy_runs,
+        total_len: 256,
+        row_length_texels: 0,
+        pages: None,
+    };
+    let gpas = Arc::new(vec![2u64 << RESOURCE_PAGE_SHIFT]);
+    let o1 = state
+        .compute_buffer_witness
+        .observe_private_buffer(ObservePrivateParams {
+            task_id: 1,
+            buffer_ref: 1,
+            base_gva: 2u64 << RESOURCE_PAGE_SHIFT,
+            alloc_size: 256,
+            page_shift: RESOURCE_PAGE_SHIFT,
+            gpas: &gpas,
+            source: &src,
+            segment_id: 1,
+            pinned: &[],
+        })
+        .expect("enroll ref 1");
+    assert_eq!(o1.private_init, Some(PrivateBufferInit::GatherFromGuest));
+
+    let gpas2 = Arc::new(vec![3u64 << RESOURCE_PAGE_SHIFT]);
+    let o2 = state
+        .compute_buffer_witness
+        .observe_private_buffer(ObservePrivateParams {
+            task_id: 1,
+            buffer_ref: 2,
+            base_gva: 3u64 << RESOURCE_PAGE_SHIFT,
+            alloc_size: 256,
+            page_shift: RESOURCE_PAGE_SHIFT,
+            gpas: &gpas2,
+            source: &src,
+            segment_id: 1,
+            pinned: &[],
+        })
+        .expect("enroll ref 2");
+    assert_eq!(o2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn private_buffer_copy_shared_to_private_private_to_private_and_private_to_shared() {
+    use crate::backend::vulkan::engine::{GuestRunSource, PrivateBufferInit};
+    use crate::runtime::compute_buffer_witness::ObservePrivateParams;
+    use std::sync::Arc;
+
+    let (mut host, mut state) = blit_device();
+    // ref=1 Shared (page 2), ref=2 Private A (page 3), ref=3 Private B (page 4), ref=4 Shared Out (page 5).
+    install_buffer(&mut host, &mut state, 1, 2, 256);
+    install_private_buffer(&mut host, &mut state, 2, 3, 256);
+    install_private_buffer(&mut host, &mut state, 3, 4, 256);
+    install_buffer(&mut host, &mut state, 4, 5, 256);
+
+    let payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+    write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        (2u64 << RESOURCE_PAGE_SHIFT) + 32,
+        &payload,
+    );
+
+    // 1. Shared -> Private A (at dst offset 16).
+    let mut c1 = copy_cmd(CopyKind::BufferToBuffer, 1, 2);
+    c1.source_offset = 32;
+    c1.destination_offset = 16;
+    c1.size = 64;
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &c1), BlitStatus::Ok);
+
+    // 2. Private A -> Private B (at dst offset 48).
+    let mut c2 = copy_cmd(CopyKind::BufferToBuffer, 2, 3);
+    c2.source_offset = 16;
+    c2.destination_offset = 48;
+    c2.size = 64;
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &c2), BlitStatus::Ok);
+
+    // 3. Private B -> Shared Out (at dst offset 8).
+    let mut c3 = copy_cmd(CopyKind::BufferToBuffer, 3, 4);
+    c3.source_offset = 48;
+    c3.destination_offset = 8;
+    c3.size = 64;
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &c3), BlitStatus::Ok);
+
+    let mut readback = vec![0u8; 64];
+    gva_mem::read_task_gva_by_id(
+        &host,
+        &state.tasks,
+        1,
+        (5u64 << RESOURCE_PAGE_SHIFT) + 8,
+        &mut readback,
+        RESOURCE_PAGE_SHIFT,
+    )
+    .expect("readback shared out");
+    assert_eq!(readback, payload);
+
+    // Both Private A and Private B received guest-RAM writes before compute enrollment,
+    // so both MUST enroll with `GatherFromGuest` (not `ZeroFill`).
+    let dummy_runs = Arc::new(vec![crate::backend::vulkan::engine::GuestRun {
+        host_ptr: 0x1000,
+        len: 256,
+    }]);
+    let src = GuestRunSource {
+        runs: dummy_runs,
+        total_len: 256,
+        row_length_texels: 0,
+        pages: None,
+    };
+    for (buf_ref, page) in [(2u32, 3u64), (3u32, 4u64)] {
+        let gpas = Arc::new(vec![page << RESOURCE_PAGE_SHIFT]);
+        let outcome = state
+            .compute_buffer_witness
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: buf_ref,
+                base_gva: page << RESOURCE_PAGE_SHIFT,
+                alloc_size: 256,
+                page_shift: RESOURCE_PAGE_SHIFT,
+                gpas: &gpas,
+                source: &src,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll private");
+        assert_eq!(
+            outcome.private_init,
+            Some(PrivateBufferInit::GatherFromGuest),
+            "private ref {buf_ref} written via blit must gather from guest on enroll"
+        );
+    }
+}
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn private_buffer_texture_to_buffer_demotes_resident_and_arms_gather_from_guest() {
+    use crate::backend::vulkan::engine::{GuestRunSource, PrivateBufferInit};
+    use crate::runtime::compute_buffer_witness::ObservePrivateParams;
+    use std::sync::Arc;
+
+    let (mut host, mut state) = blit_device();
+    // Private buffer ref=1 at page 2 (gva 0x8000, size 256), type-11 texture ref=3.
+    install_private_buffer(&mut host, &mut state, 1, 2, 256);
+    install_type11(&mut host, &mut state, 3, 9, 0x20);
+
+    // Enroll and mark Private ref=1 populated (simulating a prior compute dispatch).
+    let dummy_runs = Arc::new(vec![crate::backend::vulkan::engine::GuestRun {
+        host_ptr: 0x1000,
+        len: 256,
+    }]);
+    let src = GuestRunSource {
+        runs: dummy_runs,
+        total_len: 256,
+        row_length_texels: 0,
+        pages: None,
+    };
+    let gpas = Arc::new(vec![2u64 << RESOURCE_PAGE_SHIFT]);
+    let o1 = state
+        .compute_buffer_witness
+        .observe_private_buffer(ObservePrivateParams {
+            task_id: 1,
+            buffer_ref: 1,
+            base_gva: 2u64 << RESOURCE_PAGE_SHIFT,
+            alloc_size: 256,
+            page_shift: RESOURCE_PAGE_SHIFT,
+            gpas: &gpas,
+            source: &src,
+            segment_id: 1,
+            pinned: &[],
+        })
+        .expect("enroll");
+    state.compute_buffer_witness.note_private_populated(o1.resident_id);
+    assert!(state.compute_buffer_witness.has_private_entries());
+
+    // Copy texture -> Private buffer: must demote Private resident to guest RAM
+    // and arm `GatherFromGuest` for the next compute enrollment.
+    let mut cmd = copy_cmd(CopyKind::TextureToBuffer, 3, 1);
+    cmd.destination_offset = 0;
+    cmd.destination_bytes_per_row = 8;
+    cmd.source_size = Size {
+        width: 2,
+        height: 1,
+        depth: 1,
+    };
+    assert_eq!(execute_blit(&mut state, &mut host, 1, &cmd), BlitStatus::Ok);
+    assert!(
+        !state.compute_buffer_witness.has_private_entries(),
+        "texture-to-buffer write must demote live Private resident"
+    );
+
+    let o2 = state
+        .compute_buffer_witness
+        .observe_private_buffer(ObservePrivateParams {
+            task_id: 1,
+            buffer_ref: 1,
+            base_gva: 2u64 << RESOURCE_PAGE_SHIFT,
+            alloc_size: 256,
+            page_shift: RESOURCE_PAGE_SHIFT,
+            gpas: &gpas,
+            source: &src,
+            segment_id: 2,
+            pinned: &[],
+        })
+        .expect("re-enroll after t2b");
+    assert_eq!(o2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+}

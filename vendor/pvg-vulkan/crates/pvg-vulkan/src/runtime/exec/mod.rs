@@ -1512,6 +1512,14 @@ fn answer_compute_pipeline_info<M: HostMemory + HostOps>(
         crate::runtime::drain::note_store_route("compute_pipeline_info_offset_past_buffer");
         return;
     }
+    compute_exec::demote_live_private_buffers_to_guest(
+        state,
+        task_id,
+        reply_buffer_ref,
+        base,
+        size,
+        true,
+    );
     if crate::runtime::gva_mem::write_task_gva_product_within(
         state,
         host,
@@ -1526,6 +1534,14 @@ fn answer_compute_pipeline_info<M: HostMemory + HostOps>(
         crate::runtime::drain::note_store_route("compute_pipeline_info_write_failed");
         return;
     }
+    compute_exec::note_if_private_buffer_guest_written(
+        state,
+        host,
+        task_id,
+        reply_buffer_ref,
+        base,
+        size,
+    );
     out.pipeline_info_ok = out.pipeline_info_ok.saturating_add(1);
     crate::runtime::drain::note_store_route("compute_pipeline_info_ok");
     crate::observe::off(format!(
@@ -1804,6 +1820,9 @@ fn handle_blit_record<M: HostMemory + HostOps>(
                     }
                 }
             }
+        }
+        BlitKind::Resource if cmd.opcode == wire_blit::OPCODE_SYNCHRONIZE_RESOURCE => {
+            compute_exec::materialize_private_buffers_for_ref(state, task_id, cmd.resource);
         }
         // optimize*/synchronize* are protocol no-ops on the unified-memory path.
         BlitKind::Resource | BlitKind::Image => {}
@@ -3640,6 +3659,14 @@ fn answer_tile_dimensions<M: HostMemory + HostOps>(
             crate::runtime::drain::note_store_route("render_tile_dimensions_offset_past_buffer");
             continue;
         }
+        compute_exec::demote_live_private_buffers_to_guest(
+            state,
+            task_id,
+            query.buffer_ref,
+            base,
+            size,
+            true,
+        );
         if crate::runtime::gva_mem::write_task_gva_product_within(
             state,
             host,
@@ -3654,6 +3681,14 @@ fn answer_tile_dimensions<M: HostMemory + HostOps>(
             crate::runtime::drain::note_store_route("render_tile_dimensions_write_failed");
             continue;
         }
+        compute_exec::note_if_private_buffer_guest_written(
+            state,
+            host,
+            task_id,
+            query.buffer_ref,
+            base,
+            size,
+        );
         out.tile_dimensions_ok = out.tile_dimensions_ok.saturating_add(1);
         crate::runtime::drain::note_store_route("render_tile_dimensions_ok");
     }
@@ -4269,6 +4304,22 @@ fn write_visibility_results<M: HostMemory + HostOps>(
             return;
         }
     };
+    compute_exec::demote_live_private_buffers_to_guest(
+        state,
+        task_id,
+        acc.visibility_buffer_ref,
+        base,
+        size,
+        true,
+    );
+    compute_exec::note_if_private_buffer_guest_written(
+        state,
+        host,
+        task_id,
+        acc.visibility_buffer_ref,
+        base,
+        size,
+    );
     for (&offset, &samples) in counts {
         // Bound each word against the buffer the guest actually allocated. The
         // offset is decoded guest data and the two halves arrive in separate
@@ -4418,7 +4469,7 @@ fn retarget_render_pass_draw(
 /// of the device rather than of the Metal API, and a design that stopped
 /// completing compute before render would break this silently.
 fn execute_indirect_draw<M: HostMemory + HostOps>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     cmd: &render::Command,
@@ -4511,7 +4562,7 @@ fn execute_indirect_draw<M: HostMemory + HostOps>(
 }
 
 fn read_icb_exec_range<M: HostMemory + HostOps>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     buffer_ref: u32,

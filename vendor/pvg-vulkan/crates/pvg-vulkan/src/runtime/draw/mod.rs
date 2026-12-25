@@ -1526,7 +1526,7 @@ fn buffer_refusal_detail(refusal: objects::BufferSpanRefusal, page_shift: u32) -
 /// this is the single owner of the `load_buffer *` reason slugs; the ZC and CPU
 /// binds delegate to it so a failure logs exactly once, not once per attempt.
 fn resolve_buffer_backing<M: HostMemory>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     buffer_ref: u32,
@@ -1535,7 +1535,12 @@ fn resolve_buffer_backing<M: HostMemory>(
         return None;
     }
     match objects::resolve_buffer_span(state, host, task_id, buffer_ref) {
-        Ok((gva, size)) => Some(BufferBacking { gva, size }),
+        Ok((gva, size)) => {
+            crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+                state, task_id, gva, size,
+            );
+            Some(BufferBacking { gva, size })
+        }
         Err(refusal) => {
             crate::observe::fail(format!(
                 "load_buffer fail reason={} task={task_id} ref={buffer_ref} {}",
@@ -1639,7 +1644,7 @@ fn read_buffer_bytes_resolved<M: HostMemory>(
 /// Standalone CPU buffer read for callers without a reflected draw binding.
 #[cfg(feature = "backend-metal")]
 fn load_buffer_bytes<M: HostMemory>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     buffer_ref: u32,
@@ -1690,7 +1695,7 @@ fn buffer_texture_descriptor<M: HostMemory + HostOps>(
 /// the format is unknown, or the span overruns the buffer) — those are real
 /// dropped-draw causes, not speculative "not ready yet" polls.
 fn load_buffer_texture_rgba<M: HostMemory + HostOps>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     texture_ref: u32,
@@ -2017,7 +2022,7 @@ fn index_elem_size(index_type: u32) -> Option<usize> {
 /// Runs on the drain worker (off main core); only reached when `req.indexed` is
 /// set, so it cannot flood a 2D-UI boot.
 fn load_index_bytes_reason<M: HostMemory + HostOps>(
-    state: &DeviceState,
+    state: &mut DeviceState,
     host: &M,
     task_id: u32,
     info: &IndexedDrawInfo,
@@ -2055,6 +2060,9 @@ fn load_index_bytes_reason<M: HostMemory + HostOps>(
     if end > size {
         return Err(R::OutOfBounds);
     }
+    crate::runtime::compute_exec::materialize_private_buffers_overlapping(
+        state, task_id, gva, size,
+    );
     let mut buf = vec![0u8; need];
     gva_mem::read_task_gva_by_id(
         host,

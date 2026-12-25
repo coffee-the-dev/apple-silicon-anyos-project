@@ -1237,8 +1237,21 @@ pub struct ComputeOutput {
     pub images: Vec<Vec<u8>>,
 }
 
+/// Initialization policy for a `MTLStorageModePrivate` resident compute buffer
+/// when its `DEVICE_LOCAL` slot is first allocated (or reloaded after a
+/// cap-pressure eviction spill or guest-RAM blit write).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateBufferInit {
+    /// Fresh private allocation: zero-fill the `DEVICE_LOCAL` slot on GPU
+    /// (`vkCmdFillBuffer(0)`) with zero guest-RAM gather.
+    ZeroFill,
+    /// Reload once from the guest transfer window (after pre-enroll blit or
+    /// cap-pressure eviction spill), then stay purely `DEVICE_LOCAL`.
+    GatherFromGuest,
+}
+
 /// Residency metadata supplied by the runtime's `ComputeBufferWitness` for a
-/// large scattered compute buffer.
+/// large scattered or `MTLStorageModePrivate` compute buffer.
 #[derive(Clone, Debug)]
 pub struct ComputeBufferResidency {
     /// Stable monotonic identity for this resident `DEVICE_LOCAL` buffer slot.
@@ -1261,6 +1274,13 @@ pub struct ComputeBufferResidency {
     /// entire buffer. `Some` only when `vouched == false` and both guest-CPU
     /// and host-write witnesses produced exact bounded dirty page deltas.
     pub patch_runs: Option<std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>>,
+    /// `None` for `MTLStorageModeShared` resident buffers (scattered back to
+    /// guest RAM at segment end / flush); `Some(init)` for
+    /// `MTLStorageModePrivate` buffers kept purely `DEVICE_LOCAL` across
+    /// dispatches and segments (zero gather on `ZeroFill`, zero scatter on
+    /// compute dispatch, spilled to guest backing only on cap eviction or
+    /// explicit materialize).
+    pub private_init: Option<PrivateBufferInit>,
 }
 
 impl PartialEq for ComputeBufferResidency {
@@ -1269,6 +1289,7 @@ impl PartialEq for ComputeBufferResidency {
             && self.generation == other.generation
             && self.base_generation == other.base_generation
             && self.vouched == other.vouched
+            && self.private_init == other.private_init
             && match (&self.patch_runs, &other.patch_runs) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),

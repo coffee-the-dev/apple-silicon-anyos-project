@@ -311,8 +311,24 @@ pub(crate) struct ResidentComputeBuffer {
     /// Last content generation populated or updated in `slot` (`0` = unpopulated).
     pub generation: u64,
     /// Backing guest-RAM runs kept alive so `Arc::ptr_eq` verifies cached plans
-    /// without ABA hazards and deferred flushes can always scatter safely.
-    pub pages: std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>,
+    /// without ABA hazards and deferred flushes / spills can always scatter safely.
+    /// `Some` for all Shared resident entries and for Private entries on hosts
+    /// with guest-RAM import; `None` only for Private entries on hosts without
+    /// `VK_EXT_external_memory_host` (which spill through `runs`).
+    pub pages: Option<std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>>,
+    /// Host-VA backing runs for spilling a Private entry cleanly even on hosts
+    /// without `VK_EXT_external_memory_host`.
+    pub runs: std::sync::Arc<Vec<super::types::GuestRun>>,
+    /// True iff this slot backs a `MTLStorageModePrivate` allocation whose
+    /// authoritative bytes live in `DEVICE_LOCAL` VRAM (never scattered by
+    /// normal segment-end flushes and never silently dropped by idle drain;
+    /// spilled to guest backing only on cap-pressure eviction or explicit
+    /// materialize).
+    pub is_private: bool,
+    /// For `is_private` entries: true iff `slot` may hold bytes not yet mirrored
+    /// in guest RAM (set on `ZeroFill`, writable compute dispatch, or GPU blit
+    /// write; cleared on `GatherFromGuest` or explicit materialize/spill).
+    pub private_dirty_in_device: bool,
     /// Cached full-window gather plan (guest RAM -> `slot`).
     pub gather_plan: Option<CachedScatterPlan>,
     /// Cached full-window scatter plan (`slot` -> guest RAM).
@@ -322,7 +338,7 @@ pub(crate) struct ResidentComputeBuffer {
     pub partial_scatter_plans: PartialScatterPlanCache,
     /// Sorted, non-overlapping byte intervals `[lo, hi)` within `[0, span)`
     /// written on GPU by deferred-scatter dispatches and not yet scattered to
-    /// guest RAM.
+    /// guest RAM (Shared entries only; always empty for `is_private` entries).
     pub dirty_ranges: Vec<(u64, u64)>,
     /// `idle_clock_ms` at last touch, for idle-drain aging.
     pub last_touch_ms: u64,

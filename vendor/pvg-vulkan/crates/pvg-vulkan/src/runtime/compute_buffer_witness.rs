@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use crate::backend::vulkan::engine::GuestRunSource;
+use crate::backend::vulkan::engine::{GuestRunSource, PrivateBufferInit};
 use crate::runtime::guest_ram::GuestRef;
 use crate::runtime::guest_ram_map::GuestWindowRun;
 use crate::runtime::host::HostOps;
@@ -125,6 +125,40 @@ pub struct ObserveParams<'a> {
     pub pinned: &'a [PinnedResident],
 }
 
+/// Maximum tracked non-resident guest-backed Private buffer records before
+/// failing closed to `PrivateBufferInit::GatherFromGuest` on cold enroll.
+const PRIVATE_GUEST_BACKED_CAP: usize = 16_384;
+
+/// Parameters describing a `MTLStorageModePrivate` compute buffer allocation
+/// observed before a dispatch.
+///
+/// Deliberately omits `HostOps`, `HostWrites`, and `harvest_ok`: a Private
+/// buffer cannot be read or written directly by the guest CPU, so observing it
+/// never arms KVM dirty-page tracking, never triggers a dirty harvest, and
+/// never scans `HostWrites`.
+pub struct ObservePrivateParams<'a> {
+    pub task_id: u32,
+    pub buffer_ref: u32,
+    pub base_gva: u64,
+    pub alloc_size: u64,
+    pub page_shift: u32,
+    pub gpas: &'a Arc<Vec<u64>>,
+    pub source: &'a GuestRunSource,
+    pub segment_id: u64,
+    /// Already-observed resident decisions in the current dispatch.
+    pub pinned: &'a [PinnedResident],
+}
+
+/// Metadata for a live `MTLStorageModePrivate` resident compute buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateResidentInfo {
+    pub resident_id: u64,
+    pub task_id: u32,
+    pub buffer_ref: u32,
+    pub base_gva: u64,
+    pub span: u64,
+}
+
 /// Witness decision for a compute buffer window.
 #[derive(Clone, Debug)]
 pub struct ObserveOutcome {
@@ -143,6 +177,9 @@ pub struct ObserveOutcome {
     /// buffer. `Some` only when `vouched == false` and both guest-CPU and
     /// host-write witnesses produced exact bounded dirty page deltas.
     pub patch_runs: Option<Arc<Vec<GuestWindowRun>>>,
+    /// `None` for Shared buffers; `Some(init)` for `MTLStorageModePrivate`
+    /// buffers kept purely `DEVICE_LOCAL`.
+    pub private_init: Option<PrivateBufferInit>,
     /// Byte offset of the observed window's `start_offset` within the matched
     /// resident buffer (`0` for exact match, `> 0` for superset sub-slice hit).
     pub base_delta: u64,
@@ -156,8 +193,19 @@ pub struct ObserveOutcome {
     pub resident_source: GuestRunSource,
     /// Resident IDs evicted by superset replacement or LRU budget pressure.
     pub evicted_ids: Vec<u64>,
+    /// `(resident_id, gpas)` for any populated Private entries included in
+    /// `evicted_ids` so the caller can notify `HostWrites` when spilling them.
+    pub evicted_private_gpas: Vec<(u64, Arc<Vec<u64>>)>,
     /// Guest-write tracking tokens retired by eviction or replacement.
     pub retired_tokens: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrivateGuestBacked {
+    task_id: u32,
+    buffer_ref: u32,
+    start_gva: u64,
+    end_gva: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -171,9 +219,9 @@ struct Entry {
     page_shift: u32,
     gpas: Arc<Vec<u64>>,
     source: GuestRunSource,
-    /// Hypervisor dirty-tracking token over `gpas`, or `0` if unavailable.
+    /// Hypervisor dirty-tracking token over `gpas`, or `0` if unavailable / Private.
     token: u64,
-    /// Last readable `guest_write_gen(token)` observed; `0` until armed.
+    /// Last readable `guest_write_gen(token)` observed; `0` until armed / Private.
     guest_gen: u64,
     /// Last `HostWrites::epoch()` at which this resident copy was known current.
     pages_epoch: u64,
@@ -184,6 +232,18 @@ struct Entry {
     last_segment_id: u64,
     /// LRU touch stamp.
     last_touch: u64,
+    /// True iff this entry tracks a `MTLStorageModePrivate` allocation.
+    is_private: bool,
+    /// Most recent `PrivateBufferInit` issued for this entry (ensures pinned
+    /// multi-binding hits within the same dispatch receive identical residency
+    /// metadata so `group_storage_buffers` coalesces them).
+    private_init: Option<PrivateBufferInit>,
+    /// True once at least one Vulkan compute dispatch has successfully
+    /// populated this Private entry's `DEVICE_LOCAL` slot. Until then,
+    /// `observe_private_buffer` retries `private_init` (never dropping a
+    /// pending `GatherFromGuest` if an earlier dispatch aborted before submit)
+    /// and blit/render lookups treat the buffer as still guest-backed.
+    private_populated: bool,
 }
 
 impl Entry {
@@ -238,10 +298,6 @@ impl Entry {
             return false;
         }
         self.gpas[page_delta..page_end] == w_gpas[..]
-    }
-
-    fn overlaps_offsets(&self, start_offset: u64, end: u64) -> bool {
-        self.start_offset < end && start_offset < self.end
     }
 }
 
@@ -354,6 +410,15 @@ pub struct ComputeBufferWitness {
     budget_bytes: u64,
     max_entries: usize,
     total_bytes: u64,
+    private_entry_count: usize,
+    /// Non-resident `MTLStorageModePrivate` allocations whose guest transfer
+    /// window currently holds authoritative bytes (because of a pre-enroll
+    /// blit, a cap-pressure eviction spill, a non-compute write, or a guest
+    /// `clear_host_valid`). Next compute enrollment gathers from guest RAM once
+    /// instead of zero-filling, then removes the record.
+    private_guest_backed: Vec<PrivateGuestBacked>,
+    /// Fail-closed latch if `private_guest_backed` ever hits `PRIVATE_GUEST_BACKED_CAP`.
+    private_guest_backed_overflow: bool,
     next_resident_id: u64,
     next_generation: u64,
     touch: u64,
@@ -372,6 +437,9 @@ impl ComputeBufferWitness {
             budget_bytes,
             max_entries: max_entries.max(1),
             total_bytes: 0,
+            private_entry_count: 0,
+            private_guest_backed: Vec::new(),
+            private_guest_backed_overflow: false,
             next_resident_id: 1,
             next_generation: 1,
             touch: 0,
@@ -384,6 +452,448 @@ impl ComputeBufferWitness {
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// True iff at least one `MTLStorageModePrivate` buffer is currently live
+    /// in the witness. O(1) fast-path guard for non-compute readers/writers.
+    pub fn has_private_entries(&self) -> bool {
+        self.private_entry_count > 0
+    }
+
+    /// Look up a live `MTLStorageModePrivate` resident covering `[0 .. size)`
+    /// of `(task_id, base_gva)` (full allocation).
+    pub fn find_private_resident(
+        &self,
+        task_id: u32,
+        buffer_ref: u32,
+        base_gva: u64,
+        size: u64,
+    ) -> Option<PrivateResidentInfo> {
+        if self.private_entry_count == 0 || size == 0 {
+            return None;
+        }
+        let _ = buffer_ref;
+        self.entries
+            .iter()
+            .find(|e| {
+                e.is_private
+                    && e.private_populated
+                    && e.task_id == task_id
+                    && e.start_offset == 0
+                    && e.span() == size
+                    && e.base_gva == base_gva
+            })
+            .map(|e| PrivateResidentInfo {
+                resident_id: e.resident_id,
+                task_id: e.task_id,
+                buffer_ref: e.buffer_ref,
+                base_gva: e.base_gva,
+                span: e.span(),
+            })
+    }
+
+    /// Return all live, GPU-populated `MTLStorageModePrivate` `(resident_id, gpas)`
+    /// entries in `task_id` whose GVA span overlaps `[gva, gva + len)`.
+    pub fn private_residents_overlapping_with_gpas(
+        &self,
+        task_id: u32,
+        gva: u64,
+        len: u64,
+    ) -> Vec<(u64, Arc<Vec<u64>>)> {
+        if self.private_entry_count == 0 || len == 0 {
+            return Vec::new();
+        }
+        let end = gva.saturating_add(len);
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.is_private
+                    && e.private_populated
+                    && e.task_id == task_id
+                    && e.abs_start_gva() < end
+                    && gva < e.abs_end_gva()
+            })
+            .map(|e| (e.resident_id, Arc::clone(&e.gpas)))
+            .collect()
+    }
+
+    /// Return all live, GPU-populated `MTLStorageModePrivate` `(resident_id, gpas)`
+    /// entries bound to `(task_id, buffer_ref)`.
+    pub fn private_residents_for_ref_with_gpas(
+        &self,
+        task_id: u32,
+        buffer_ref: u32,
+    ) -> Vec<(u64, Arc<Vec<u64>>)> {
+        if self.private_entry_count == 0 || buffer_ref == 0 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.is_private
+                    && e.private_populated
+                    && e.task_id == task_id
+                    && e.buffer_ref == buffer_ref
+            })
+            .map(|e| (e.resident_id, Arc::clone(&e.gpas)))
+            .collect()
+    }
+
+    /// Return all live, GPU-populated `MTLStorageModePrivate` `(resident_id, gpas)`
+    /// entries in `task_id` matching `buffer_ref` OR overlapping `[gva, gva + len)`.
+    pub fn private_residents_matching_with_gpas(
+        &self,
+        task_id: u32,
+        buffer_ref: u32,
+        gva: u64,
+        len: u64,
+    ) -> Vec<(u64, Arc<Vec<u64>>)> {
+        if self.private_entry_count == 0 || (buffer_ref == 0 && len == 0) {
+            return Vec::new();
+        }
+        let end = gva.saturating_add(len);
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.is_private
+                    && e.private_populated
+                    && e.task_id == task_id
+                    && ((buffer_ref != 0 && e.buffer_ref == buffer_ref)
+                        || (len > 0 && e.abs_start_gva() < end && gva < e.abs_end_gva()))
+            })
+            .map(|e| (e.resident_id, Arc::clone(&e.gpas)))
+            .collect()
+    }
+
+    /// True iff ANY `MTLStorageModePrivate` witness entry (populated or
+    /// unpopulated, e.g. from an aborted earlier dispatch) in `task_id` matches
+    /// `buffer_ref` or overlaps `[gva, gva + len)`.
+    pub fn has_any_private_matching(
+        &self,
+        task_id: u32,
+        buffer_ref: u32,
+        gva: u64,
+        len: u64,
+    ) -> bool {
+        if self.private_entry_count == 0 || (buffer_ref == 0 && len == 0) {
+            return false;
+        }
+        let end = gva.saturating_add(len);
+        self.entries.iter().any(|e| {
+            e.is_private
+                && e.task_id == task_id
+                && ((buffer_ref != 0 && e.buffer_ref == buffer_ref)
+                    || (len > 0 && e.abs_start_gva() < end && gva < e.abs_end_gva()))
+        })
+    }
+
+    /// Commit that a Private resident entry's `DEVICE_LOCAL` slot was
+    /// successfully populated by a submitted Vulkan compute dispatch.
+    pub fn note_private_populated(&mut self, resident_id: u64) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.resident_id == resident_id && e.is_private)
+        {
+            e.private_populated = true;
+            e.private_init = Some(PrivateBufferInit::ZeroFill);
+        }
+    }
+
+    /// Record that a non-resident `MTLStorageModePrivate` buffer's guest
+    /// transfer window holds live bytes (e.g. from a pre-enroll blit or spill)
+    /// so its next compute enrollment gathers from guest RAM once instead of
+    /// zero-filling.
+    pub fn note_private_guest_written(
+        &mut self,
+        task_id: u32,
+        buffer_ref: u32,
+        base_gva: u64,
+        size: u64,
+    ) {
+        let end = base_gva.saturating_add(size);
+        let mut updated_unpopulated = false;
+        for e in &mut self.entries {
+            if e.is_private
+                && !e.private_populated
+                && e.task_id == task_id
+                && ((buffer_ref != 0 && e.buffer_ref == buffer_ref)
+                    || (size > 0 && e.abs_start_gva() < end && base_gva < e.abs_end_gva()))
+            {
+                e.private_init = Some(PrivateBufferInit::GatherFromGuest);
+                updated_unpopulated = true;
+            }
+        }
+        if !updated_unpopulated {
+            self.record_private_guest_backed(task_id, buffer_ref, base_gva, size);
+        }
+    }
+
+    /// Demote any live `MTLStorageModePrivate` resident (populated or
+    /// unpopulated) matching `(task_id, buffer_ref)` or overlapping
+    /// `[base_gva, base_gva + size)` out of Private residency (skipping any
+    /// `resident_id` in `pinned`) and record it as guest-backed. Returns the
+    /// demoted `(resident_id, gpas)` pairs so the caller can spill/discard them
+    /// in the engine and notify `HostWrites` before performing guest-RAM I/O.
+    pub fn demote_private_overlapping_except(
+        &mut self,
+        task_id: u32,
+        buffer_ref: u32,
+        base_gva: u64,
+        size: u64,
+        pinned: &[PinnedResident],
+    ) -> Vec<(u64, Arc<Vec<u64>>)> {
+        let mut demoted = Vec::new();
+        let end = base_gva.saturating_add(size);
+        let mut i = 0;
+        while i < self.entries.len() {
+            let matches = {
+                let e = &self.entries[i];
+                e.is_private
+                    && e.task_id == task_id
+                    && !pinned.iter().any(|pin| pin.resident_id == e.resident_id)
+                    && ((buffer_ref != 0 && e.buffer_ref == buffer_ref)
+                        || (size > 0 && e.abs_start_gva() < end && base_gva < e.abs_end_gva()))
+            };
+            if matches {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.span());
+                self.private_entry_count = self.private_entry_count.saturating_sub(1);
+                if removed.private_populated
+                    || removed.private_init == Some(PrivateBufferInit::GatherFromGuest)
+                {
+                    self.record_private_guest_backed(
+                        removed.task_id,
+                        removed.buffer_ref,
+                        removed.base_gva,
+                        removed.span(),
+                    );
+                }
+                demoted.push((removed.resident_id, removed.gpas));
+            } else {
+                i += 1;
+            }
+        }
+        if size > 0 {
+            self.record_private_guest_backed(task_id, buffer_ref, base_gva, size);
+        }
+        demoted
+    }
+
+    /// Invalidate any live `MTLStorageModePrivate` resident for
+    /// `(task_id, buffer_ref)` after the guest declared `clear_host_valid` on
+    /// that object. Records it as guest-backed and returns its `resident_id`s
+    /// for discard (without spilling) in the engine.
+    pub fn invalidate_private_ref_from_guest(&mut self, task_id: u32, buffer_ref: u32) -> Vec<u64> {
+        if self.private_entry_count == 0 || buffer_ref == 0 {
+            return Vec::new();
+        }
+        let mut invalidated = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].is_private
+                && self.entries[i].task_id == task_id
+                && self.entries[i].buffer_ref == buffer_ref
+            {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.span());
+                self.private_entry_count = self.private_entry_count.saturating_sub(1);
+                self.record_private_guest_backed(
+                    removed.task_id,
+                    removed.buffer_ref,
+                    removed.base_gva,
+                    removed.span(),
+                );
+                invalidated.push(removed.resident_id);
+            } else {
+                i += 1;
+            }
+        }
+        invalidated
+    }
+
+    fn record_private_guest_backed(
+        &mut self,
+        task_id: u32,
+        buffer_ref: u32,
+        base_gva: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let end_gva = base_gva.saturating_add(size);
+        if let Some(existing) = self.private_guest_backed.iter_mut().find(|r| {
+            r.task_id == task_id
+                && r.buffer_ref == buffer_ref
+                && r.start_gva == base_gva
+        }) {
+            existing.end_gva = existing.end_gva.max(end_gva);
+            return;
+        }
+        if self.private_guest_backed.len() >= PRIVATE_GUEST_BACKED_CAP {
+            self.private_guest_backed_overflow = true;
+            return;
+        }
+        self.private_guest_backed.push(PrivateGuestBacked {
+            task_id,
+            buffer_ref,
+            start_gva: base_gva,
+            end_gva,
+        });
+    }
+
+    fn take_private_guest_backed(
+        &mut self,
+        task_id: u32,
+        buffer_ref: u32,
+        base_gva: u64,
+        size: u64,
+    ) -> bool {
+        let end_gva = base_gva.saturating_add(size);
+        let mut found = self.private_guest_backed_overflow;
+        let mut i = 0;
+        while i < self.private_guest_backed.len() {
+            let r = self.private_guest_backed[i];
+            let overlaps = r.task_id == task_id
+                && ((buffer_ref != 0 && r.buffer_ref == buffer_ref)
+                    || (r.start_gva < end_gva && base_gva < r.end_gva));
+            if overlaps {
+                self.private_guest_backed.swap_remove(i);
+                found = true;
+            } else {
+                i += 1;
+            }
+        }
+        found
+    }
+
+    fn remove_entry_for_eviction(
+        &mut self,
+        idx: usize,
+        evicted_ids: &mut Vec<u64>,
+        evicted_private_gpas: &mut Vec<(u64, Arc<Vec<u64>>)>,
+        retired_tokens: &mut Vec<u64>,
+    ) {
+        let removed = self.entries.swap_remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(removed.span());
+        if removed.is_private {
+            self.private_entry_count = self.private_entry_count.saturating_sub(1);
+            // Record the evicted Private buffer as guest-backed whenever it
+            // held populated GPU data (which the caller spills) or a pending
+            // `GatherFromGuest` reload from an aborted earlier dispatch.
+            if removed.private_populated {
+                evicted_private_gpas.push((removed.resident_id, Arc::clone(&removed.gpas)));
+            }
+            if removed.private_populated
+                || removed.private_init == Some(PrivateBufferInit::GatherFromGuest)
+            {
+                self.record_private_guest_backed(
+                    removed.task_id,
+                    removed.buffer_ref,
+                    removed.base_gva,
+                    removed.span(),
+                );
+            }
+        }
+        evicted_ids.push(removed.resident_id);
+        if removed.token != 0 {
+            retired_tokens.push(removed.token);
+        }
+    }
+
+    /// Pre-check pinned overlap + pinned budget/entry-count, then evict any
+    /// overlapping entries in `task_id` and LRU victims until a new entry of
+    /// `span` bytes fits within `max_entries` and `budget_bytes`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_enrollment_slot(
+        &mut self,
+        task_id: u32,
+        base_gva: u64,
+        start_offset: u64,
+        end: u64,
+        span: u64,
+        pinned: &[PinnedResident],
+    ) -> Option<(Vec<u64>, Vec<(u64, Arc<Vec<u64>>)>, Vec<u64>)> {
+        let abs_start = base_gva.saturating_add(start_offset);
+        let abs_end = base_gva.saturating_add(end);
+
+        // Pre-check BOTH pinned GVA overlap and pinned budget/entry-count BEFORE
+        // removing any entry from `self.entries`. Returning `None` after
+        // partially removing entries would drop `evicted_ids` / `retired_tokens`
+        // and leak VRAM slots in the engine and dirty-tracking sets in QEMU.
+        if self.entries.iter().any(|e| {
+            e.task_id == task_id
+                && e.abs_start_gva() < abs_end
+                && abs_start < e.abs_end_gva()
+                && pinned.iter().any(|pin| pin.resident_id == e.resident_id)
+        }) {
+            crate::runtime::drain::note_store_route("cbw_reject_pinned");
+            return None;
+        }
+        let (pinned_count, pinned_bytes) = self
+            .entries
+            .iter()
+            .filter(|e| pinned.iter().any(|pin| pin.resident_id == e.resident_id))
+            .fold((0usize, 0u64), |(c, b), e| {
+                (c + 1, b.saturating_add(e.span()))
+            });
+        if pinned_count >= self.max_entries
+            || pinned_bytes
+                .checked_add(span)
+                .is_none_or(|sum| sum > self.budget_bytes)
+        {
+            crate::runtime::drain::note_store_route("cbw_reject_pinned");
+            return None;
+        }
+
+        let mut evicted_ids = Vec::new();
+        let mut evicted_private_gpas = Vec::new();
+        let mut retired_tokens = Vec::new();
+
+        // Evict any existing entry in `task_id` whose GVA span overlaps
+        // `[abs_start, abs_end)` (both same-base sub-slices and aliased bases).
+        let mut i = 0;
+        while i < self.entries.len() {
+            let e = &self.entries[i];
+            if e.task_id == task_id && e.abs_start_gva() < abs_end && abs_start < e.abs_end_gva() {
+                self.remove_entry_for_eviction(
+                    i,
+                    &mut evicted_ids,
+                    &mut evicted_private_gpas,
+                    &mut retired_tokens,
+                );
+            } else {
+                i += 1;
+            }
+        }
+
+        // Enforce entry-count and byte budget caps via LRU eviction, respecting
+        // entries pinned by the current dispatch (pre-check above guarantees a
+        // non-pinned victim exists whenever eviction is needed).
+        while self.entries.len() >= self.max_entries
+            || self
+                .total_bytes
+                .checked_add(span)
+                .is_none_or(|sum| sum > self.budget_bytes)
+        {
+            let victim_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !pinned.iter().any(|pin| pin.resident_id == e.resident_id))
+                .min_by_key(|(_, e)| e.last_touch)
+                .map(|(idx, _)| idx)
+                .expect("pinned budget pre-check guarantees a non-pinned victim");
+            self.remove_entry_for_eviction(
+                victim_idx,
+                &mut evicted_ids,
+                &mut evicted_private_gpas,
+                &mut retired_tokens,
+            );
+        }
+
+        Some((evicted_ids, evicted_private_gpas, retired_tokens))
     }
 
     /// Returns `true` iff at least one `(base_gva, start_offset, end)` window
@@ -409,7 +919,8 @@ impl ComputeBufferWitness {
         }
         for (base_gva, start_offset, end) in windows {
             if self.entries.iter().any(|e| {
-                e.task_id == task_id
+                !e.is_private
+                    && e.task_id == task_id
                     && e.base_gva == base_gva
                     && start_offset >= e.start_offset
                     && end <= e.end
@@ -453,13 +964,14 @@ impl ComputeBufferWitness {
         self.touch = self.touch.wrapping_add(1);
         let touch = self.touch;
 
-        // 1. Check for an existing exact or superset resident entry on the same
-        //    `(task_id, base_gva)` with matching physical pages. Checked BEFORE
-        //    `COMPUTE_RESIDENT_MIN_BYTES` and `allow_enroll` so small or
-        //    single-run sub-slices into an already-resident scratch pool hit
-        //    directly instead of forcing a flush/gather.
+        // 1. Check for an existing exact or superset Shared resident entry on
+        //    the same `(task_id, base_gva)` with matching physical pages.
+        //    Checked BEFORE `COMPUTE_RESIDENT_MIN_BYTES` and `allow_enroll` so
+        //    small or single-run sub-slices into an already-resident scratch
+        //    pool hit directly instead of forcing a flush/gather.
         let matched_idx = self.entries.iter().position(|e| {
-            e.task_id == p.task_id
+            !e.is_private
+                && e.task_id == p.task_id
                 && e.base_gva == p.base_gva
                 && e.covers_with_matching_gpas(
                     p.start_offset,
@@ -485,11 +997,13 @@ impl ComputeBufferWitness {
                     base_generation: pin.base_generation,
                     vouched: pin.vouched,
                     patch_runs: pin.patch_runs.clone(),
+                    private_init: None,
                     base_delta: p.start_offset - e.start_offset,
                     resident_span: e.span(),
                     resident_gpas: Arc::clone(&e.gpas),
                     resident_source: e.source.clone(),
                     evicted_ids: Vec::new(),
+                    evicted_private_gpas: Vec::new(),
                     retired_tokens: Vec::new(),
                 });
             }
@@ -630,11 +1144,13 @@ impl ComputeBufferWitness {
                 base_generation,
                 vouched,
                 patch_runs,
+                private_init: None,
                 base_delta: p.start_offset - e.start_offset,
                 resident_span: e.span(),
                 resident_gpas: Arc::clone(&e.gpas),
                 resident_source: e.source.clone(),
                 evicted_ids: Vec::new(),
+                evicted_private_gpas: Vec::new(),
                 retired_tokens: Vec::new(),
             });
         }
@@ -648,77 +1164,14 @@ impl ComputeBufferWitness {
             return None;
         }
 
-        // Pre-check BOTH pinned overlap and pinned budget/entry-count BEFORE
-        // removing any entry from `self.entries`. Returning `None` after
-        // partially removing entries would drop `evicted_ids` / `retired_tokens`
-        // and leak VRAM slots in the engine and dirty-tracking sets in QEMU.
-        if self.entries.iter().any(|e| {
-            e.task_id == p.task_id
-                && e.base_gva == p.base_gva
-                && e.overlaps_offsets(p.start_offset, p.end)
-                && p.pinned.iter().any(|pin| pin.resident_id == e.resident_id)
-        }) {
-            crate::runtime::drain::note_store_route("cbw_reject_pinned");
-            return None;
-        }
-        let (pinned_count, pinned_bytes) = self
-            .entries
-            .iter()
-            .filter(|e| p.pinned.iter().any(|pin| pin.resident_id == e.resident_id))
-            .fold((0usize, 0u64), |(c, b), e| {
-                (c + 1, b.saturating_add(e.span()))
-            });
-        if pinned_count >= self.max_entries || pinned_bytes.saturating_add(span) > self.budget_bytes
-        {
-            crate::runtime::drain::note_store_route("cbw_reject_pinned");
-            return None;
-        }
-
-        let mut evicted_ids = Vec::new();
-        let mut retired_tokens = Vec::new();
-
-        // Evict any existing entry on the same `(task_id, base_gva)` that
-        // overlaps `[start_offset, end)` (e.g., a smaller sub-slice superseded
-        // by a wider bind, or an entry whose page table changed in place).
-        let mut i = 0;
-        while i < self.entries.len() {
-            let e = &self.entries[i];
-            if e.task_id == p.task_id
-                && e.base_gva == p.base_gva
-                && e.overlaps_offsets(p.start_offset, p.end)
-            {
-                let removed = self.entries.swap_remove(i);
-                self.total_bytes = self.total_bytes.saturating_sub(removed.span());
-                evicted_ids.push(removed.resident_id);
-                if removed.token != 0 {
-                    retired_tokens.push(removed.token);
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        // Enforce entry-count and byte budget caps via LRU eviction, respecting
-        // entries pinned by the current dispatch (pre-check above guarantees a
-        // non-pinned victim exists whenever eviction is needed).
-        while self.entries.len() >= self.max_entries
-            || self.total_bytes.saturating_add(span) > self.budget_bytes
-        {
-            let victim_idx = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !p.pinned.iter().any(|pin| pin.resident_id == e.resident_id))
-                .min_by_key(|(_, e)| e.last_touch)
-                .map(|(idx, _)| idx)
-                .expect("pinned budget pre-check guarantees a non-pinned victim");
-            let removed = self.entries.swap_remove(victim_idx);
-            self.total_bytes = self.total_bytes.saturating_sub(removed.span());
-            evicted_ids.push(removed.resident_id);
-            if removed.token != 0 {
-                retired_tokens.push(removed.token);
-            }
-        }
+        let (evicted_ids, evicted_private_gpas, retired_tokens) = self.prepare_enrollment_slot(
+            p.task_id,
+            p.base_gva,
+            p.start_offset,
+            p.end,
+            span,
+            p.pinned,
+        )?;
 
         // Enroll the new entry and arm guest-write dirty tracking.
         let page_size = 1usize << p.page_shift;
@@ -753,6 +1206,9 @@ impl ComputeBufferWitness {
             generation,
             last_segment_id: p.segment_id,
             last_touch: touch,
+            is_private: false,
+            private_init: None,
+            private_populated: false,
         });
         self.total_bytes = self.total_bytes.saturating_add(span);
         crate::runtime::drain::note_store_route("cbw_enroll");
@@ -763,11 +1219,166 @@ impl ComputeBufferWitness {
             base_generation: 0,
             vouched: false,
             patch_runs: None,
+            private_init: None,
             base_delta: 0,
             resident_span: span,
             resident_gpas: Arc::clone(p.gpas),
             resident_source: p.source.clone(),
             evicted_ids,
+            evicted_private_gpas,
+            retired_tokens,
+        })
+    }
+
+    /// Observe a `MTLStorageModePrivate` compute buffer covering its full
+    /// allocation `[0 .. p.alloc_size)`.
+    ///
+    /// Keeps the allocation purely `DEVICE_LOCAL` across dispatches and
+    /// segments with zero KVM dirty-page tracking, zero dirty harvests, and
+    /// zero `HostWrites` scans. Cold enrollment chooses
+    /// [`PrivateBufferInit::ZeroFill`] for fresh buffers and
+    /// [`PrivateBufferInit::GatherFromGuest`] only when the guest transfer
+    /// window holds live bytes (pre-enroll blit, prior cap-pressure eviction
+    /// spill, or guest invalidation).
+    pub fn observe_private_buffer(&mut self, p: ObservePrivateParams<'_>) -> Option<ObserveOutcome> {
+        let span = p.alloc_size;
+        let has_backing = !p.source.runs.is_empty()
+            || p.source.pages.as_deref().is_some_and(|pg| !pg.is_empty());
+        if span == 0 || p.gpas.is_empty() || !has_backing {
+            return None;
+        }
+        self.touch = self.touch.wrapping_add(1);
+        let touch = self.touch;
+
+        // 1. Existing live Private entry for the full allocation.
+        let matched_idx = self.entries.iter().position(|e| {
+            e.is_private
+                && e.task_id == p.task_id
+                && e.base_gva == p.base_gva
+                && e.start_offset == 0
+                && e.end == span
+                && e.covers_with_matching_gpas(0, span, 1, p.page_shift, p.gpas)
+        });
+
+        if let Some(idx) = matched_idx {
+            let existing_id = self.entries[idx].resident_id;
+            if let Some(pin) = p.pinned.iter().find(|pin| pin.resident_id == existing_id) {
+                let e = &mut self.entries[idx];
+                e.last_touch = touch;
+                return Some(ObserveOutcome {
+                    resident_id: e.resident_id,
+                    generation: pin.generation,
+                    base_generation: pin.base_generation,
+                    vouched: pin.vouched,
+                    patch_runs: pin.patch_runs.clone(),
+                    private_init: e.private_init,
+                    base_delta: 0,
+                    resident_span: e.span(),
+                    resident_gpas: Arc::clone(&e.gpas),
+                    resident_source: e.source.clone(),
+                    evicted_ids: Vec::new(),
+                    evicted_private_gpas: Vec::new(),
+                    retired_tokens: Vec::new(),
+                });
+            }
+
+            let e = &mut self.entries[idx];
+            e.last_touch = touch;
+            e.last_segment_id = p.segment_id;
+            if !e.private_populated {
+                // Earlier dispatch aborted before populating the GPU slot;
+                // retry the exact pending initialization (`ZeroFill` or
+                // `GatherFromGuest`) without dropping pre-enroll blit bytes.
+                return Some(ObserveOutcome {
+                    resident_id: e.resident_id,
+                    generation: e.generation,
+                    base_generation: 0,
+                    vouched: false,
+                    patch_runs: None,
+                    private_init: e.private_init,
+                    base_delta: 0,
+                    resident_span: e.span(),
+                    resident_gpas: Arc::clone(&e.gpas),
+                    resident_source: e.source.clone(),
+                    evicted_ids: Vec::new(),
+                    evicted_private_gpas: Vec::new(),
+                    retired_tokens: Vec::new(),
+                });
+            }
+            e.private_init = Some(PrivateBufferInit::ZeroFill);
+            crate::runtime::drain::note_store_route("cbw_private_hit");
+            return Some(ObserveOutcome {
+                resident_id: e.resident_id,
+                generation: e.generation,
+                base_generation: e.generation,
+                vouched: true,
+                patch_runs: None,
+                private_init: e.private_init,
+                base_delta: 0,
+                resident_span: e.span(),
+                resident_gpas: Arc::clone(&e.gpas),
+                resident_source: e.source.clone(),
+                evicted_ids: Vec::new(),
+                evicted_private_gpas: Vec::new(),
+                retired_tokens: Vec::new(),
+            });
+        }
+
+        // 2. Miss: enforce shared residency caps (`2.25 GiB` / `64` entries).
+        if span > COMPUTE_RESIDENT_MAX_ENTRY_BYTES || span > self.budget_bytes {
+            crate::runtime::drain::note_store_route("cbw_reject_size");
+            return None;
+        }
+
+        let (evicted_ids, evicted_private_gpas, retired_tokens) =
+            self.prepare_enrollment_slot(p.task_id, p.base_gva, 0, span, span, p.pinned)?;
+
+        let init_mode = if self.take_private_guest_backed(p.task_id, p.buffer_ref, p.base_gva, span)
+        {
+            PrivateBufferInit::GatherFromGuest
+        } else {
+            PrivateBufferInit::ZeroFill
+        };
+        let resident_id = self.alloc_resident_id();
+        let generation = self.alloc_generation();
+
+        self.entries.push(Entry {
+            resident_id,
+            task_id: p.task_id,
+            buffer_ref: p.buffer_ref,
+            base_gva: p.base_gva,
+            start_offset: 0,
+            end: span,
+            page_shift: p.page_shift,
+            gpas: Arc::clone(p.gpas),
+            source: p.source.clone(),
+            token: 0,
+            guest_gen: 0,
+            pages_epoch: 0,
+            generation,
+            last_segment_id: p.segment_id,
+            last_touch: touch,
+            is_private: true,
+            private_init: Some(init_mode),
+            private_populated: false,
+        });
+        self.total_bytes = self.total_bytes.saturating_add(span);
+        self.private_entry_count = self.private_entry_count.saturating_add(1);
+        crate::runtime::drain::note_store_route("cbw_private_enroll");
+
+        Some(ObserveOutcome {
+            resident_id,
+            generation,
+            base_generation: 0,
+            vouched: false,
+            patch_runs: None,
+            private_init: Some(init_mode),
+            base_delta: 0,
+            resident_span: span,
+            resident_gpas: Arc::clone(p.gpas),
+            resident_source: p.source.clone(),
+            evicted_ids,
+            evicted_private_gpas,
             retired_tokens,
         })
     }
@@ -788,12 +1399,15 @@ impl ComputeBufferWitness {
     /// Retire all resident compute buffers belonging to `task_id`.
     /// Returns `(retired_resident_ids, retired_guest_write_tokens)`.
     pub fn retire_task(&mut self, task_id: u32) -> (Vec<u64>, Vec<u64>) {
+        self.private_guest_backed.retain(|r| r.task_id != task_id);
         self.retire_matching(|e| e.task_id == task_id)
     }
 
     /// Retire all resident compute buffers bound to `(task_id, buffer_ref)`.
     /// Returns `(retired_resident_ids, retired_guest_write_tokens)`.
     pub fn retire_ref(&mut self, task_id: u32, buffer_ref: u32) -> (Vec<u64>, Vec<u64>) {
+        self.private_guest_backed
+            .retain(|r| !(r.task_id == task_id && r.buffer_ref == buffer_ref));
         self.retire_matching(|e| e.task_id == task_id && e.buffer_ref == buffer_ref)
     }
 
@@ -805,6 +1419,8 @@ impl ComputeBufferWitness {
             return (Vec::new(), Vec::new());
         }
         let end = gva.saturating_add(len);
+        self.private_guest_backed
+            .retain(|r| !(r.task_id == task_id && r.start_gva < end && gva < r.end_gva));
         self.retire_matching(|e| {
             e.task_id == task_id && e.abs_start_gva() < end && gva < e.abs_end_gva()
         })
@@ -822,6 +1438,9 @@ impl ComputeBufferWitness {
             }
         }
         self.total_bytes = 0;
+        self.private_entry_count = 0;
+        self.private_guest_backed.clear();
+        self.private_guest_backed_overflow = false;
         (ids, tokens)
     }
 
@@ -833,6 +1452,9 @@ impl ComputeBufferWitness {
             if pred(&self.entries[i]) {
                 let removed = self.entries.swap_remove(i);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.span());
+                if removed.is_private {
+                    self.private_entry_count = self.private_entry_count.saturating_sub(1);
+                }
                 ids.push(removed.resident_id);
                 if removed.token != 0 {
                     tokens.push(removed.token);
@@ -2771,5 +3393,499 @@ mod tests {
         ));
         // Standalone dispatch (`segment_id == 0`) always returns true for a covered window.
         assert!(w.has_cross_segment_candidate(1, 0, [(0x7000_0000, PAGE_SIZE, 5 * PAGE_SIZE)]));
+    }
+
+    #[test]
+    fn private_buffer_multi_dispatch_and_cross_segment_zero_kvm_and_zero_host_writes() {
+        let mut w = ComputeBufferWitness::default();
+        let (gpas, source) = make_gpas_and_source(&[200, 201, 202, 203]);
+        let alloc_size = 4 * PAGE_SIZE;
+
+        // Cold enroll: `ZeroFill` (zero guest gather, zero KVM tracking, zero HostWrites).
+        let o1 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 42,
+                base_gva: 0x9000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &source,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("private cold enroll");
+        assert!(!o1.vouched);
+        assert_eq!(o1.base_generation, 0);
+        assert_eq!(o1.private_init, Some(PrivateBufferInit::ZeroFill));
+        assert!(o1.evicted_ids.is_empty());
+        assert!(o1.retired_tokens.is_empty());
+        assert!(w.has_private_entries());
+        // Not yet GPU-populated -> blit/render lookups must not route to an absent slot.
+        assert!(w.find_private_resident(1, 42, 0x9000_0000, alloc_size).is_none());
+
+        // Commit successful GPU dispatch population.
+        w.note_private_populated(o1.resident_id);
+        let info = w
+            .find_private_resident(1, 42, 0x9000_0000, alloc_size)
+            .expect("populated private resident visible to blit/render");
+        assert_eq!(info.resident_id, o1.resident_id);
+
+        // Cross-segment check must return false for Private entries (0 KVM harvests).
+        assert!(
+            !w.has_cross_segment_candidate(1, 2, [(0x9000_0000, 0, alloc_size)]),
+            "private resident must never trigger synchronous KVM dirty harvest"
+        );
+        assert!(
+            !w.has_cross_segment_candidate(1, 0, [(0x9000_0000, PAGE_SIZE, 2 * PAGE_SIZE)]),
+            "private resident sub-range must never trigger standalone KVM dirty harvest"
+        );
+
+        // Same-segment and cross-segment subsequent dispatches all vouch with
+        // identical generation and zero gather/scatter.
+        for seg in [1u64, 2, 3, 99] {
+            let hit = w
+                .observe_private_buffer(ObservePrivateParams {
+                    task_id: 1,
+                    buffer_ref: 42,
+                    base_gva: 0x9000_0000,
+                    alloc_size,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &gpas,
+                    source: &source,
+                    segment_id: seg,
+                    pinned: &[],
+                })
+                .expect("private hit");
+            assert!(hit.vouched, "segment {seg} must stay vouched");
+            assert_eq!(hit.resident_id, o1.resident_id);
+            assert_eq!(hit.generation, o1.generation);
+            assert_eq!(hit.base_generation, o1.generation);
+            assert!(hit.patch_runs.is_none());
+            assert!(hit.private_init.is_some());
+        }
+    }
+
+    #[test]
+    fn private_buffer_pinned_multi_offset_and_aborted_dispatch_retry_preserves_gather() {
+        let mut w = ComputeBufferWitness::default();
+        let (gpas, source) = make_gpas_and_source(&[210, 211, 212, 213]);
+        let alloc_size = 4 * PAGE_SIZE;
+
+        // Pre-enroll blit wrote to the Private buffer's guest transfer window.
+        w.note_private_guest_written(1, 50, 0x9100_0000, alloc_size);
+
+        // Dispatch 1 binds the Private buffer twice (two distinct offsets -> pinned).
+        let o1a = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 50,
+                base_gva: 0x9100_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &source,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll gather");
+        assert!(!o1a.vouched);
+        assert_eq!(o1a.private_init, Some(PrivateBufferInit::GatherFromGuest));
+
+        let pin = PinnedResident {
+            resident_id: o1a.resident_id,
+            generation: o1a.generation,
+            base_generation: o1a.base_generation,
+            vouched: o1a.vouched,
+            patch_runs: o1a.patch_runs.clone(),
+        };
+        let o1b = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 50,
+                base_gva: 0x9100_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &source,
+                segment_id: 1,
+                pinned: &[pin],
+            })
+            .expect("pinned second binding");
+        assert_eq!(o1b.resident_id, o1a.resident_id);
+        assert_eq!(o1b.generation, o1a.generation);
+        assert_eq!(o1b.vouched, o1a.vouched);
+        assert_eq!(
+            o1b.private_init, o1a.private_init,
+            "pinned bindings must carry identical private_init so group_storage_buffers coalesces them"
+        );
+
+        // Simulate Dispatch 1 aborting BEFORE GPU submit (no `note_private_populated`).
+        // Dispatch 2 MUST still retry `GatherFromGuest` so pre-enroll blit bytes are never lost!
+        let o2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 50,
+                base_gva: 0x9100_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &source,
+                segment_id: 2,
+                pinned: &[],
+            })
+            .expect("retry after aborted dispatch");
+        assert!(!o2.vouched);
+        assert_eq!(o2.resident_id, o1a.resident_id);
+        assert_eq!(o2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+
+        // Now Dispatch 2 succeeds -> Dispatch 3 vouches cleanly.
+        w.note_private_populated(o2.resident_id);
+        let o3 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 50,
+                base_gva: 0x9100_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &gpas,
+                source: &source,
+                segment_id: 3,
+                pinned: &[],
+            })
+            .expect("post-populate hit");
+        assert!(o3.vouched);
+        assert_eq!(o3.resident_id, o1a.resident_id);
+    }
+
+    #[test]
+    fn private_buffer_cap_eviction_by_private_and_shared_spills_and_reloads_cleanly() {
+        // Budget fits exactly ONE 64 KiB buffer (`4 * PAGE_SIZE`).
+        let mut w = ComputeBufferWitness::with_limits(4 * PAGE_SIZE, 8);
+        let mut host = FakeHost::new();
+        let hw = HostWrites::default();
+        let (g1, s1) = make_gpas_and_source(&[10, 11, 12, 13]);
+        let (g2, s2) = make_gpas_and_source(&[20, 21, 22, 23]);
+        let (g3, s3) = make_gpas_and_source(&[30, 31, 32, 33]);
+
+        // 1. Enroll Private A (ZeroFill) and populate on GPU.
+        let oa = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 1,
+                base_gva: 0x1000_0000,
+                alloc_size: 4 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll A");
+        assert_eq!(oa.private_init, Some(PrivateBufferInit::ZeroFill));
+        w.note_private_populated(oa.resident_id);
+
+        // 2. Enroll Private B -> budget pressure evicts Private A (returns A in evicted_ids
+        //    so caller calls `evict_compute_buffers_spill`, AND witness records A as guest-backed).
+        let ob = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 2,
+                base_gva: 0x2000_0000,
+                alloc_size: 4 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g2,
+                source: &s2,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll B");
+        assert_eq!(ob.evicted_ids, vec![oa.resident_id]);
+        assert_eq!(ob.private_init, Some(PrivateBufferInit::ZeroFill));
+        w.note_private_populated(ob.resident_id);
+
+        // 3. Enroll Shared C -> budget pressure evicts Private B too!
+        let oc = w
+            .observe_window(
+                &mut host,
+                &hw,
+                ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 3,
+                    base_gva: 0x3000_0000,
+                    start_offset: 0,
+                    end: 4 * PAGE_SIZE,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT,
+                    gpas: &g3,
+                    source: &s3,
+                    segment_id: 1,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .expect("enroll Shared C");
+        assert_eq!(oc.evicted_ids, vec![ob.resident_id]);
+        assert_eq!(host.tracked_guest_write_sets(), 1, "only Shared C tracked");
+
+        // 4. Re-enroll Private A -> MUST reload spilled bytes (`GatherFromGuest`),
+        //    evicting Shared C (and retiring Shared C's KVM tracking token!).
+        let oa2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 1,
+                base_gva: 0x1000_0000,
+                alloc_size: 4 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 2,
+                pinned: &[],
+            })
+            .expect("reload A");
+        assert_eq!(oa2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+        assert_eq!(oa2.evicted_ids, vec![oc.resident_id]);
+        assert_eq!(oa2.retired_tokens.len(), 1);
+
+        // 5. Re-enroll Private B -> MUST also reload spilled bytes (`GatherFromGuest`)!
+        let ob2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 2,
+                base_gva: 0x2000_0000,
+                alloc_size: 4 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g2,
+                source: &s2,
+                segment_id: 3,
+                pinned: &[],
+            })
+            .expect("reload B");
+        assert_eq!(ob2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+    }
+
+    #[test]
+    fn private_buffer_destroy_and_remap_clears_spilled_state_for_clean_reuse() {
+        let mut w = ComputeBufferWitness::default();
+        let (g1, s1) = make_gpas_and_source(&[40, 41, 42, 43]);
+        let (g2, s2) = make_gpas_and_source(&[50, 51, 52, 53]);
+        let alloc_size = 4 * PAGE_SIZE;
+
+        // Pre-enroll blit + enroll + populate.
+        w.note_private_guest_written(1, 7, 0x4000_0000, alloc_size);
+        let o1 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x4000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll");
+        assert_eq!(o1.private_init, Some(PrivateBufferInit::GatherFromGuest));
+        w.note_private_populated(o1.resident_id);
+
+        // Delete resource (`retire_ref`) -> retires resident_id with 0 KVM tokens and clears state.
+        let (ids, toks) = w.retire_ref(1, 7);
+        assert_eq!(ids, vec![o1.resident_id]);
+        assert!(toks.is_empty());
+        assert!(!w.has_private_entries());
+        assert_eq!(w.total_bytes(), 0);
+
+        // Reuse same `(task=1, ref=7, base_gva=0x4000_0000)` with fresh pages -> MUST ZeroFill!
+        let o2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 7,
+                base_gva: 0x4000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g2,
+                source: &s2,
+                segment_id: 2,
+                pinned: &[],
+            })
+            .expect("reuse after delete");
+        assert_eq!(o2.private_init, Some(PrivateBufferInit::ZeroFill));
+        w.note_private_populated(o2.resident_id);
+
+        // `retire_range` (UnmapMemory/MapMemory2) also retires entry & clears any spilled record.
+        w.note_private_guest_written(1, 8, 0x5000_0000, alloc_size);
+        let (r_ids, r_toks) = w.retire_range(1, 0x4000_0000, alloc_size);
+        assert_eq!(r_ids, vec![o2.resident_id]);
+        assert!(r_toks.is_empty());
+        let (r2_ids, _) = w.retire_range(1, 0x5000_0000, alloc_size);
+        assert!(r2_ids.is_empty());
+        let o3 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 8,
+                base_gva: 0x5000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 3,
+                pinned: &[],
+            })
+            .expect("fresh after unmap");
+        assert_eq!(o3.private_init, Some(PrivateBufferInit::ZeroFill));
+    }
+
+    #[test]
+    fn private_buffer_invalidate_from_guest_demotes_and_reloads_on_next_enroll() {
+        let mut w = ComputeBufferWitness::default();
+        let (g1, s1) = make_gpas_and_source(&[60, 61, 62, 63]);
+        let alloc_size = 4 * PAGE_SIZE;
+
+        let o1 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 99,
+                base_gva: 0x6000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll");
+        w.note_private_populated(o1.resident_id);
+
+        let inv = w.invalidate_private_ref_from_guest(1, 99);
+        assert_eq!(inv, vec![o1.resident_id]);
+        assert!(!w.has_private_entries());
+
+        let o2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 99,
+                base_gva: 0x6000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 2,
+                pinned: &[],
+            })
+            .expect("re-enroll after invalidate");
+        assert_eq!(o2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+    }
+
+    #[test]
+    fn private_buffer_distinct_base_gva_overlap_evicts_and_spills_safely() {
+        let mut w = ComputeBufferWitness::default();
+        let (g_wide, s_wide) = make_gpas_and_source(&[70, 71, 72, 73]);
+        let (g_alias, s_alias) = make_gpas_and_source(&[72, 73]);
+
+        // Enroll wide Private buffer at [0x7000_0000 .. 0x7001_0000).
+        let o1 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 10,
+                base_gva: 0x7000_0000,
+                alloc_size: 4 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g_wide,
+                source: &s_wide,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll wide");
+        w.note_private_populated(o1.resident_id);
+
+        // Enroll an overlapping alias starting at a DIFFERENT `base_gva`
+        // [0x7000_8000 .. 0x7001_0000). Must evict & spill `o1` so two live
+        // DEVICE_LOCAL copies never alias the same GVA range, and the alias
+        // reloads from the spilled guest backing (`GatherFromGuest`)!
+        let o2 = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 11,
+                base_gva: 0x7000_0000 + 2 * PAGE_SIZE,
+                alloc_size: 2 * PAGE_SIZE,
+                page_shift: PAGE_SHIFT,
+                gpas: &g_alias,
+                source: &s_alias,
+                segment_id: 2,
+                pinned: &[],
+            })
+            .expect("enroll overlapping distinct base");
+        assert_eq!(o2.evicted_ids, vec![o1.resident_id]);
+        assert_eq!(o2.evicted_private_gpas.len(), 1);
+        assert_eq!(o2.evicted_private_gpas[0].0, o1.resident_id);
+        assert_eq!(o2.evicted_private_gpas[0].1.as_slice(), g_wide.as_slice());
+        assert_eq!(o2.private_init, Some(PrivateBufferInit::GatherFromGuest));
+    }
+
+    #[test]
+    fn private_buffer_demote_respects_pinned_and_cleans_unpopulated_entries() {
+        let mut w = ComputeBufferWitness::default();
+        let (g1, s1) = make_gpas_and_source(&[80, 81, 82, 83]);
+        let (g2, s2) = make_gpas_and_source(&[90, 91, 92, 93]);
+        let alloc_size = 4 * PAGE_SIZE;
+
+        // 1. Enroll & populate buffer A (`ref=10`), enroll unpopulated buffer B (`ref=20`).
+        let oa = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 10,
+                base_gva: 0x8000_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g1,
+                source: &s1,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll A");
+        w.note_private_populated(oa.resident_id);
+
+        let ob = w
+            .observe_private_buffer(ObservePrivateParams {
+                task_id: 1,
+                buffer_ref: 20,
+                base_gva: 0x8100_0000,
+                alloc_size,
+                page_shift: PAGE_SHIFT,
+                gpas: &g2,
+                source: &s2,
+                segment_id: 1,
+                pinned: &[],
+            })
+            .expect("enroll unpopulated B");
+
+        // Cross-ref matching finds populated A by overlapping GVA even under a different ref.
+        let cross = w.private_residents_matching_with_gpas(1, 999, 0x8000_4000, PAGE_SIZE);
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].0, oa.resident_id);
+
+        // Pin A and demote overlapping range: pinned A MUST stay intact!
+        let pin_a = [PinnedResident {
+            resident_id: oa.resident_id,
+            generation: oa.generation,
+            base_generation: oa.generation,
+            vouched: true,
+            patch_runs: None,
+        }];
+        let demoted_pinned =
+            w.demote_private_overlapping_except(1, 10, 0x8000_0000, alloc_size, &pin_a);
+        assert!(demoted_pinned.is_empty(), "pinned resident must not be demoted");
+        assert!(w.find_private_resident(1, 10, 0x8000_0000, alloc_size).is_some());
+
+        // Aborted unpopulated B MUST be detected by `has_any_private_matching` and
+        // cleaned up by `demote_private_overlapping_except` so it never leaks budget!
+        assert!(w.has_any_private_matching(1, 20, 0x8100_0000, alloc_size));
+        let demoted_b = w.demote_private_overlapping_except(1, 20, 0x8100_0000, alloc_size, &[]);
+        assert_eq!(demoted_b.len(), 1);
+        assert_eq!(demoted_b[0].0, ob.resident_id);
+        assert!(!w.has_any_private_matching(1, 20, 0x8100_0000, alloc_size));
+        assert_eq!(w.total_bytes(), alloc_size, "only A remains occupying budget");
     }
 }

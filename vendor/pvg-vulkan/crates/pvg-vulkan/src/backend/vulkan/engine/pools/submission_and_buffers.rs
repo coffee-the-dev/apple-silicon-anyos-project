@@ -530,19 +530,22 @@ impl ResourcePools {
                 .any(|e| !e.dirty_ranges.is_empty())
     }
 
+    fn aged_compute_buffer_victim_ids(&self, cutoff: u64, max: usize) -> Vec<u64> {
+        self.compute_buffer_cache
+            .iter()
+            .filter(|(_, e)| !e.is_private && e.dirty_ranges.is_empty() && e.last_touch_ms <= cutoff)
+            .take(max)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     unsafe fn trim_aged_compute_buffers(
         &mut self,
         device: &ash::Device,
         cutoff: u64,
         max: usize,
     ) -> usize {
-        let victims: Vec<u64> = self
-            .compute_buffer_cache
-            .iter()
-            .filter(|(_, e)| e.dirty_ranges.is_empty() && e.last_touch_ms <= cutoff)
-            .take(max)
-            .map(|(&id, _)| id)
-            .collect();
+        let victims = self.aged_compute_buffer_victim_ids(cutoff, max);
         let trimmed = victims.len();
         for id in victims {
             self.remove_and_dispose_compute_buffer(device, id);
@@ -5981,7 +5984,10 @@ mod gather_slots_do_not_alias {
                     slot: slot(id, sz),
                     span: sz,
                     generation: 1,
-                    pages: std::sync::Arc::new(Vec::new()),
+                    pages: Some(std::sync::Arc::new(Vec::new())),
+                    runs: std::sync::Arc::new(Vec::new()),
+                    is_private: id == 10,
+                    private_dirty_in_device: id == 10,
                     gather_plan: None,
                     full_scatter_plan: None,
                     partial_scatter_plans: super::PartialScatterPlanCache::default(),
@@ -5993,6 +5999,16 @@ mod gather_slots_do_not_alias {
         assert_eq!(pools.resident_compute_slot_bytes(), 2224 * MIB);
         let cap = pools.gather_oversized_free_cap();
         assert_eq!(cap, 592 * MIB);
+
+        // Idle aging must NEVER select the live Private resident (id=10) even when
+        // its `last_touch_ms <= cutoff` and `dirty_ranges` is empty, while still
+        // selecting clean aged Shared residents.
+        let aged = pools.aged_compute_buffer_victim_ids(100, 8);
+        assert!(
+            !aged.contains(&10),
+            "private resident compute buffer must never be silently aged out by idle drain"
+        );
+        assert_eq!(aged.len(), 3, "clean aged shared residents remain eligible");
 
         // Trimming gather_free against the coordinated 592 MiB cap must evict the
         // 1,136 MiB oversized free slot while retaining the 32 MiB free slot.
@@ -6013,7 +6029,10 @@ mod gather_slots_do_not_alias {
                 slot: slot(14, 600 * MIB),
                 span: 600 * MIB,
                 generation: 1,
-                pages: std::sync::Arc::new(Vec::new()),
+                pages: Some(std::sync::Arc::new(Vec::new())),
+                runs: std::sync::Arc::new(Vec::new()),
+                is_private: true,
+                private_dirty_in_device: true,
                 gather_plan: None,
                 full_scatter_plan: None,
                 partial_scatter_plans: super::PartialScatterPlanCache::default(),
