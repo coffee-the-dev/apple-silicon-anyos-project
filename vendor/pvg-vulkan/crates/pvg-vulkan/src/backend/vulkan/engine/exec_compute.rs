@@ -2667,7 +2667,7 @@ pub(crate) unsafe fn execute_compute_inner(
                                     private_dirty_in_device: false,
                                     gather_plan: None,
                                     full_scatter_plan: None,
-                                    partial_scatter_plan: None,
+                                    partial_scatter_plans: PartialScatterPlanCache::default(),
                                     dirty_ranges: Vec::new(),
                                     last_touch_ms: now_ms,
                                 },
