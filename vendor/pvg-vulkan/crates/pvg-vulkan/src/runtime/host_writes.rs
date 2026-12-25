@@ -124,6 +124,71 @@ impl HostWriteVerdict {
     }
 }
 
+/// Exact page-level answer from [`HostWrites::written_pages_since`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostWriteDelta {
+    /// No recorded host write touched any of the requested pages since `since`.
+    Quiet,
+    /// Exact, sorted, deduplicated subset of requested pages written since
+    /// `since` (non-empty and `<= max_pages`).
+    Pages(Vec<u64>),
+    /// Cannot narrow to `<= max_pages` exact pages (`Unnamed`, `Forgotten`, or
+    /// more than `max_pages` distinct pages overlapped) — caller must fail
+    /// closed with a full re-gather.
+    FullInvalidation,
+}
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+/// Fast deterministic integer hasher for page-aligned guest physical addresses.
+///
+/// `PageEpochs` inserts tens of thousands of page GPAs per writable compute
+/// dispatch and probes hundreds to thousands per sampled bind. Using SipHash-1-3
+/// (std's default `RandomState`) burns unnecessary CPU on trusted internal GPA
+/// keys; a single-multiply SplitMix-style mixer keeps bulk page updates and
+/// witness checks sub-millisecond while distributing 4 KiB / 16 KiB aligned
+/// addresses uniformly across hash buckets.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageHashBuilder;
+
+pub(crate) struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut x = self.0 ^ i;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+impl BuildHasher for PageHashBuilder {
+    type Hasher = PageHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        PageHasher(0x517c_c1b7_2722_0a95)
+    }
+}
+
 /// A per-page last-write record: the answer [`HostWrites`] gives.
 ///
 /// # It replaced a ring, and the number that retired the ring was fourteen
@@ -156,7 +221,7 @@ impl HostWriteVerdict {
 #[derive(Default, Debug)]
 struct PageEpochs {
     /// Last epoch at which this device wrote each page it has ever written.
-    last_write: std::collections::HashMap<u64, u64>,
+    last_write: HashMap<u64, u64, PageHashBuilder>,
     /// Newest write that could not name its pages. Fail-closed for any reader
     /// older than it, exactly as the ring's `Unknown` entry is.
     unnamed_at: u64,
@@ -180,13 +245,59 @@ impl PageEpochs {
     const PAGES: usize = 1 << 20;
 
     fn note_pages(&mut self, pages: &[u64], epoch: u64) {
-        if self.last_write.len().saturating_add(pages.len()) > Self::PAGES {
+        self.note_page_slices(&[pages], epoch);
+    }
+
+    fn note_page_slices(&mut self, slices: &[&[u64]], epoch: u64) {
+        let total: usize = slices.iter().fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if total > Self::PAGES {
+            // A single write larger than the map bound cannot be retained
+            // whole; fail closed for every reader older than this write.
             self.last_write.clear();
             self.reset_at = epoch;
+            self.unnamed_at = epoch;
             crate::runtime::drain::note_store_route("hw_shadow_reset");
+            return;
         }
-        for &p in pages {
-            self.last_write.insert(p, epoch);
+        // Fast path: even if every incoming page is new, the map stays within
+        // `Self::PAGES`, so no per-page capacity check is needed.
+        if self.last_write.len().saturating_add(total) <= Self::PAGES {
+            for slice in slices {
+                for &p in *slice {
+                    self.last_write.insert(p, epoch);
+                }
+            }
+            return;
+        }
+        // Near-cap path: updating already-tracked pages must not trigger a
+        // spurious whole-map reset when a hot working set rewrites the same
+        // buffers repeatedly. Clear only if a genuinely new page would push
+        // `last_write` past `Self::PAGES`, and re-record everything written in
+        // this call so no page of the current write is lost after the clear.
+        let mut reset_done = false;
+        for (si, slice) in slices.iter().enumerate() {
+            for (pi, &p) in slice.iter().enumerate() {
+                if let Some(slot) = self.last_write.get_mut(&p) {
+                    *slot = epoch;
+                } else if self.last_write.len() < Self::PAGES {
+                    self.last_write.insert(p, epoch);
+                } else {
+                    self.last_write.clear();
+                    self.reset_at = epoch;
+                    if !reset_done {
+                        crate::runtime::drain::note_store_route("hw_shadow_reset");
+                        reset_done = true;
+                    }
+                    for prev in &slices[..si] {
+                        for &pp in *prev {
+                            self.last_write.insert(pp, epoch);
+                        }
+                    }
+                    for &pp in &slice[..=pi] {
+                        self.last_write.insert(pp, epoch);
+                    }
+                }
+            }
         }
     }
 
@@ -209,6 +320,36 @@ impl PageEpochs {
             return HostWriteVerdict::Overlap;
         }
         HostWriteVerdict::Quiet
+    }
+
+    /// Bounded exact page delta since `since`, failing closed on `unnamed_at`,
+    /// `reset_at`, or whenever more than `max_pages` distinct pages overlapped.
+    fn delta(&self, since: u64, pages: &[u64], max_pages: usize) -> HostWriteDelta {
+        if since < self.unnamed_at || since < self.reset_at {
+            return HostWriteDelta::FullInvalidation;
+        }
+        let mut dirty: Vec<u64> = Vec::new();
+        for &p in pages {
+            if self.last_write.get(&p).is_some_and(|&e| e > since) {
+                dirty.push(p);
+                if dirty.len() > max_pages {
+                    dirty.sort_unstable();
+                    dirty.dedup();
+                    if dirty.len() > max_pages {
+                        return HostWriteDelta::FullInvalidation;
+                    }
+                }
+            }
+        }
+        if dirty.is_empty() {
+            return HostWriteDelta::Quiet;
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        if dirty.len() > max_pages {
+            return HostWriteDelta::FullInvalidation;
+        }
+        HostWriteDelta::Pages(dirty)
     }
 }
 
@@ -254,6 +395,17 @@ impl HostWrites {
         self.pages.note_pages(&pages, self.epoch);
     }
 
+    /// Record one atomic write spanning multiple page slices (page-aligned guest
+    /// addresses) without copying them into an intermediate `Vec`.
+    ///
+    /// Used by writers such as compute buffer scatter that already hold cached
+    /// `Arc<Vec<u64>>` page lists for each writable buffer and want one epoch
+    /// advance covering all written buffers in the dispatch.
+    pub fn note_page_slices(&mut self, slices: &[&[u64]]) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pages.note_page_slices(slices, self.epoch);
+    }
+
     /// Record a write whose pages are not known. Invalidates every reader older
     /// than it.
     pub fn note_unknown(&mut self) {
@@ -277,7 +429,30 @@ impl HostWrites {
     /// state is needed and a mapping re-pointed afterwards cannot make the
     /// answer wrong.
     pub fn wrote_any_since(&self, since: u64, pages: &[u64]) -> HostWriteVerdict {
+        // Fast path: no host writes at all have occurred since `since`.
+        // Because `unnamed_at <= epoch`, `reset_at <= epoch`, and every
+        // `last_write` entry has `e <= epoch`, `since == self.epoch` implies
+        // `Quiet` in O(1) without scanning tens of thousands of page GPAs.
+        if since == self.epoch {
+            return HostWriteVerdict::Quiet;
+        }
         self.pages.verdict(since, pages)
+    }
+
+    /// Return the exact sorted, deduplicated subset of `pages` written by this
+    /// device since `since` when at most `max_pages` distinct pages overlapped,
+    /// or [`HostWriteDelta::FullInvalidation`] when `Unnamed`, `Forgotten`, or
+    /// the overlap exceeds `max_pages`.
+    pub fn written_pages_since(
+        &self,
+        since: u64,
+        pages: &[u64],
+        max_pages: usize,
+    ) -> HostWriteDelta {
+        if since == self.epoch {
+            return HostWriteDelta::Quiet;
+        }
+        self.pages.delta(since, pages, max_pages)
     }
 
 }
@@ -422,5 +597,107 @@ mod tests {
             assert!(v.wrote(), "{v:?}");
         }
         assert!(!HostWriteVerdict::Quiet.wrote());
+    }
+
+    /// Multiple page slices recorded in one dispatch advance the epoch once,
+    /// invalidate any overlapping reader, and leave disjoint readers quiet.
+    #[test]
+    fn note_page_slices_invalidates_only_overlapping_pages_in_one_epoch() {
+        let mut w = HostWrites::default();
+        let mark = w.epoch();
+        let a = [10 * P, 11 * P];
+        let b = [40 * P, 41 * P];
+        w.note_page_slices(&[&a, &b]);
+        assert_eq!(w.epoch(), mark + 1);
+        assert_eq!(w.wrote_any_since(mark, &[3 * P, 4 * P]), HostWriteVerdict::Quiet);
+        assert_eq!(w.wrote_any_since(mark, &[3 * P, 11 * P]), HostWriteVerdict::Overlap);
+        assert_eq!(w.wrote_any_since(mark, &[40 * P, 99 * P]), HostWriteVerdict::Overlap);
+        assert_eq!(w.wrote_any_since(w.epoch(), &[10 * P, 41 * P]), HostWriteVerdict::Quiet);
+    }
+
+    /// Rewriting already-tracked pages when the map is at `PageEpochs::PAGES`
+    /// must update their epochs in place instead of spuriously resetting the
+    /// whole table and refusing unrelated quiet readers.
+    #[test]
+    fn rewriting_existing_pages_at_capacity_does_not_reset_unrelated_readers() {
+        let mut s = PageEpochs::default();
+        let pages: Vec<u64> = (0..PageEpochs::PAGES as u64).map(|i| i * P).collect();
+        s.note_pages(&pages, 1);
+        let mark = 1;
+        // Rewrite a subset of already-present pages at epoch 2.
+        s.note_page_slices(&[&[10 * P, 11 * P], &[20 * P]], 2);
+        assert_eq!(s.last_write.len(), PageEpochs::PAGES);
+        assert_eq!(s.verdict(mark, &[3 * P]), HostWriteVerdict::Quiet);
+        assert_eq!(s.verdict(mark, &[11 * P]), HostWriteVerdict::Overlap);
+        assert_eq!(s.verdict(mark, &[20 * P]), HostWriteVerdict::Overlap);
+    }
+
+    /// A single write larger than `PageEpochs::PAGES` fails closed rather than
+    /// retaining a partial page set.
+    #[test]
+    fn a_single_write_above_capacity_fails_closed() {
+        let mut s = PageEpochs::default();
+        let huge = vec![0u64; PageEpochs::PAGES + 1];
+        s.note_pages(&huge, 5);
+        assert_eq!(s.verdict(4, &[999 * P]), HostWriteVerdict::Unnamed);
+        assert_eq!(s.verdict(5, &[999 * P]), HostWriteVerdict::Quiet);
+    }
+
+    /// Asking at the current `epoch()` always returns `Quiet` in O(1), even
+    /// right after an unnamed write or capacity reset.
+    #[test]
+    fn current_epoch_is_always_quiet_after_named_and_unnamed_writes() {
+        let mut w = HostWrites::default();
+        assert_eq!(w.wrote_any_since(w.epoch(), &[P, 2 * P]), HostWriteVerdict::Quiet);
+        w.note_unknown();
+        assert_eq!(w.wrote_any_since(w.epoch(), &[P, 2 * P]), HostWriteVerdict::Quiet);
+        w.note_pages(vec![P, 2 * P]);
+        assert_eq!(w.wrote_any_since(w.epoch(), &[P, 2 * P]), HostWriteVerdict::Quiet);
+    }
+
+    /// `written_pages_since` returns exact sorted deduplicated pages within
+    /// `max_pages`, and fails closed on `Unnamed`, `Forgotten`, or overflow.
+    #[test]
+    fn written_pages_since_returns_exact_bounded_delta_and_fails_closed() {
+        let mut w = HostWrites::default();
+        // ~1.13 GiB at 16 KiB pages = 72,576 pages: verify large buffers work
+        // without triggering `PageEpochs::PAGES` reset or overflow.
+        let p16 = 16 * 1024u64;
+        let big: Vec<u64> = (100u64..100 + 72_576).map(|i| i * p16).collect();
+        let mark = w.epoch();
+        assert_eq!(w.written_pages_since(mark, &big, 16), HostWriteDelta::Quiet);
+
+        // External write to 2 pages inside the 72,576-page buffer + 1 outside.
+        w.note_pages(vec![105 * p16, 50_000 * p16, 999_999 * p16]);
+        assert_eq!(
+            w.written_pages_since(mark, &big, 4),
+            HostWriteDelta::Pages(vec![105 * p16, 50_000 * p16])
+        );
+        // Duplicate GPAs in `pages` deduplicate against `max_pages`.
+        assert_eq!(
+            w.written_pages_since(mark, &[105 * p16, 105 * p16, 50_000 * p16], 2),
+            HostWriteDelta::Pages(vec![105 * p16, 50_000 * p16])
+        );
+        // Exceeding `max_pages` fails closed.
+        assert_eq!(
+            w.written_pages_since(mark, &big, 1),
+            HostWriteDelta::FullInvalidation
+        );
+        assert_eq!(
+            w.written_pages_since(mark, &big, 0),
+            HostWriteDelta::FullInvalidation
+        );
+
+        // Unnamed write fails closed for every older mark.
+        let mark2 = w.epoch();
+        w.note_unknown();
+        assert_eq!(
+            w.written_pages_since(mark2, &big, 16),
+            HostWriteDelta::FullInvalidation
+        );
+        assert_eq!(
+            w.written_pages_since(w.epoch(), &big, 16),
+            HostWriteDelta::Quiet
+        );
     }
 }

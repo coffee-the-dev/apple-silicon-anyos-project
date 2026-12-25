@@ -21,6 +21,12 @@ pub enum ComputeValidationDecline {
     EmptyStorageBuffer {
         binding: u32,
     },
+    StorageBufferRangeOutOfBounds {
+        binding: u32,
+        offset: u64,
+        range: u64,
+        content_len: u64,
+    },
     DuplicateSampledImageBinding {
         binding: u32,
     },
@@ -68,6 +74,9 @@ impl Decline for ComputeValidationDecline {
                 "vk_compute_validate_duplicate_storage_buffer_binding"
             }
             Self::EmptyStorageBuffer { .. } => "vk_compute_validate_empty_storage_buffer",
+            Self::StorageBufferRangeOutOfBounds { .. } => {
+                "vk_compute_validate_storage_buffer_range_oob"
+            }
             Self::DuplicateSampledImageBinding { .. } => {
                 "vk_compute_validate_duplicate_sampled_image_binding"
             }
@@ -97,6 +106,17 @@ impl Decline for ComputeValidationDecline {
             | Self::DuplicateStorageImageBinding { binding } => {
                 vec![("binding", binding.to_string())]
             }
+            Self::StorageBufferRangeOutOfBounds {
+                binding,
+                offset,
+                range,
+                content_len,
+            } => vec![
+                ("binding", binding.to_string()),
+                ("offset", offset.to_string()),
+                ("range", range.to_string()),
+                ("content_len", content_len.to_string()),
+            ],
             Self::SampledZeroGeometry {
                 binding,
                 width,
@@ -153,6 +173,12 @@ mod tests {
             ComputeValidationDecline::ZeroGrid { grid: [1, 0, 1] },
             ComputeValidationDecline::DuplicateStorageBufferBinding { binding: 0 },
             ComputeValidationDecline::EmptyStorageBuffer { binding: 0 },
+            ComputeValidationDecline::StorageBufferRangeOutOfBounds {
+                binding: 0,
+                offset: 16,
+                range: 32,
+                content_len: 40,
+            },
             ComputeValidationDecline::DuplicateSampledImageBinding { binding: 32 },
             ComputeValidationDecline::SampledZeroGeometry {
                 binding: 32,
@@ -202,7 +228,7 @@ mod tests {
         // non-2D image shape. A compute texture binding is one flat plane
         // window or one linear GVA level, so there is no slice or depth axis
         // for a request to get wrong.
-        assert_eq!(before, 14, "the compute validator's reason census moved");
+        assert_eq!(before, 15, "the compute validator's reason census moved");
         assert_eq!(before, slugs.len(), "duplicate compute-validation slug");
     }
 

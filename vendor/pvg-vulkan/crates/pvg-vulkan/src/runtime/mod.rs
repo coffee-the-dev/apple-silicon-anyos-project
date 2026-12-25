@@ -29,6 +29,10 @@ pub mod chain_phase;
 // that makes each one greppable.
 #[allow(clippy::result_large_err, clippy::large_enum_variant)]
 pub mod compute_exec;
+/// Residency witness for large scattered compute buffers (skips redundant
+/// pre-dispatch guest gathers when guest CPU and external host writes are quiet).
+#[cfg(feature = "backend-vulkan")]
+pub mod compute_buffer_witness;
 /// Multi-record compute encoder session (control-flow SPI + ICB execute).
 // See the note on `backend::metal`: `Status` is a 264-byte `Copy` payload
 // carried on failure paths, and boxing it would cost the refusal vocabulary

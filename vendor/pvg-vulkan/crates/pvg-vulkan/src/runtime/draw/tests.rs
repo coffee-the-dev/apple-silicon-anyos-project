@@ -6000,3 +6000,283 @@ fn only_a_statically_used_texture_gap_is_given_a_neutral_image() {
     // Nothing flagged, nothing substituted — the hot path.
     assert!(frag_unbound_textures_to_neutralize(&[]).is_empty());
 }
+
+/// Opcode-9 buffer-backed textures (`>= 64 KiB`) take the zero-copy `GuestRuns`
+/// + `gather_witness` rail, cache their address walk in `state.bound_buffers`,
+/// stay `Vouched` across disjoint host writes (e.g. another task's compute
+/// dispatches), and soundly invalidate on overlapping host writes or guest CPU
+/// writes.
+#[test]
+#[cfg(feature = "backend-vulkan")]
+fn buffer_texture_zero_copy_vouches_across_disjoint_writes_and_invalidates_on_overlap_or_guest_store() {
+    use crate::contract::endian::{st32, st64};
+    use crate::contract::gva::{DIRECTORY_DEPTH, DIRECTORY_ROOT_PFN};
+    use crate::model::PAGE_SHIFT_ARM64E;
+    use crate::runtime::decode::resource::{
+        list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, OBJECT_TYPE_BUFFER, RESOURCE_PAGE_SHIFT,
+    };
+    use crate::runtime::gather_witness::GatherVouch;
+    use crate::runtime::gva_mem::write_task_gva_arm64e;
+    use crate::runtime::heap_query::TextureDescriptor as HeapTextureDescriptor;
+
+    let mut host = FakeHost::new();
+    host.stable_map_pages = true;
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let page_size = state.page_size();
+    // Single contiguous guest RAMBlock covering PFNs 0..48 (768 KiB) so
+    // `FakeHost::map_pages` hands back stable aliases across multi-page runs.
+    host.map_range(0, 48 * page_size as usize, 0);
+    let dir_pfn = 2u32;
+    let root_pfn = 3u32;
+    let mut d = [0u8; 8];
+    st32(&mut d[DIRECTORY_ROOT_PFN as usize..], root_pfn);
+    st32(&mut d[DIRECTORY_DEPTH as usize..], 1);
+    host.write_gpa((dir_pfn as u64) << PAGE_SHIFT_ARM64E, &d)
+        .unwrap();
+    for i in 0..24u32 {
+        let mut pte = [0u8; 4];
+        st32(&mut pte, 4 + i);
+        host.write_gpa(((root_pfn as u64) << PAGE_SHIFT_ARM64E) + (i as u64) * 4, &pte)
+            .unwrap();
+    }
+    state.define_task(1, 0x1000, dir_pfn);
+    assert!(state.set_object_list(1, 0, 32));
+
+    let buf_ref = 7u32;
+    let tex_ref = 8u32;
+    let buf_pfn = 6u32;
+    let buf_size = 10u64 * page_size; // 160 KiB at GVA pages 6..16
+    let mut bdesc = vec![0u8; 16];
+    st64(&mut bdesc[0..], buf_size);
+    st32(&mut bdesc[8..], buf_pfn);
+    let bdesc_gva = 2u64 << RESOURCE_PAGE_SHIFT;
+    write_task_gva_arm64e(&mut host, &state.tasks[1], bdesc_gva, &bdesc);
+    {
+        let off = list_object_entry_offset(buf_ref, 32).unwrap();
+        let mut le = [0u8; OBJECT_LIST_ENTRY_LEN];
+        let packed = (OBJECT_TYPE_BUFFER as u32) | (16u32 << 8);
+        st32(&mut le[0..], packed);
+        le[4..12].copy_from_slice(&bdesc_gva.to_le_bytes());
+        write_task_gva_arm64e(&mut host, &state.tasks[1], off, &le);
+    }
+
+    // 256×128 BGRA8 with padded stride 1088 B (272 texels/row):
+    // span = 127 * 1088 + 1024 = 139_200 B (> 64 KiB floor, fits in 160 KiB).
+    let bt = BufferTextureDescriptor {
+        new_texture_ref: tex_ref,
+        buffer_ref: buf_ref,
+        offset: 256,
+        bytes_per_row: 1088,
+        desc: HeapTextureDescriptor {
+            texture_type: 2,
+            framebuffer_only: false,
+            is_drawable: false,
+            allow_gpu_optimized_contents: false,
+            usage: 1,
+            pixel_format: MTL_FORMAT_BGRA8_UNORM,
+            width: 256,
+            height: 128,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            resource_options: 0,
+            protection_options: 0,
+            swizzle: None,
+        },
+    };
+    let expected_span = 127u64 * 1088 + 256 * 4;
+
+    // 1. First bind resolves via zero-copy `GuestRuns`, mints a Fresh identity,
+    //    sets padded `row_length_texels`, and caches the walk in `bound_buffers`.
+    let (w, h, first) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .expect("large BGRA8 buffer texture must take zero-copy rail");
+    assert_eq!((w, h), (256, 128));
+    let SampledSourceRequest::GuestRuns(src1, fmt1, id1, vouch1, _) = first else {
+        panic!("expected GuestRuns for >= 64 KiB buffer texture");
+    };
+    assert_eq!(src1.total_len, expected_span);
+    assert_eq!(src1.row_length_texels, 272);
+    assert_eq!(fmt1.layout, TexelLayout::Bgra8);
+    assert_eq!(vouch1, GatherVouch::Fresh);
+    let maps_after_first = host.map_pages_calls;
+    assert!(maps_after_first > 0);
+
+    // 2. Second bind hits `bound_buffers` (0 new `map_pages` calls) and returns
+    //    `GatherVouch::Vouched` with the identical `(key, generation)`.
+    let (_, _, second) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .expect("second bind must hit zero-copy rail");
+    let SampledSourceRequest::GuestRuns(_, _, id2, vouch2, _) = second else {
+        panic!("expected GuestRuns on repeat bind");
+    };
+    assert_eq!(
+        host.map_pages_calls, maps_after_first,
+        "repeat bind must reuse bound_buffers without re-walking page tables"
+    );
+    assert_eq!(vouch2, GatherVouch::Vouched);
+    assert_eq!(id2, id1);
+
+    // 3. Disjoint compute write to pages outside the buffer texture's GPAs
+    //    must keep the buffer texture's witness `Vouched` with identical id.
+    let bound_gpas = state
+        .bound_buffers
+        .get(1, buf_ref, bt.offset, Some(expected_span))
+        .expect("buffer texture resolution cached in bound_buffers")
+        .gpas
+        .clone();
+    let disjoint_gpa = bound_gpas.iter().copied().max().unwrap() + 16 * state.page_size();
+    state.note_host_wrote_page_slices(&[&[disjoint_gpa]]);
+
+    let (_, _, third) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .expect("bind after disjoint write must resolve");
+    let SampledSourceRequest::GuestRuns(_, _, id3, vouch3, _) = third else {
+        panic!("expected GuestRuns");
+    };
+    assert_eq!(vouch3, GatherVouch::Vouched);
+    assert_eq!(id3, id1);
+
+    // 4. Overlapping host write (e.g. cross-task shared buffer/IOSurface) MUST
+    //    invalidate the witness and spend a fresh generation.
+    state.note_host_wrote_page_slices(&[&[bound_gpas[3]]]);
+    let (_, _, fourth) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .expect("bind after overlapping host write must resolve");
+    let SampledSourceRequest::GuestRuns(_, _, id4, vouch4, _) = fourth else {
+        panic!("expected GuestRuns");
+    };
+    assert_eq!(vouch4, GatherVouch::Fresh);
+    assert_ne!(id4.generation, id1.generation);
+
+    // 5. Next quiet bind re-vouches under `id4`, then a guest CPU write into
+    //    the backing buffer invalidates it again.
+    let (_, _, fifth) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .unwrap();
+    let SampledSourceRequest::GuestRuns(_, _, id5, vouch5, _) = fifth else {
+        panic!("expected GuestRuns");
+    };
+    assert_eq!(vouch5, GatherVouch::Vouched);
+    assert_eq!(id5, id4);
+
+    host.guest_wrote_page(bound_gpas[0]);
+    let (_, _, sixth) = try_buffer_texture_sample_zero_copy_with_filter(
+        &mut state,
+        &mut host,
+        1,
+        tex_ref,
+        &bt,
+        |_| true,
+    )
+    .unwrap();
+    let SampledSourceRequest::GuestRuns(_, _, id6, vouch6, _) = sixth else {
+        panic!("expected GuestRuns");
+    };
+    assert_eq!(vouch6, GatherVouch::Fresh);
+    assert_ne!(id6.generation, id4.generation);
+}
+
+/// The CPU fallback `load_buffer_texture_rgba` must bound its read to the
+/// texture's own `span` (`Some(span)`), so a small texture sub-allocated at the
+/// front of a large `MTLBuffer` whose tail pages are unmapped still loads
+/// cleanly without reading past `span`.
+#[test]
+fn load_buffer_texture_rgba_reads_only_texture_span_from_large_buffer() {
+    use crate::contract::endian::{st32, st64};
+    use crate::model::PAGE_SHIFT_ARM64E;
+    use crate::runtime::decode::resource::{
+        list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, OBJECT_TYPE_BUFFER, RESOURCE_PAGE_SHIFT,
+    };
+    use crate::runtime::gva_mem::{define_task_pages_arm64e, write_task_gva_arm64e};
+    use crate::runtime::heap_query::TextureDescriptor as HeapTextureDescriptor;
+
+    let mut host = FakeHost::new();
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    // Map only GVA pages 0..4 (64 KiB) while the buffer descriptor declares
+    // 1 MiB starting at GVA page 2 (so pages 4..66 of the buffer are unmapped).
+    define_task_pages_arm64e(&mut host, &mut state, 4, 4);
+    assert!(state.set_object_list(1, 0, 32));
+
+    let buf_ref = 9u32;
+    let tex_ref = 10u32;
+    let buf_pfn = 2u32;
+    let declared_buf_size = 1024 * 1024u64;
+    let mut bdesc = vec![0u8; 16];
+    st64(&mut bdesc[0..], declared_buf_size);
+    st32(&mut bdesc[8..], buf_pfn);
+    let bdesc_gva = 1u64 << RESOURCE_PAGE_SHIFT;
+    write_task_gva_arm64e(&mut host, &state.tasks[1], bdesc_gva, &bdesc);
+    {
+        let off = list_object_entry_offset(buf_ref, 32).unwrap();
+        let mut le = [0u8; OBJECT_LIST_ENTRY_LEN];
+        let packed = (OBJECT_TYPE_BUFFER as u32) | (16u32 << 8);
+        st32(&mut le[0..], packed);
+        le[4..12].copy_from_slice(&bdesc_gva.to_le_bytes());
+        write_task_gva_arm64e(&mut host, &state.tasks[1], off, &le);
+    }
+
+    // Write a 2×2 BGRA8 pixel block at the start of the buffer (16 bytes).
+    let buf_gva = (buf_pfn as u64) << RESOURCE_PAGE_SHIFT;
+    let bgra = [0x10u8, 0x20, 0x30, 0xff].repeat(4);
+    write_task_gva_arm64e(&mut host, &state.tasks[1], buf_gva, &bgra);
+
+    let bt = BufferTextureDescriptor {
+        new_texture_ref: tex_ref,
+        buffer_ref: buf_ref,
+        offset: 0,
+        bytes_per_row: 8,
+        desc: HeapTextureDescriptor {
+            texture_type: 2,
+            framebuffer_only: false,
+            is_drawable: false,
+            allow_gpu_optimized_contents: false,
+            usage: 1,
+            pixel_format: MTL_FORMAT_BGRA8_UNORM,
+            width: 2,
+            height: 2,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            resource_options: 0,
+            protection_options: 0,
+            swizzle: None,
+        },
+    };
+    let (w, h, rgba) = load_buffer_texture_rgba(&state, &host, 1, tex_ref, &bt)
+        .expect("bounded span read must succeed without touching unmapped buffer tail");
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(&rgba[..4], &[0x30, 0x20, 0x10, 0xff]);
+}

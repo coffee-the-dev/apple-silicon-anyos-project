@@ -630,13 +630,15 @@ pub fn device_drain(id: u64) -> bool {
     // ack that fired only when the window took a fresh frame would wedge on the
     // first repeated present.
     //
-    // Without a window the QEMU console owns the paint: `enqueue_present_scanout`
-    // enqueued the `ScanoutUpdate`, `host_action_yield` stays set, the flag below
-    // arms `present_action_pending`, and `device_scanout_copy` both paints and
-    // acks. Pre-acking here would let `device_scanout_copy`'s nonblocking
-    // `try_lock` path swallow the paint as `Unchanged` under worker contention —
-    // the frozen-console class this split fixes.
-    if device.state.present.window_active {
+    // Without a window the QEMU console owns the paint unless the operator
+    // explicitly enabled `PVG_VULKAN_HEADLESS_DISCARD_SCANOUT=1` (e.g. under
+    // `-display none` where no DisplayChangeListener consumes `ScanoutUpdate`).
+    // In both window-active and headless-discard modes no `ScanoutUpdate` was
+    // enqueued, so acking here releases `unpainted_presents` and
+    // `host_action_yield` without stalling on a console paint BH.
+    let headless_discard = !device.state.present.window_active
+        && crate::env::switch(crate::env::HEADLESS_DISCARD_SCANOUT) == crate::env::Switch::On;
+    if device.state.present.window_active || headless_discard {
         crate::runtime::drain::note_present_paint_consumed(&mut device.state);
     }
     if device.state.pending.host_action_yield {

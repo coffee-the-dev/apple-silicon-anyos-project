@@ -4893,6 +4893,122 @@ fn compute_pipeline_info_query_writes_the_packed_tahoe_reply() {
     assert!(info.thread_execution_width > 0);
 }
 
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn compute_pipeline_info_enqueues_nonblocking_prewarm_at_max_threads() {
+    use crate::runtime::decode::resource::{
+        list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, OBJECT_TYPE_FUNCTION,
+        OBJECT_TYPE_POOLED_BUFFER, OBJECT_TYPE_TYPE7, PIPELINE_TAG_KERNEL_FUNC,
+        RESOURCE_PAGE_SHIFT, TYPE7_FIRST_TLVS, TYPE7_OBJECT_COMPUTE_PIPELINE,
+    };
+    use crate::runtime::gva_mem;
+    use crate::runtime::mtlb::AIR_WRAP_MAGIC;
+
+    crate::runtime::m2v_cache::reset_for_test();
+    crate::runtime::m2v_cache::set_worker_running_for_test(true);
+
+    let mut host = FakeHost::new();
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    gva_mem::define_task_pages_arm64e(&mut host, &mut state, 4, 10);
+    assert!(state.set_object_list(1, 0, 32));
+
+    // Synthetic MTLB containing a valid LLVM BitcodeWrapper header (0x0b17c0de)
+    // wrapping 16 payload bytes (total wrapped AIR length = 0x14 + 16 = 36).
+    let mut mtlb = Vec::new();
+    mtlb.extend_from_slice(&AIR_WRAP_MAGIC);
+    mtlb.extend_from_slice(&0u32.to_le_bytes()); // version
+    mtlb.extend_from_slice(&0x14u32.to_le_bytes()); // offset
+    mtlb.extend_from_slice(&16u32.to_le_bytes()); // bitcode size
+    mtlb.extend_from_slice(&0u32.to_le_bytes()); // cpu_type
+    mtlb.extend_from_slice(&[0x42, 0x43, 0xc0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    const FUNC_REF: u32 = 4;
+    const PIPE_REF: u32 = 5;
+    const BUF_REF: u32 = 7;
+    const BUF_HANDLE: u32 = 6;
+    let blob_gva = 5u64 << RESOURCE_PAGE_SHIFT;
+    gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], blob_gva, &mtlb);
+
+    // Type-6 function descriptor.
+    let mut fdesc = vec![0u8; 32];
+    st64(&mut fdesc[0..], blob_gva);
+    st32(&mut fdesc[8..], mtlb.len() as u32);
+    let fdesc_gva = 0x100u64;
+    gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], fdesc_gva, &fdesc);
+    let mut fentry = [0u8; OBJECT_LIST_ENTRY_LEN];
+    st32(&mut fentry[0..], u32::from(OBJECT_TYPE_FUNCTION) | (32u32 << 8));
+    fentry[4..12].copy_from_slice(&fdesc_gva.to_le_bytes());
+    gva_mem::write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        list_object_entry_offset(FUNC_REF, 32).unwrap(),
+        &fentry,
+    );
+
+    // Type-7 compute pipeline descriptor referencing FUNC_REF.
+    let mut pdesc = vec![0u8; 32];
+    st32(&mut pdesc[0..], TYPE7_OBJECT_COMPUTE_PIPELINE);
+    st32(&mut pdesc[4..], 32);
+    pdesc[TYPE7_FIRST_TLVS] = 1;
+    pdesc[TYPE7_FIRST_TLVS + 1] = PIPELINE_TAG_KERNEL_FUNC;
+    pdesc[TYPE7_FIRST_TLVS + 2] = 4;
+    st32(&mut pdesc[TYPE7_FIRST_TLVS + 3..], FUNC_REF);
+    let pdesc_gva = 0x140u64;
+    gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], pdesc_gva, &pdesc);
+    let mut pentry = [0u8; OBJECT_LIST_ENTRY_LEN];
+    st32(&mut pentry[0..], u32::from(OBJECT_TYPE_TYPE7) | (32u32 << 8));
+    pentry[4..12].copy_from_slice(&pdesc_gva.to_le_bytes());
+    gva_mem::write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        list_object_entry_offset(PIPE_REF, 32).unwrap(),
+        &pentry,
+    );
+
+    // Pooled reply scratch buffer.
+    let desc_gva = 0x1a0u64;
+    let mut desc = vec![0u8; 12];
+    st64(&mut desc, 64);
+    st32(&mut desc[8..], BUF_HANDLE);
+    gva_mem::write_task_gva_arm64e(&mut host, &state.tasks[1], desc_gva, &desc);
+    let mut entry = [0u8; OBJECT_LIST_ENTRY_LEN];
+    st32(
+        &mut entry,
+        u32::from(OBJECT_TYPE_POOLED_BUFFER) | ((desc.len() as u32) << 8),
+    );
+    entry[4..12].copy_from_slice(&desc_gva.to_le_bytes());
+    gva_mem::write_task_gva_arm64e(
+        &mut host,
+        &state.tasks[1],
+        list_object_entry_offset(BUF_REF, 32).unwrap(),
+        &entry,
+    );
+
+    let mut command = [0u8; 24];
+    st32(
+        &mut command[0..],
+        pvg_vulkan_wire::ops::info::OPCODE_COMPUTE_PIPELINE_STATE_INFO,
+    );
+    st32(&mut command[4..], 24);
+    st32(&mut command[8..], PIPE_REF);
+    st32(&mut command[12..], BUF_REF);
+    st64(&mut command[16..], 0);
+
+    let mut out = ExecResult::default();
+    answer_compute_pipeline_info(&mut state, &mut host, 1, &command, &mut out);
+    assert_eq!((out.pipeline_info_ok, out.pipeline_info_fail), (1, 0));
+
+    let info = crate::runtime::drain::compute_pipeline_info();
+    let queued = crate::runtime::m2v_cache::prewarm_queue_snapshot_for_test();
+    assert_eq!(
+        queued,
+        vec![(PIPE_REF, Some([info.max_total_threads as u32, 1, 1]), mtlb.len())],
+        "compute_pipeline_info must enqueue non-blocking background prewarm at [max_total_threads, 1, 1]"
+    );
+
+    crate::runtime::m2v_cache::reset_for_test();
+}
+
 /// A render encoder's `updateFence:` and `waitForFence:` reach the render-fence
 /// domain.
 ///

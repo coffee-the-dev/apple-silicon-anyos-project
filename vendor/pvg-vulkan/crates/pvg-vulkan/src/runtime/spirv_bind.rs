@@ -35,11 +35,17 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_DECORATE_ID: u16 = 332;
 const OP_DECORATE_STRING: u16 = 5632;
 const OP_MEMBER_DECORATE_STRING: u16 = 5633;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_FUNCTION: u16 = 54;
 const OP_VARIABLE: u16 = 59;
@@ -867,6 +873,154 @@ pub fn buffer_access(words: &[u32], wanted_binding: u32) -> Option<BufferAccess>
     } else {
         BufferAccess::ReadOnly
     })
+}
+
+/// Prove structurally from the SPIR-V module that `StorageBuffer` descriptor
+/// `wanted_binding` has a fixed-size block type (no `OpTypeRuntimeArray`
+/// anywhere in its type tree, no opaque/pointer members, and no derived pointer
+/// used with `OpPtrAccessChain` / `OpInBoundsPtrAccessChain`, converted to
+/// integer via `OpConvertPtrToU`, or escaped via function call / return).
+///
+/// Must hold before narrowing a compute buffer bind using AIR
+/// `reflected_buffer_extent`, because metal2vulkan lowers indexed structs and
+/// raw pointer arithmetic carrying `air.buffer_size` to `OpTypeRuntimeArray`
+/// or `OpAccessChain` -> `OpPtrAccessChain` SSBOs whose actual extent exceeds
+/// `air.buffer_size`.
+pub fn buffer_is_fixed_size(words: &[u32], wanted_binding: u32) -> bool {
+    let Some(instrs) = instructions(words) else {
+        return false;
+    };
+    let Some(Root::One { id: root, bound }) =
+        descriptor_root(words, &instrs, wanted_binding, STORAGE_CLASS_STORAGE_BUFFER)
+    else {
+        return false;
+    };
+    let Ok(root_u32) = u32::try_from(root) else {
+        return false;
+    };
+
+    // Propagate every pointer derived from `root` (including through
+    // `OpCopyObject`, `OpSelect`, `OpPhi`, `OpAccessChain`, and generic casts)
+    // and fail closed if ANY derived pointer reaches `OpPtrAccessChain` /
+    // `OpInBoundsPtrAccessChain` / `OpConvertPtrToU` or escapes into a callee
+    // or return value.
+    let derived = propagate_derived(
+        words,
+        &instrs,
+        bound,
+        Some(root),
+        |opcode, word_count, i, derived| {
+            let marked = |id: u32| derived.get(id as usize).copied() == Some(true);
+            match opcode {
+                OP_ACCESS_CHAIN
+                | OP_IN_BOUNDS_ACCESS_CHAIN
+                | OP_PTR_ACCESS_CHAIN
+                | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                | OP_PTR_CAST_TO_GENERIC
+                | OP_GENERIC_CAST_TO_PTR
+                | OP_GENERIC_CAST_TO_PTR_EXPLICIT
+                    if word_count >= 4 =>
+                {
+                    marked(words[i + 3])
+                }
+                _ => false,
+            }
+        },
+    );
+    let is_derived = |id: u32| derived.get(id as usize).copied() == Some(true);
+
+    for &Instruction {
+        opcode,
+        word_count,
+        at: i,
+    } in &instrs
+    {
+        if matches!(
+            opcode,
+            OP_PTR_ACCESS_CHAIN | OP_IN_BOUNDS_PTR_ACCESS_CHAIN | OP_CONVERT_PTR_TO_U
+        ) && word_count >= 4
+            && is_derived(words[i + 3])
+        {
+            return false;
+        }
+        if opcode == OP_FUNCTION_CALL
+            && word_count >= 5
+            && words[i + 4..i + word_count].iter().copied().any(is_derived)
+        {
+            return false;
+        }
+        if opcode == OP_RETURN_VALUE && word_count >= 2 && is_derived(words[i + 1]) {
+            return false;
+        }
+    }
+
+    // Locate `OpVariable %ptr_ty %root StorageBuffer` -> `OpTypePointer %ptr_ty StorageBuffer %pointee`.
+    let mut root_ptr_ty = None;
+    let mut type_defs: std::collections::HashMap<u32, Instruction> =
+        std::collections::HashMap::new();
+    for &ins in &instrs {
+        match ins.opcode {
+            OP_VARIABLE if ins.word_count >= 4 && words[ins.at + 2] == root_u32 => {
+                if words[ins.at + 3] != STORAGE_CLASS_STORAGE_BUFFER {
+                    return false;
+                }
+                root_ptr_ty = Some(words[ins.at + 1]);
+            }
+            OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+                if ins.word_count >= 2 =>
+            {
+                type_defs.insert(words[ins.at + 1], ins);
+            }
+            _ => {}
+        }
+    }
+    let Some(ptr_ty) = root_ptr_ty else {
+        return false;
+    };
+    let Some(&ptr_ins) = type_defs.get(&ptr_ty) else {
+        return false;
+    };
+    if ptr_ins.opcode != OP_TYPE_POINTER
+        || ptr_ins.word_count < 4
+        || words[ptr_ins.at + 2] != STORAGE_CLASS_STORAGE_BUFFER
+    {
+        return false;
+    }
+    let pointee = words[ptr_ins.at + 3];
+
+    let mut stack = vec![pointee];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(ty_id) = stack.pop() {
+        if !visited.insert(ty_id) {
+            continue;
+        }
+        let Some(&ins) = type_defs.get(&ty_id) else {
+            return false;
+        };
+        match ins.opcode {
+            OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT => {}
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_ARRAY if ins.word_count >= 4 => {
+                stack.push(words[ins.at + 2]);
+            }
+            OP_TYPE_STRUCT => {
+                for k in 2..ins.word_count {
+                    stack.push(words[ins.at + k]);
+                }
+            }
+            // `OpTypeRuntimeArray` (unbounded array) or embedded `OpTypePointer`
+            // cannot be bounded by a static struct size.
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Reflect whether a storage image consumes its pre-dispatch contents.
@@ -4739,5 +4893,92 @@ mod tests {
         }
         assert_eq!(storage_image_bindings(&words), vec![32, 35]);
         assert_eq!(sampled_image_bindings(&words), vec![33]);
+    }
+
+    #[test]
+    fn buffer_is_fixed_size_distinguishes_static_struct_from_runtime_array_and_ptr_chain() {
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 40, 0];
+        // %1 = uint, %2 = vec4<uint>, %3 = fixed struct { %1, %2 }, %4 = runtime array<%1>,
+        // %5 = struct { %4 }
+        words.extend([(4u32 << 16) | OP_TYPE_INT as u32, 1, 32, 0]);
+        words.extend([(4u32 << 16) | OP_TYPE_VECTOR as u32, 2, 1, 4]);
+        words.extend([(4u32 << 16) | OP_TYPE_STRUCT as u32, 3, 1, 2]);
+        words.extend([(3u32 << 16) | OP_TYPE_RUNTIME_ARRAY as u32, 4, 1]);
+        words.extend([(3u32 << 16) | OP_TYPE_STRUCT as u32, 5, 4]);
+
+        // Binding 0: fixed struct %3 -> true
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            10,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            3,
+        ]);
+        words.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            10,
+            11,
+            STORAGE_CLASS_STORAGE_BUFFER,
+        ]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 11, DECORATION_BINDING, 0]);
+
+        // Binding 1: runtime-array struct %5 -> false
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            12,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            5,
+        ]);
+        words.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            12,
+            13,
+            STORAGE_CLASS_STORAGE_BUFFER,
+        ]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 13, DECORATION_BINDING, 1]);
+
+        // Binding 2: fixed struct %3, BUT indexed with OpPtrAccessChain on root -> false
+        words.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            10,
+            14,
+            STORAGE_CLASS_STORAGE_BUFFER,
+        ]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 14, DECORATION_BINDING, 2]);
+        words.extend([(5u32 << 16) | OP_PTR_ACCESS_CHAIN as u32, 10, 15, 14, 1]);
+
+        // Binding 3: fixed struct %3, OpAccessChain(root) -> OpPtrAccessChain(derived) -> false
+        words.extend([
+            (4u32 << 16) | OP_TYPE_POINTER as u32,
+            16,
+            STORAGE_CLASS_STORAGE_BUFFER,
+            1,
+        ]);
+        words.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            10,
+            17,
+            STORAGE_CLASS_STORAGE_BUFFER,
+        ]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 17, DECORATION_BINDING, 3]);
+        words.extend([(5u32 << 16) | OP_ACCESS_CHAIN as u32, 16, 18, 17, 1]);
+        words.extend([(5u32 << 16) | OP_PTR_ACCESS_CHAIN as u32, 16, 19, 18, 1]);
+
+        // Binding 4: fixed struct %3, derived pointer escapes via OpFunctionCall -> false
+        words.extend([
+            (4u32 << 16) | OP_VARIABLE as u32,
+            10,
+            20,
+            STORAGE_CLASS_STORAGE_BUFFER,
+        ]);
+        words.extend([(4u32 << 16) | OP_DECORATE as u32, 20, DECORATION_BINDING, 4]);
+        words.extend([(5u32 << 16) | OP_ACCESS_CHAIN as u32, 16, 21, 20, 1]);
+        words.extend([(5u32 << 16) | OP_FUNCTION_CALL as u32, 1, 22, 30, 21]);
+
+        assert!(buffer_is_fixed_size(&words, 0));
+        assert!(!buffer_is_fixed_size(&words, 1));
+        assert!(!buffer_is_fixed_size(&words, 2));
+        assert!(!buffer_is_fixed_size(&words, 3));
+        assert!(!buffer_is_fixed_size(&words, 4));
+        assert!(!buffer_is_fixed_size(&words, 99));
     }
 }

@@ -46,6 +46,9 @@ impl ResourcePools {
         // handles die with the device anyway), so no slot can still be reading:
         // release the whole graveyard regardless of what each handle waits on.
         self.release_graveyard(device, SlotMask::MAX);
+        for handle in std::mem::take(&mut self.cur_entry_disposals) {
+            self.destroy_deferred_handle(device, handle);
+        }
         for list in self.staging_free.values_mut() {
             for s in list.drain(..) {
                 release_buffer_slot(device, &mut self.slabs, s);
@@ -62,6 +65,20 @@ impl ResourcePools {
         for s in self.gather_live.drain(..) {
             release_buffer_slot(device, &mut self.slabs, s);
         }
+        for (_, entry) in self.compute_buffer_cache.drain() {
+            release_buffer_slot(device, &mut self.slabs, entry.slot);
+            if let Some(plan) = entry.gather_plan {
+                release_buffer_slot(device, &mut self.slabs, plan.runs_slot);
+            }
+            if let Some(plan) = entry.full_scatter_plan {
+                release_buffer_slot(device, &mut self.slabs, plan.runs_slot);
+            }
+            if let Some((_, plan)) = entry.partial_scatter_plan {
+                release_buffer_slot(device, &mut self.slabs, plan.runs_slot);
+            }
+        }
+        self.compute_buffer_cache_bytes = 0;
+        self.compute_segment_writes_pending = false;
         for list in self.readback_free.values_mut() {
             for s in list.drain(..) {
                 release_buffer_slot(device, &mut self.slabs, s);

@@ -1510,6 +1510,11 @@ pub fn flush_retired_views<H: HostOps>(state: &mut DeviceState, host: &mut H) {
     for token in state.retired_guest_write_tokens.drain(..) {
         host.untrack_guest_writes(token);
     }
+    #[cfg(feature = "backend-vulkan")]
+    if !state.retired_compute_buffers.is_empty() {
+        let ids = std::mem::take(&mut state.retired_compute_buffers);
+        crate::backend::vulkan::engine::evict_compute_buffers(&ids);
+    }
 }
 
 /// The live guest-write token for this mapping's current page list, asking the

@@ -659,6 +659,20 @@ impl ObjectCaches {
         counters: &EngineCounters,
         pools: &mut ResourcePools,
     ) -> Result<(Digest128, vk::ShaderModule), DrawError> {
+        self.get_or_create_shader_with_bg(ctx, words, counters, pools, false)
+    }
+
+    /// Like [`Self::get_or_create_shader`], but selects `DriverBreadcrumb::arm_background`
+    /// when `background` is true so off-drain pre-warm compiles never overwrite
+    /// foreground breadcrumb files or contend on `driver_watch::OUTSTANDING`.
+    pub(crate) unsafe fn get_or_create_shader_with_bg(
+        &mut self,
+        ctx: &DeviceContext,
+        words: &[u32],
+        counters: &EngineCounters,
+        pools: &mut ResourcePools,
+        background: bool,
+    ) -> Result<(Digest128, vk::ShaderModule), DrawError> {
         // Declare the storage-image capabilities this module's own contents
         // require, before it is keyed or validated.
         //
@@ -762,10 +776,18 @@ impl ObjectCaches {
         // can end the process on a module this device assembled — the other two
         // being the compute and graphics pipeline compiles below. See
         // `driver_breadcrumb` for why the words go to disk across it.
-        let breadcrumb = match super::driver_breadcrumb::DriverBreadcrumb::arm(
-            "create_shader_module",
-            &[("module", words)],
-        ) {
+        let breadcrumb = if background {
+            super::driver_breadcrumb::DriverBreadcrumb::arm_background(
+                "create_shader_module",
+                &[("module", words)],
+            )
+        } else {
+            super::driver_breadcrumb::DriverBreadcrumb::arm(
+                "create_shader_module",
+                &[("module", words)],
+            )
+        };
+        let breadcrumb = match breadcrumb {
             Ok(breadcrumb) => breadcrumb,
             Err(hit) => {
                 let err = self.note_quarantined("create_shader_module", &hit);
@@ -1606,6 +1628,50 @@ impl ObjectCaches {
         Ok(pipe)
     }
 
+    /// Read-only lookup into the compute pipeline cache (negative before
+    /// positive) without modifying cache hit/miss counters.
+    pub(crate) fn compute_pipeline_lookup(
+        &self,
+        key: &ComputePipelineKey,
+    ) -> Option<Result<vk::Pipeline, DrawError>> {
+        if let Some(err) = self.compute_pipelines.get_negative(key) {
+            return Some(Err(err));
+        }
+        self.compute_pipelines.get(key).copied().map(Ok)
+    }
+
+    /// Insert the outcome of an off-lock `vkCreateComputePipelines` call into
+    /// the compute pipeline cache. If a concurrent caller already populated the
+    /// same key while the lock was released, keep the existing handle and defer
+    /// destruction of the duplicate.
+    pub(crate) unsafe fn insert_compute_pipeline_result(
+        &mut self,
+        ctx: &DeviceContext,
+        key: ComputePipelineKey,
+        result: Result<vk::Pipeline, DrawError>,
+        counters: &EngineCounters,
+        pools: &mut ResourcePools,
+    ) -> Result<vk::Pipeline, DrawError> {
+        match result {
+            Ok(pipe) => {
+                if let Some(&existing) = self.compute_pipelines.get(&key) {
+                    pools.dispose(&ctx.device, DeferredHandle::Pipeline(pipe));
+                    return Ok(existing);
+                }
+                counters.note_create();
+                ctx.persist_pipeline_cache();
+                if let Some(old) = self.compute_pipelines.insert(key, pipe) {
+                    pools.dispose(&ctx.device, DeferredHandle::Pipeline(old));
+                }
+                Ok(pipe)
+            }
+            Err(err) => {
+                self.compute_pipelines.insert_negative(key, err.clone());
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) unsafe fn get_or_create_compute_pipeline(
         &mut self,
         ctx: &DeviceContext,
@@ -1630,50 +1696,73 @@ impl ObjectCaches {
         counters
             .compute_pipeline_misses
             .fetch_add(1, Ordering::Relaxed);
-        let entry_c = std::ffi::CString::new(key.entry.as_str()).map_err(|_| {
-            DrawError::ComputeValidation(
-                super::compute_validation::ComputeValidationDecline::EntryInteriorNul,
-            )
-        })?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader.module)
-            .name(&entry_c);
-        let cpci = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
-        // The other call that compiles the module, and the one an NVIDIA driver
-        // has been observed dying inside on a macos-14 guest's first dispatch.
-        let breadcrumb = match super::driver_breadcrumb::DriverBreadcrumb::arm(
-            &format!("create_compute_pipelines entry={}", key.entry),
-            &[("kernel", shader.spirv)],
-        ) {
-            Ok(breadcrumb) => breadcrumb,
-            Err(hit) => {
-                let err = self.note_quarantined("create_compute_pipelines", &hit);
-                self.compute_pipelines
-                    .insert_negative(key.clone(), err.clone());
-                return Err(err);
-            }
-        };
-        let created = ctx
-            .device
-            .create_compute_pipelines(ctx.pipeline_cache, &[cpci], None);
-        breadcrumb.disarm();
-        let pipe = created.map_err(|(_, e)| {
-            let err = DrawError::VkCall(VkCall::new(VkOp::CachesCreateComputePipelines, e));
-            self.compute_pipelines
-                .insert_negative(key.clone(), err.clone());
-            err
-        })?[0];
-        counters.note_create();
-        // Same warm-start persistence as the graphics path.
-        ctx.persist_pipeline_cache();
-        if let Some(old) = self.compute_pipelines.insert(key.clone(), pipe) {
-            pools.dispose(&ctx.device, DeferredHandle::Pipeline(old));
-        }
-        Ok(pipe)
+        let compiled = compile_compute_pipeline_raw(
+            &ctx.device,
+            ctx.pipeline_cache,
+            &key.entry,
+            shader.module,
+            shader.spirv,
+            pipeline_layout,
+            false,
+        );
+        self.insert_compute_pipeline_result(ctx, key.clone(), compiled, counters, pools)
     }
+}
+
+/// Compile a single compute pipeline without requiring `&mut ObjectCaches` or
+/// holding the engine mutex.
+///
+/// Caller invariant: `device`, `pipeline_cache`, `module`, and `pipeline_layout`
+/// must remain alive until this call returns (enforced by holding
+/// `DEVICE_LIFETIME.read()` when called off the engine lock).
+pub(crate) unsafe fn compile_compute_pipeline_raw(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    entry: &str,
+    module: vk::ShaderModule,
+    spirv: &[u32],
+    pipeline_layout: vk::PipelineLayout,
+    background: bool,
+) -> Result<vk::Pipeline, DrawError> {
+    let entry_c = std::ffi::CString::new(entry).map_err(|_| {
+        DrawError::ComputeValidation(
+            super::compute_validation::ComputeValidationDecline::EntryInteriorNul,
+        )
+    })?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry_c);
+    let cpci = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(pipeline_layout);
+    let what = format!("create_compute_pipelines entry={entry}");
+    let breadcrumb = if background {
+        super::driver_breadcrumb::DriverBreadcrumb::arm_background(&what, &[("kernel", spirv)])
+    } else {
+        super::driver_breadcrumb::DriverBreadcrumb::arm(&what, &[("kernel", spirv)])
+    };
+    let breadcrumb = match breadcrumb {
+        Ok(breadcrumb) => breadcrumb,
+        Err(hit) => {
+            let reason = super::reason::DrawReason::DriverCallQuarantined;
+            crate::observe::Emit::decline("driver_quarantine", &reason)
+                .field("site", "create_compute_pipelines")
+                .field("key", &hit.key)
+                .field("previously", &hit.previously)
+                .field(
+                    "list",
+                    super::driver_breadcrumb::quarantine::list_path().display(),
+                )
+                .fail();
+            return Err(DrawError::Unsupported(reason));
+        }
+    };
+    let created = device.create_compute_pipelines(pipeline_cache, &[cpci], None);
+    breadcrumb.disarm();
+    created
+        .map(|pipes| pipes[0])
+        .map_err(|(_, e)| DrawError::VkCall(VkCall::new(VkOp::CachesCreateComputePipelines, e)))
 }
 
 #[cfg(test)]

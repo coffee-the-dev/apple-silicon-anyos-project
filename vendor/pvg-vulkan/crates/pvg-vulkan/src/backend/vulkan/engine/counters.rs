@@ -263,6 +263,25 @@ engine_counters! {
         /// elided too).
         compute_deferred_writebacks,
         compute_deferred_writeback_bytes,
+        /// Resident compute-buffer cache hits that skipped pre-dispatch GPU
+        /// gather because guest CPU and external host writes were quiet.
+        compute_buffer_cache_hits,
+        compute_buffer_cache_hit_bytes,
+        /// Resident compute-buffer incremental dirty-page patches (refreshed
+        /// only the bounded dirty pages into the existing `DEVICE_LOCAL` slot
+        /// instead of re-gathering the full buffer).
+        compute_buffer_cache_patches,
+        compute_buffer_cache_patch_bytes,
+        /// Resident compute-buffer cache misses (cold enroll or full re-gather
+        /// after unbounded guest CPU store / external host write).
+        compute_buffer_cache_misses,
+        /// Writable resident compute buffers whose post-dispatch guest-RAM
+        /// scatter was deferred to a later dispatch or end of compute segment.
+        compute_buffer_scatter_deferred,
+        compute_buffer_scatter_deferred_bytes,
+        /// Pre-staged GPU gather/scatter `RunTable` plan reuses (skipping CPU
+        /// run sorting and `RunTable` staging uploads).
+        compute_scatter_plan_hits,
         /// Deferred-flush reads (read_resident_storage): the on-access GPU→host
         /// copy that lands deferred content in guest pages.
 

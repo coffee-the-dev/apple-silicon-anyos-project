@@ -54,6 +54,55 @@ fn present_scanout_action_follows_window_active() {
             .any(|a| a.kind == HostActionKind::ScanoutUpdate),
         "window path must not produce a QEMU paint action"
     );
+
+    // Headless discard (window_active=false + PVG_VULKAN_HEADLESS_DISCARD_SCANOUT=1):
+    // skips ScanoutUpdate and self-acks via note_present_paint_consumed.
+    host.actions.clear();
+    state.present.window_active = false;
+    state.present.unpainted_presents = 0;
+    state.pending.host_action_yield = false;
+    enqueue_present_scanout_with_discard(&mut state, &mut host, 1440, 1080, true);
+    assert!(
+        !host
+            .actions
+            .iter()
+            .any(|a| a.kind == HostActionKind::ScanoutUpdate),
+        "headless discard must not enqueue a QEMU ScanoutUpdate action"
+    );
+    assert_eq!(state.present.unpainted_presents, 1);
+    assert!(state.pending.host_action_yield);
+    note_present_paint_consumed(&mut state);
+    assert_eq!(state.present.unpainted_presents, 0);
+    assert!(!state.pending.host_action_yield);
+}
+
+#[test]
+fn custom_display_refresh_hz_updates_descriptor_and_vbl_interval() {
+    use std::sync::atomic::AtomicU64;
+
+    let mut host = FakeHost::new();
+    let gpa = 0x7b000000u64;
+    host.map_range(gpa, PAGE_SIZE_ARM64E as usize, 0);
+    fill_display_descriptor_profile_hz(&mut host, gpa, 0, PAGE_SIZE_ARM64E, false, 15);
+
+    for off in [0x214u64, 0x224, 0x234, 0x244] {
+        let mut refresh = [0u8; 4];
+        host.read_gpa(gpa + off, &mut refresh).unwrap();
+        assert_eq!(u32::from_le_bytes(refresh), 15u32 << 16);
+    }
+
+    let interval_15hz = 1_000_000u64 / 15;
+    let last = AtomicU64::new(100_000);
+    assert!(!claim_display_vbl_with_interval(
+        &last,
+        100_000 + interval_15hz - 1,
+        interval_15hz
+    ));
+    assert!(claim_display_vbl_with_interval(
+        &last,
+        100_000 + interval_15hz,
+        interval_15hz
+    ));
 }
 
 /// The mapping the host window will show for the present just accepted.
@@ -6326,4 +6375,66 @@ fn a_pending_stamp_discharges_a_wait_on_its_own_slot_and_no_other() {
         !PendingStamp::default().discharges(SLOT, met),
         "a drain that has latched nothing discharges nothing"
     );
+}
+
+#[test]
+fn legacy_vbl_transport_honors_configured_refresh_hz() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    let mut host = FakeHost::new();
+    let gpa = 0x7b00_0000u64;
+    host.map_range(gpa, PAGE_SIZE_ARM64E as usize, 0);
+    let intr_disp = AtomicU32::new(0);
+    let last_us = AtomicU64::new(0);
+    let seq = AtomicU32::new(0);
+
+    // At 15 Hz (`interval = 66_666 us`), an initial pulse delivers sequence 1,
+    // a follow-up at +16_666 us (the old hardcoded 60 Hz interval) is gated,
+    // and +66_666 us delivers sequence 2.
+    let t0 = 1_000_000u64;
+    assert!(signal_legacy_vbl_at(
+        &mut host,
+        gpa,
+        0,
+        &intr_disp,
+        PAGE_SIZE_ARM64E as usize,
+        &last_us,
+        &seq,
+        t0,
+        15,
+    ));
+    assert_eq!(seq.load(Ordering::Relaxed), 1);
+
+    assert!(
+        !signal_legacy_vbl_at(
+            &mut host,
+            gpa,
+            0,
+            &intr_disp,
+            PAGE_SIZE_ARM64E as usize,
+            &last_us,
+            &seq,
+            t0 + 16_667,
+            15,
+        ),
+        "15 Hz legacy VBL must not fire at the old 60 Hz cadence"
+    );
+    assert_eq!(seq.load(Ordering::Relaxed), 1);
+
+    assert!(signal_legacy_vbl_at(
+        &mut host,
+        gpa,
+        0,
+        &intr_disp,
+        PAGE_SIZE_ARM64E as usize,
+        &last_us,
+        &seq,
+        t0 + (1_000_000 / 15),
+        15,
+    ));
+    assert_eq!(seq.load(Ordering::Relaxed), 2);
+
+    let mut seq_le = [0u8; 4];
+    host.read_gpa(gpa + 0x200, &mut seq_le).unwrap();
+    assert_eq!(u32::from_le_bytes(seq_le), 2);
 }

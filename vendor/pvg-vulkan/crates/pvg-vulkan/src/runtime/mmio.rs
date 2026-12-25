@@ -81,6 +81,16 @@ pub fn gfx_write<H: HostMemory + HostOps>(
     data: u64,
     size: u32,
 ) {
+    gfx_write_inner(state, host, offset, data, size);
+}
+
+fn gfx_write_inner<H: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut H,
+    offset: u64,
+    data: u64,
+    size: u32,
+) {
     if offset < REG_BASE {
         return;
     }
@@ -98,8 +108,8 @@ pub fn gfx_write<H: HostMemory + HostOps>(
         return;
     }
     if size == MMIO_U64 {
-        gfx_write(state, host, offset, data & 0xffff_ffff, MMIO_U32);
-        gfx_write(state, host, offset + MMIO_U32 as u64, data >> 32, MMIO_U32);
+        gfx_write_inner(state, host, offset, data & 0xffff_ffff, MMIO_U32);
+        gfx_write_inner(state, host, offset + MMIO_U32 as u64, data >> 32, MMIO_U32);
         return;
     }
     if size != MMIO_U32 {
@@ -316,5 +326,118 @@ mod tests {
         assert_ne!(state.pending.child_mask & (1 << 4), 0);
         assert_ne!(state.active_child_mask & (1 << 4), 0);
         assert!(host.bh_scheduled);
+    }
+
+    #[cfg(feature = "backend-vulkan")]
+    #[test]
+    fn mmio_writes_do_not_spuriously_rearm_compute_dirty_harvest() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        struct CountingHost {
+            inner: FakeHost,
+            gen_reads: Cell<usize>,
+        }
+        impl HostMemory for CountingHost {
+            fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> Result<(), crate::runtime::host::MemError> {
+                self.inner.read_gpa(gpa, dst)
+            }
+            fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> Result<(), crate::runtime::host::MemError> {
+                self.inner.write_gpa(gpa, src)
+            }
+        }
+        impl HostOps for CountingHost {
+            fn enqueue(&mut self, action: HostAction) {
+                self.inner.enqueue(action)
+            }
+            fn schedule_bh(&mut self) {
+                self.inner.schedule_bh()
+            }
+            fn mono_ns(&self) -> u64 {
+                self.inner.mono_ns()
+            }
+            fn track_guest_writes(&mut self, gpas: &[u64], page_size: usize) -> Option<u64> {
+                self.inner.track_guest_writes(gpas, page_size)
+            }
+            fn untrack_guest_writes(&mut self, token: u64) {
+                self.inner.untrack_guest_writes(token)
+            }
+            fn guest_write_gen(&self, token: u64) -> Option<u64> {
+                self.gen_reads.set(self.gen_reads.get() + 1);
+                self.inner.guest_write_gen(token)
+            }
+        }
+
+        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+        let mut host = CountingHost {
+            inner: FakeHost::new(),
+            gen_reads: Cell::new(0),
+        };
+
+        // Enroll one 64 KiB resident compute buffer.
+        let ps = 1u64 << PAGE_SHIFT_ARM64E;
+        let gpas = Arc::new(vec![ps, 2 * ps, 3 * ps, 4 * ps]);
+        let import = Arc::new(
+            crate::runtime::guest_ram::GuestRamImport::new(
+                crate::runtime::guest_ram::GuestRamRegion {
+                    gpa_base: 0,
+                    host_va: 0x7f00_0000_0000,
+                    len: 8 * ps,
+                },
+                1,
+            )
+            .expect("import"),
+        );
+        let pages: Vec<_> = gpas
+            .iter()
+            .enumerate()
+            .map(|(i, &gpa)| crate::runtime::guest_ram_map::GuestWindowRun {
+                window_offset: (i as u64) * ps,
+                guest: crate::runtime::guest_ram::GuestRef::new(
+                    Arc::clone(&import),
+                    import.slice(gpa, ps).expect("slice"),
+                )
+                .expect("ref"),
+            })
+            .collect();
+        let src = crate::backend::vulkan::engine::GuestRunSource {
+            runs: Arc::new(Vec::new()),
+            total_len: 4 * ps,
+            row_length_texels: 0,
+            pages: Some(Arc::new(pages)),
+        };
+        let hw = crate::runtime::host_writes::HostWrites::default();
+        assert!(state
+            .compute_buffer_witness
+            .observe_window(
+                &mut host,
+                &hw,
+                crate::runtime::compute_buffer_witness::ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 7,
+                    base_gva: 0x1000_0000,
+                    start_offset: 0,
+                    end: 4 * ps,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT_ARM64E,
+                    gpas: &gpas,
+                    source: &src,
+                    segment_id: 1,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .is_some());
+        let after_enroll = host.gen_reads.get();
+        assert_eq!(after_enroll, 1);
+
+        // Compute now harvests synchronously off-BQL on segment entry; MMIO
+        // writes must not spuriously touch guest_write_gen and force BQL
+        // dirty-bitmap harvests on every IRQ ack or doorbell.
+        gfx_write(&mut state, &mut host, GFX_REG_INTR_STATUS_GPU, 1, MMIO_U32);
+        gfx_write(&mut state, &mut host, GFX_REG_CHILD_DOORBELL, 4, MMIO_U32);
+        iosfc_write(&mut state, &mut host, IOSFC_REG_CONSUMER, 0, MMIO_U32);
+        assert_eq!(host.gen_reads.get(), after_enroll);
     }
 }

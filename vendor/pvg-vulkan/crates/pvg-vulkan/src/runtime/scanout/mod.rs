@@ -163,6 +163,19 @@ pub fn capture_present_frame(
     height: u32,
     generation: u32,
 ) -> bool {
+    let headless_discard = !state.present.window_active
+        && crate::env::switch(crate::env::HEADLESS_DISCARD_SCANOUT) == crate::env::Switch::On;
+    capture_present_frame_inner(state, mapping_id, width, height, generation, headless_discard)
+}
+
+pub(crate) fn capture_present_frame_inner(
+    state: &mut DeviceState,
+    mapping_id: u32,
+    width: u32,
+    height: u32,
+    generation: u32,
+    headless_discard: bool,
+) -> bool {
     // Test isolation: exclude proxy-sequence assertions running in parallel.
     #[cfg(test)]
     let _proxy_shared = crate::runtime::census::present_proxy::test_shared();
@@ -209,9 +222,10 @@ pub fn capture_present_frame(
     // CPU pixels because no resident is carrying the frame, and the window will
     // blit `frame_bgra`. Nothing else reads it.
     //
-    // Consequence: with a resident carrying, `frame_bgra` holds no frame for this
-    // present, and the branch below drops it so that stays literally true.
-    let display_needs_cpu_frame = !state.present.display_from_resident;
+    // Consequence: with a resident carrying — or when headless scanout discard
+    // is enabled with no active host window — `frame_bgra` holds no frame for
+    // this present, and the branch below drops it so that stays literally true.
+    let display_needs_cpu_frame = !state.present.display_from_resident && !headless_discard;
     if !display_needs_cpu_frame {
         // Publish the new resident and leave `frame_bgra` empty: the window
         // ignores CPU pixels while the resident carries the display. A publish

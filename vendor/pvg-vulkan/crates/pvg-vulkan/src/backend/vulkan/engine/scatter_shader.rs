@@ -88,6 +88,65 @@ pub(crate) const GUEST_SCATTER_SPIRV: [u32; 411] = [
     0x00000050, 0x000100fd, 0x00010038,
 ];
 
+/// `shaders/guest_scatter_vec4.comp`, compiled with `glslc -fshader-stage=compute -O`.
+///
+/// Copies 16-byte (`uvec4`) lanes for 16-byte-aligned runs (which includes all
+/// 16 KiB guest page runs), issuing 4x fewer load/store instructions than the
+/// 4-byte scalar [`GUEST_SCATTER_SPIRV`]. Runs that are only 4-byte-aligned
+/// continue to use [`GUEST_SCATTER_SPIRV`].
+pub(crate) const GUEST_SCATTER_VEC4_SPIRV: [u32; 398] = [
+    0x07230203, 0x00010000, 0x000d000a, 0x00000059, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x0000002a, 0x00060010,
+    0x00000004, 0x00000011, 0x00000100, 0x00000001, 0x00000001, 0x00040047, 0x0000000b, 0x0000000b,
+    0x0000001a, 0x00050048, 0x00000011, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000011,
+    0x00000002, 0x00040047, 0x00000021, 0x00000006, 0x00000010, 0x00040048, 0x00000022, 0x00000000,
+    0x00000018, 0x00050048, 0x00000022, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000022,
+    0x00000003, 0x00040047, 0x00000024, 0x00000022, 0x00000000, 0x00040047, 0x00000024, 0x00000021,
+    0x00000002, 0x00040047, 0x0000002a, 0x0000000b, 0x0000001b, 0x00040047, 0x00000037, 0x00000006,
+    0x00000010, 0x00040048, 0x00000038, 0x00000000, 0x00000019, 0x00050048, 0x00000038, 0x00000000,
+    0x00000023, 0x00000000, 0x00030047, 0x00000038, 0x00000003, 0x00040047, 0x0000003a, 0x00000022,
+    0x00000000, 0x00040047, 0x0000003a, 0x00000021, 0x00000001, 0x00040047, 0x00000040, 0x00000006,
+    0x00000010, 0x00040048, 0x00000041, 0x00000000, 0x00000018, 0x00050048, 0x00000041, 0x00000000,
+    0x00000023, 0x00000000, 0x00030047, 0x00000041, 0x00000003, 0x00040047, 0x00000043, 0x00000022,
+    0x00000000, 0x00040047, 0x00000043, 0x00000021, 0x00000000, 0x00040047, 0x0000004e, 0x0000000b,
+    0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+    0x00000020, 0x00000000, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020, 0x0000000a,
+    0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006,
+    0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0003001e, 0x00000011,
+    0x00000006, 0x00040020, 0x00000012, 0x00000009, 0x00000011, 0x0004003b, 0x00000012, 0x00000013,
+    0x00000009, 0x00040015, 0x00000014, 0x00000020, 0x00000001, 0x0004002b, 0x00000014, 0x00000015,
+    0x00000000, 0x00040020, 0x00000016, 0x00000009, 0x00000006, 0x00020014, 0x00000019, 0x00040017,
+    0x0000001e, 0x00000006, 0x00000004, 0x0003001d, 0x00000021, 0x0000001e, 0x0003001e, 0x00000022,
+    0x00000021, 0x00040020, 0x00000023, 0x00000002, 0x00000022, 0x0004003b, 0x00000023, 0x00000024,
+    0x00000002, 0x00040020, 0x00000026, 0x00000002, 0x0000001e, 0x0004003b, 0x0000000a, 0x0000002a,
+    0x00000001, 0x0003001d, 0x00000037, 0x0000001e, 0x0003001e, 0x00000038, 0x00000037, 0x00040020,
+    0x00000039, 0x00000002, 0x00000038, 0x0004003b, 0x00000039, 0x0000003a, 0x00000002, 0x0004002b,
+    0x00000006, 0x0000003b, 0x00000001, 0x0003001d, 0x00000040, 0x0000001e, 0x0003001e, 0x00000041,
+    0x00000040, 0x00040020, 0x00000042, 0x00000002, 0x00000041, 0x0004003b, 0x00000042, 0x00000043,
+    0x00000002, 0x0004002b, 0x00000006, 0x0000004b, 0x00000100, 0x0006002c, 0x00000009, 0x0000004e,
+    0x0000004b, 0x0000003b, 0x0000003b, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005, 0x000300f7, 0x0000004f, 0x00000000, 0x000300fb, 0x0000000c, 0x00000050,
+    0x000200f8, 0x00000050, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d,
+    0x00000006, 0x0000000f, 0x0000000e, 0x00050041, 0x00000016, 0x00000017, 0x00000013, 0x00000015,
+    0x0004003d, 0x00000006, 0x00000018, 0x00000017, 0x000500ae, 0x00000019, 0x0000001a, 0x0000000f,
+    0x00000018, 0x000300f7, 0x0000001c, 0x00000000, 0x000400fa, 0x0000001a, 0x0000001b, 0x0000001c,
+    0x000200f8, 0x0000001b, 0x000200f9, 0x0000004f, 0x000200f8, 0x0000001c, 0x00060041, 0x00000026,
+    0x00000027, 0x00000024, 0x00000015, 0x0000000f, 0x0004003d, 0x0000001e, 0x00000028, 0x00000027,
+    0x00050041, 0x0000000d, 0x0000002b, 0x0000002a, 0x0000000c, 0x0004003d, 0x00000006, 0x0000002c,
+    0x0000002b, 0x000200f9, 0x0000002d, 0x000200f8, 0x0000002d, 0x000700f5, 0x00000006, 0x00000058,
+    0x0000002c, 0x0000001c, 0x0000004d, 0x0000002e, 0x00050051, 0x00000006, 0x00000035, 0x00000028,
+    0x00000002, 0x000500b0, 0x00000019, 0x00000036, 0x00000058, 0x00000035, 0x000400f6, 0x0000002f,
+    0x0000002e, 0x00000000, 0x000400fa, 0x00000036, 0x0000002e, 0x0000002f, 0x000200f8, 0x0000002e,
+    0x00050051, 0x00000006, 0x0000003d, 0x00000028, 0x00000001, 0x00050080, 0x00000006, 0x0000003f,
+    0x0000003d, 0x00000058, 0x00050051, 0x00000006, 0x00000045, 0x00000028, 0x00000000, 0x00050080,
+    0x00000006, 0x00000047, 0x00000045, 0x00000058, 0x00060041, 0x00000026, 0x00000048, 0x00000043,
+    0x00000015, 0x00000047, 0x0004003d, 0x0000001e, 0x00000049, 0x00000048, 0x00060041, 0x00000026,
+    0x0000004a, 0x0000003a, 0x00000015, 0x0000003f, 0x0003003e, 0x0000004a, 0x00000049, 0x00050080,
+    0x00000006, 0x0000004d, 0x00000058, 0x0000004b, 0x000200f9, 0x0000002d, 0x000200f8, 0x0000002f,
+    0x000200f9, 0x0000004f, 0x000200f8, 0x0000004f, 0x000100fd, 0x00010038,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +194,70 @@ mod tests {
     #[test]
     fn the_embedded_scatter_spirv_is_a_spirv_module() {
         assert_eq!(GUEST_SCATTER_SPIRV[0], 0x0723_0203, "SPIR-V magic word");
+    }
+
+    /// Verify the embedded 16-byte `uvec4` scatter/gather module has a valid
+    /// SPIR-V header, expected `LocalSize` + bindings 0/1/2 + 16-byte array
+    /// strides, and passes `spirv-val` when installed.
+    #[test]
+    fn the_embedded_vec4_scatter_spirv_is_valid_with_expected_interface() {
+        assert_eq!(
+            GUEST_SCATTER_VEC4_SPIRV[0], 0x0723_0203,
+            "SPIR-V magic word"
+        );
+        // Walk the instruction stream to confirm LocalSize(256,1,1),
+        // ArrayStride(16) for all 3 SSBOs, and Bindings 0/1/2.
+        let mut i = 5usize;
+        let mut saw_local_size = false;
+        let mut array_stride_16_count = 0usize;
+        let mut bindings = [false; 3];
+        while i < GUEST_SCATTER_VEC4_SPIRV.len() {
+            let head = GUEST_SCATTER_VEC4_SPIRV[i];
+            let wc = (head >> 16) as usize;
+            let op = head & 0xffff;
+            assert!(wc >= 1 && i + wc <= GUEST_SCATTER_VEC4_SPIRV.len());
+            // OpExecutionMode (16): mode 17 = LocalSize
+            if op == 16 && wc == 6 && GUEST_SCATTER_VEC4_SPIRV[i + 2] == 17 {
+                assert_eq!(GUEST_SCATTER_VEC4_SPIRV[i + 3], 256);
+                assert_eq!(GUEST_SCATTER_VEC4_SPIRV[i + 4], 1);
+                assert_eq!(GUEST_SCATTER_VEC4_SPIRV[i + 5], 1);
+                saw_local_size = true;
+            }
+            // OpDecorate (71): decoration 6 = ArrayStride, decoration 33 = Binding
+            if op == 71 && wc == 4 {
+                let dec = GUEST_SCATTER_VEC4_SPIRV[i + 2];
+                let val = GUEST_SCATTER_VEC4_SPIRV[i + 3];
+                if dec == 6 && val == 16 {
+                    array_stride_16_count += 1;
+                }
+                if dec == 33 && (val as usize) < bindings.len() {
+                    bindings[val as usize] = true;
+                }
+            }
+            i += wc;
+        }
+        assert!(saw_local_size, "vec4 shader must declare local_size_x = 256");
+        assert_eq!(
+            array_stride_16_count, 3,
+            "src, dst, and runs must all have 16-byte ArrayStride"
+        );
+        assert_eq!(bindings, [true, true, true], "must declare bindings 0, 1, 2");
+
+        // Validate with `spirv-val` if available on PATH.
+        let out = std::env::temp_dir().join("pvg_guest_scatter_vec4_val.spv");
+        let bytes: Vec<u8> = GUEST_SCATTER_VEC4_SPIRV
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        if std::fs::write(&out, &bytes).is_ok() {
+            if let Ok(status) = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.2"])
+                .arg(&out)
+                .status()
+            {
+                assert!(status.success(), "spirv-val rejected GUEST_SCATTER_VEC4_SPIRV");
+            }
+            let _ = std::fs::remove_file(&out);
+        }
     }
 }

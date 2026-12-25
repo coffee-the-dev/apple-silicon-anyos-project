@@ -277,14 +277,11 @@ fn compute_inc_ssbo_known_result() {
         spirv: words,
         entry: "main".into(),
         grid: [grid, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: input,
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, input, true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("compute_inc", &req) else {
         return;
@@ -339,14 +336,15 @@ fn compute_readonly_ssbo_has_zero_readback() {
         spirv: words,
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: 0x1234_5678u32.to_le_bytes().to_vec(),
-            writable: false,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(
+            0,
+            0x1234_5678u32.to_le_bytes().to_vec(),
+            false,
+        )],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("compute readonly ssbo", &req) else {
         return;
@@ -408,14 +406,11 @@ fn compute_2d_grid_tiles_global_invocation_xy() {
         spirv: words.clone(),
         entry: "main".into(),
         grid: [8, 8, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: zeros.clone(),
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, zeros.clone(), true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("compute_2d", &req) else {
         return;
@@ -477,6 +472,7 @@ fn compute_storage_image_rgba8unorm_known_result() {
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("simg_rgba8", &req) else {
         return;
@@ -516,6 +512,7 @@ fn compute_storage_image_rgba8unorm_known_result() {
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let hit = engine::execute_compute_request(&hit_req).expect("resident compute hit");
     assert_eq!(hit.images[0], resident_seed);
@@ -547,6 +544,7 @@ fn compute_storage_image_rgba8unorm_known_result() {
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let mismatch = engine::execute_compute_request(&mismatch_req).expect("generation mismatch");
     assert!(mismatch.images[0][0] >= 254 && mismatch.images[0][3] >= 254);
@@ -624,6 +622,7 @@ fn every_admitted_compute_storage_resident_survives_past_the_retired_slot_cap() 
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
 
     if engine_or_skip("compute_storage_retention", &request(0, 1)).is_none() {
@@ -712,6 +711,7 @@ fn compute_storage_image_bgra8unorm_is_not_channel_swapped() {
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("simg_bgra8", &req) else {
         return;
@@ -774,6 +774,7 @@ fn compute_storage_image_seed_skip_and_lost_resident() {
                 }),
                 seed_skipped: skipped,
             }],
+            defer_scatter: false,
         }
     };
     // Full red fill establishes the resident at generation 2.
@@ -863,6 +864,7 @@ fn compute_sampled_resident_copy_and_lost_resident() {
             }),
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let Some(fill) = engine_or_skip("resident_sample_fill", &fill_req) else {
         return;
@@ -873,11 +875,7 @@ fn compute_sampled_resident_copy_and_lost_resident() {
         spirv: fetch_words.clone(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 16],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 16], true)],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
             format: StorageImageFormat::Rgba8Unorm,
@@ -891,6 +889,7 @@ fn compute_sampled_resident_copy_and_lost_resident() {
         }],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
 
     // Resident hit: the sampled image is seeded device-locally from the red
@@ -954,11 +953,7 @@ fn compute_sampled_image_fetch_preserves_float_bits() {
         spirv: words,
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 16],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 16], true)],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
             format: StorageImageFormat::Rgba32Float,
@@ -969,6 +964,7 @@ fn compute_sampled_image_fetch_preserves_float_bits() {
         }],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("compute sampled image", &req) else {
         return;
@@ -1041,11 +1037,7 @@ fn compute_sampled_srgb_view_applies_eotf() {
         spirv: words.clone(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 16],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 16], true)],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
             format,
@@ -1056,6 +1048,7 @@ fn compute_sampled_srgb_view_applies_eotf() {
         }],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(linear) = engine_or_skip(
         "compute sampled linear view",
@@ -1095,14 +1088,11 @@ fn compute_m2v_float_mul4_add3_known_result() {
         spirv: words,
         entry: "main".into(),
         grid: [grid, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: input,
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, input, true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("m2v_float_mul4_add3", &req) else {
         return;
@@ -1165,14 +1155,11 @@ declare i32 @air.simd_shuffle.u.i32(i32, i32)
             .collect(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 32 * 4],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 32 * 4], true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("tile 32-lane SIMD shuffle", &req) else {
         return;
@@ -1236,14 +1223,11 @@ declare i32 @air.simd_shuffle_and_fill_down.u.i32(i32, i32, i16, i16)
             .collect(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 32 * 4],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 32 * 4], true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("tile 32-lane SIMD shuffle-and-fill", &req) else {
         return;
@@ -1315,14 +1299,11 @@ declare float @air.quad_shuffle_xor.f32(float, i32)
             .collect(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: vec![0; 16 * 4],
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, vec![0; 16 * 4], true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     let Some(out) = engine_or_skip("tile 2D quad sum", &req) else {
         return;
@@ -1352,14 +1333,11 @@ fn warm_identical_dispatch_zero_creates_and_allocs() {
         spirv: words.clone(),
         entry: "main".into(),
         grid: [1, 1, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: input.clone(),
-            writable: true,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(0, input.clone(), true)],
         sampled_images: vec![],
         samplers: vec![],
         storage_images: vec![],
+        defer_scatter: false,
     };
     // Cold
     let Some(_) = engine_or_skip("warm_dispatch cold", &make_req()) else {
@@ -1451,6 +1429,7 @@ fn compute_storage_image_r16float_if_supported() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     match engine::execute_compute_request(&req) {
         Ok(out) => {
@@ -1497,16 +1476,8 @@ fn captured_wallpaper_unpack_replays_offline() {
         entry: "main".into(),
         grid: [23, 68, 1],
         storage_buffers: vec![
-            ComputeBufferResource {
-                binding: 0,
-                bytes: read("buffer-0-binding-0.bin"),
-                writable: false,
-            },
-            ComputeBufferResource {
-                binding: 1,
-                bytes: read("buffer-1-binding-1.bin"),
-                writable: false,
-            },
+            ComputeBufferResource::from_bytes(0, read("buffer-0-binding-0.bin"), false),
+            ComputeBufferResource::from_bytes(1, read("buffer-1-binding-1.bin"), false),
         ],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
@@ -1526,6 +1497,7 @@ fn captured_wallpaper_unpack_replays_offline() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured wallpaper unpack");
     let bytes = &out.images[0];
@@ -1574,11 +1546,11 @@ fn captured_full_frame_affine_replays_offline() {
         spirv,
         entry: "main".into(),
         grid: [120, 135, 1],
-        storage_buffers: vec![ComputeBufferResource {
-            binding: 0,
-            bytes: read("buffer-0-binding-0.bin"),
-            writable: false,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(
+            0,
+            read("buffer-0-binding-0.bin"),
+            false,
+        )],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 33,
             format: if linear_control {
@@ -1601,6 +1573,7 @@ fn captured_full_frame_affine_replays_offline() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured full-frame affine compute");
     let bytes = &out.images[0];
@@ -1693,16 +1666,8 @@ fn captured_tile_blur_replays_offline() {
         entry: "main".into(),
         grid,
         storage_buffers: vec![
-            ComputeBufferResource {
-                binding: 0,
-                bytes: read("buffer-0-binding-0.bin"),
-                writable: false,
-            },
-            ComputeBufferResource {
-                binding: 1,
-                bytes: read("buffer-1-binding-1.bin"),
-                writable: false,
-            },
+            ComputeBufferResource::from_bytes(0, read("buffer-0-binding-0.bin"), false),
+            ComputeBufferResource::from_bytes(1, read("buffer-1-binding-1.bin"), false),
         ],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
@@ -1722,6 +1687,7 @@ fn captured_tile_blur_replays_offline() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured tile blur");
     println!(
@@ -1801,11 +1767,11 @@ fn captured_variable_blur_copy_replays_offline() {
         spirv,
         entry: "main".into(),
         grid,
-        storage_buffers: vec![ComputeBufferResource {
-            binding: word(buffer_record, "binding="),
-            bytes: read("buffer-0-binding-0.bin"),
-            writable: false,
-        }],
+        storage_buffers: vec![ComputeBufferResource::from_bytes(
+            word(buffer_record, "binding="),
+            read("buffer-0-binding-0.bin"),
+            false,
+        )],
         sampled_images: vec![ComputeSampledImageResource {
             binding: word(sampled_record, "binding="),
             format: StorageImageFormat::Rgba16Float,
@@ -1824,6 +1790,7 @@ fn captured_variable_blur_copy_replays_offline() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured variable-blur copy");
     assert_eq!(out.images.len(), 1);
@@ -1912,16 +1879,8 @@ fn captured_tile_downsample_replays_offline() {
         entry: "main".into(),
         grid,
         storage_buffers: vec![
-            ComputeBufferResource {
-                binding: 9,
-                bytes: read("buffer-0-binding-9.bin"),
-                writable: false,
-            },
-            ComputeBufferResource {
-                binding: 6,
-                bytes: read("buffer-1-binding-6.bin"),
-                writable: false,
-            },
+            ComputeBufferResource::from_bytes(9, read("buffer-0-binding-9.bin"), false),
+            ComputeBufferResource::from_bytes(6, read("buffer-1-binding-6.bin"), false),
         ],
         sampled_images: vec![],
         samplers: vec![],
@@ -1945,6 +1904,7 @@ fn captured_tile_downsample_replays_offline() {
                 seed_skipped: false,
             },
         ],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured tile downsample");
     assert_eq!(out.images.len(), 2);
@@ -2019,16 +1979,8 @@ fn captured_wallpaper_tile_blit_replays_offline() {
         entry: "main".into(),
         grid: [4, 16, 1],
         storage_buffers: vec![
-            ComputeBufferResource {
-                binding: 0,
-                bytes: read("buffer-0-binding-0.bin"),
-                writable: false,
-            },
-            ComputeBufferResource {
-                binding: 1,
-                bytes: read("buffer-1-binding-1.bin"),
-                writable: false,
-            },
+            ComputeBufferResource::from_bytes(0, read("buffer-0-binding-0.bin"), false),
+            ComputeBufferResource::from_bytes(1, read("buffer-1-binding-1.bin"), false),
         ],
         sampled_images: vec![ComputeSampledImageResource {
             binding: 32,
@@ -2048,6 +2000,7 @@ fn captured_wallpaper_tile_blit_replays_offline() {
             residency: None,
             seed_skipped: false,
         }],
+        defer_scatter: false,
     };
     let out = engine::execute_compute_request(&req).expect("captured wallpaper tile blit");
     let bytes = &out.images[0];
@@ -2060,4 +2013,71 @@ fn captured_wallpaper_tile_blit_replays_offline() {
         }
     }
     println!("neutral_chroma={neutral_chroma} bgra_nonzero={nonzero:?} bgra_max={maxima:?}");
+}
+
+/// GuestRuns writable compute buffer lands directly into backing guest runs
+/// (`buffers_landed_in_guest`), with zero `ComputeOutput::buffers` Vec copy.
+/// Covers the non-imported host-run direct rail on every Vulkan device (and
+/// exercises the scattered multi-run path across non-adjacent backing slabs).
+#[test]
+fn compute_inc_ssbo_guest_runs_scatters_into_scattered_backing_without_vec_readback() {
+    let _g = engine_test_session();
+    let Some(words) = inc_comp_spirv() else {
+        return;
+    };
+    let n = 256usize;
+    let half_bytes = (n / 2) * 4;
+    let mut slab_a: Vec<u8> = (0..n / 2)
+        .flat_map(|i| (10.0f32 + i as f32).to_le_bytes())
+        .collect();
+    let mut slab_b: Vec<u8> = (n / 2..n)
+        .flat_map(|i| (10.0f32 + i as f32).to_le_bytes())
+        .collect();
+    let src = engine::GuestRunSource {
+        runs: std::sync::Arc::new(vec![
+            engine::GuestRun {
+                host_ptr: slab_a.as_mut_ptr() as usize,
+                len: half_bytes as u64,
+            },
+            engine::GuestRun {
+                host_ptr: slab_b.as_mut_ptr() as usize,
+                len: half_bytes as u64,
+            },
+        ]),
+        total_len: (n * 4) as u64,
+        row_length_texels: 0,
+        pages: None,
+    };
+    let req = ComputeRequest {
+        spirv: words,
+        entry: "main".into(),
+        grid: [(n as u32).div_ceil(64), 1, 1],
+        storage_buffers: vec![ComputeBufferResource::from_guest_runs(
+            0,
+            src,
+            0,
+            (n * 4) as u64,
+            true,
+        )],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+        defer_scatter: false,
+    };
+    let Some(out) = engine_or_skip("compute_inc_guest_runs", &req) else {
+        return;
+    };
+    assert!(
+        out.buffers.is_empty(),
+        "GuestRuns writable buffer must land directly in guest backing, not Vec readback"
+    );
+    assert_eq!(out.buffers_landed_in_guest, vec![0]);
+    for (i, chunk) in slab_a.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert_eq!(got, 11.0 + i as f32, "slab_a[{i}]");
+    }
+    for (i, chunk) in slab_b.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert_eq!(got, 11.0 + (n / 2 + i) as f32, "slab_b[{i}]");
+    }
 }

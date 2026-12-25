@@ -11,12 +11,743 @@ use super::compute_validation::ComputeValidationDecline;
 use super::context::ContextOwner;
 use super::counters::EngineCounters;
 use super::device_lost::{DeviceLostDecline, DeviceLostOp};
-use super::pools::{BufferSlot, ResourcePools, StorageImageKey, StorageImageSlot};
+use super::guest_scatter::{
+    build_gather_run_tables_auto_bounded, build_run_tables_auto_bounded,
+    invert_gather_tables_to_scatter, RunTable, ScatterPipeline, ScatterRun,
+};
+#[cfg(test)]
+use super::guest_scatter::{build_gather_run_tables_bounded, build_run_tables_bounded};
+use super::pools::{
+    merge_dirty_range, BufferSlot, CachedScatterDispatch, CachedScatterPlan,
+    ResidentComputeBuffer, ResourcePools, StorageImageKey, StorageImageSlot,
+};
 use super::types::{
-    ComputeBufferOutput, ComputeOutput, ComputeRequest, ComputeResidentSampleBind,
-    ComputeSampledImageResource, ComputeStorageResidency, DrawError,
+    BufferContent, ComputeBufferOutput, ComputeBufferResidency, ComputeBufferResource,
+    ComputeOutput, ComputeRequest, ComputeResidentSampleBind, ComputeSampledImageResource,
+    ComputeStorageResidency, DrawError, GuestRun,
 };
 use super::vk_call::{VkCall, VkOp};
+
+/// Per-workgroup chunk cap for compute gather/scatter dispatches (256 KiB).
+///
+/// Typical guest buffers on 16 KiB granules already have thousands of small
+/// runs; this cap splits any multi-megabyte contiguous run (e.g. a 2-run 400 MB
+/// buffer) into multiple workgroups so large transfers saturate all GPU SMs
+/// instead of running on 1-2 SMs.
+const COMPUTE_SCATTER_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Threshold above which a CPU-staged writable `BufferContent::Bytes` compute
+/// buffer prefers a `MemoryClass::Readback` (`HOST_CACHED`) slot instead of a
+/// `MemoryClass::Upload` staging slot, avoiding slow uncached CPU reads.
+const COMPUTE_CACHED_BYTES_THRESHOLD: u64 = 64 * 1024;
+
+/// Gather-buffer threshold above which a read-only dispatch still retires its
+/// slot before returning, keeping huge dedicated gather buffers recycling
+/// within one working set rather than multiplying across `RING_DEPTH` slots.
+const COMPUTE_LARGE_GATHER_RETIRE_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupBinding {
+    binding: u32,
+    offset: u64,
+    range: u64,
+    writable: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BufferGroup {
+    resource_index: usize,
+    total_len: u64,
+    any_writable: bool,
+    /// Exact sorted disjoint writable byte intervals `[lo, hi)` within
+    /// `[0, total_len)`. Keeping exact intervals rather than a `[min..max)`
+    /// bounding box avoids scattering unwritten gap bytes between two disjoint
+    /// writable sub-slices of a shared scratch buffer.
+    write_ranges: Vec<(u64, u64)>,
+    residency: Option<ComputeBufferResidency>,
+    bindings: Vec<GroupBinding>,
+}
+
+fn content_identity(content: &BufferContent) -> (u8, usize, u64) {
+    match content {
+        BufferContent::Bytes(bytes) => (0, std::sync::Arc::as_ptr(bytes) as usize, bytes.len() as u64),
+        BufferContent::GuestRuns(src) => (
+            1,
+            std::sync::Arc::as_ptr(&src.runs) as *const () as usize,
+            src.total_len,
+        ),
+    }
+}
+
+/// Deduplicate compute buffer bindings sharing the same underlying backing
+/// allocation (`Arc` pointer + byte length) so a multi-offset `MTLBuffer` pool
+/// is gathered, bound, and scattered once instead of N times, preserving true
+/// Metal buffer-aliasing semantics across writable offsets.
+fn group_storage_buffers(resources: &[ComputeBufferResource], offset_align: u64) -> Vec<BufferGroup> {
+    let align = offset_align.max(1);
+    let mut groups: Vec<(Option<(u8, usize, u64)>, BufferGroup)> = Vec::with_capacity(resources.len());
+    for (idx, res) in resources.iter().enumerate() {
+        let aligned = res.offset.is_multiple_of(align);
+        let key = aligned.then(|| content_identity(&res.content));
+        let gb = GroupBinding {
+            binding: res.binding,
+            offset: res.offset,
+            range: res.range,
+            writable: res.writable,
+        };
+        if let Some(k) = key {
+            if let Some((_, existing)) = groups
+                .iter_mut()
+                .find(|(ek, eg)| *ek == Some(k) && eg.residency == res.residency)
+            {
+                if res.writable {
+                    existing.any_writable = true;
+                    merge_dirty_range(
+                        &mut existing.write_ranges,
+                        res.offset,
+                        res.offset.saturating_add(res.range),
+                    );
+                }
+                existing.bindings.push(gb);
+                continue;
+            }
+        }
+        let mut write_ranges = Vec::new();
+        if res.writable {
+            merge_dirty_range(
+                &mut write_ranges,
+                res.offset,
+                res.offset.saturating_add(res.range),
+            );
+        }
+        groups.push((
+            key,
+            BufferGroup {
+                resource_index: idx,
+                total_len: res.content.len() as u64,
+                any_writable: res.writable,
+                write_ranges,
+                residency: res.residency.clone(),
+                bindings: vec![gb],
+            },
+        ));
+    }
+    groups.into_iter().map(|(_, g)| g).collect()
+}
+
+/// Clip pre-dispatch gather copies (`src = guest RAM`, `dst = slot`) to the
+/// writable byte interval `[write_start .. write_end)` and invert direction to
+/// post-dispatch scatter copies (`src = slot`, `dst = guest RAM`).
+fn clip_gather_to_scatter_copies(
+    gather_sources: &[(vk::Buffer, Vec<vk::BufferCopy>)],
+    write_start: u64,
+    write_end: u64,
+) -> Vec<(vk::Buffer, Vec<vk::BufferCopy>)> {
+    let mut out = Vec::with_capacity(gather_sources.len());
+    for (guest_buf, copies) in gather_sources {
+        let mut clipped = Vec::new();
+        for c in copies {
+            let run_start = c.dst_offset;
+            let run_end = run_start.saturating_add(c.size);
+            let clip_lo = run_start.max(write_start);
+            let clip_hi = run_end.min(write_end);
+            if clip_lo < clip_hi {
+                let delta = clip_lo - run_start;
+                clipped.push(
+                    vk::BufferCopy::default()
+                        .src_offset(clip_lo)
+                        .dst_offset(c.src_offset + delta)
+                        .size(clip_hi - clip_lo),
+                );
+            }
+        }
+        if !clipped.is_empty() {
+            out.push((*guest_buf, clipped));
+        }
+    }
+    out
+}
+
+/// How one storage-buffer binding is written into the compute descriptor set.
+struct DescriptorBufferBind {
+    binding: u32,
+    buffer: vk::Buffer,
+    offset: u64,
+    range: u64,
+}
+
+/// Post-dispatch CPU action required for a writable buffer group (if any).
+enum PostDispatchBufferAction {
+    /// Bytes were already written directly into imported guest RAM on the GPU
+    /// (zero-copy direct bind or GPU scatter/copy).
+    LandedOnGpu { bindings: Vec<u32> },
+    /// `guest_import=off` fast fallback: scatter `[write_start .. write_end)`
+    /// directly from a mapped `HOST_CACHED` slot into pre-resolved host-VA
+    /// guest runs without allocating an intermediate `Vec<u8>`.
+    ScatterSlotToRuns {
+        slot: BufferSlot,
+        runs: std::sync::Arc<Vec<GuestRun>>,
+        total_len: u64,
+        /// `(slot_offset, write_start, write_end)` per disjoint writable interval.
+        slices: Vec<(u64, u64, u64)>,
+        bindings: Vec<u32>,
+    },
+    /// Legacy / test `BufferContent::Bytes` path: read each writable binding's
+    /// slice back into `ComputeOutput::buffers`.
+    ReadBackBytes {
+        slot: BufferSlot,
+        /// `(binding, slot_offset, len)`
+        slices: Vec<(u32, u64, u64)>,
+    },
+}
+
+struct PlannedComputeDispatch {
+    set: vk::DescriptorSet,
+    run_count: u32,
+    unit_bytes: u64,
+}
+
+/// One writable resident compute buffer participating in the current dispatch.
+struct WritableResidentGroup {
+    resident_id: u64,
+    write_ranges: Vec<(u64, u64)>,
+}
+
+unsafe fn build_gather_sources(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    pages: &[crate::runtime::guest_ram_map::GuestWindowRun],
+    expected_len: u64,
+) -> Result<Vec<(vk::Buffer, Vec<vk::BufferCopy>)>, DrawError> {
+    use super::host_ram::GuestWriteDecline;
+    let mut gather_sources: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    let mut covered = 0u64;
+    for run in pages {
+        let bound = unsafe { pools.bind_guest_ram(ctx, &run.guest) }.map_err(|inner| {
+            crate::observe::Emit::decline("vk_compute_buffer_gather", &inner).fail_once(0);
+            DrawError::GuestPageWrite(GuestWriteDecline::Import { inner })
+        })?;
+        let len = run.guest.requested();
+        let copy = vk::BufferCopy::default()
+            .src_offset(bound.offset + bound.head)
+            .dst_offset(run.window_offset)
+            .size(len);
+        covered = covered.saturating_add(len);
+        super::group_by_buffer(&mut gather_sources, bound.buffer, copy);
+    }
+    if covered != expected_len {
+        return Err(DrawError::GuestPageWrite(
+            GuestWriteDecline::WindowTooSmall {
+                need: expected_len,
+                have: covered,
+            },
+        ));
+    }
+    Ok(gather_sources)
+}
+
+unsafe fn build_gather_tables_for_sources(
+    ctx: &super::context::DeviceContext,
+    counters: &EngineCounters,
+    gather_sources: &[(vk::Buffer, Vec<vk::BufferCopy>)],
+    total_len: u64,
+) -> Option<Vec<(vk::Buffer, RunTable)>> {
+    let mut tables = Vec::with_capacity(gather_sources.len());
+    for (guest_buf, copies) in gather_sources {
+        let runs: Vec<ScatterRun> = copies
+            .iter()
+            .map(|c| ScatterRun {
+                src: c.src_offset,
+                dst: c.dst_offset,
+                len: c.size,
+            })
+            .collect();
+        match build_gather_run_tables_auto_bounded(
+            &runs,
+            ctx.guest_bind_offset_align,
+            ctx.max_storage_buffer_range,
+            total_len,
+            ctx.max_compute_work_group_count_x,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        ) {
+            Ok(built) => tables.extend(built.into_iter().map(|t| (*guest_buf, t))),
+            Err(decline) => {
+                counters
+                    .buffer_gather_declined
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::observe::Emit::decline("compute_buffer_gather_plan", &decline).fail_once(0);
+                return None;
+            }
+        }
+    }
+    Some(tables)
+}
+
+unsafe fn build_scatter_tables_for_copies(
+    ctx: &super::context::DeviceContext,
+    counters: &EngineCounters,
+    clipped: &[(vk::Buffer, Vec<vk::BufferCopy>)],
+    total_len: u64,
+) -> Option<Vec<(vk::Buffer, RunTable)>> {
+    let mut tables = Vec::with_capacity(clipped.len());
+    for (guest_buf, copies) in clipped {
+        let runs: Vec<ScatterRun> = copies
+            .iter()
+            .map(|c| ScatterRun {
+                src: c.src_offset,
+                dst: c.dst_offset,
+                len: c.size,
+            })
+            .collect();
+        match build_run_tables_auto_bounded(
+            &runs,
+            ctx.guest_bind_offset_align,
+            ctx.max_storage_buffer_range,
+            total_len,
+            ctx.max_compute_work_group_count_x,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        ) {
+            Ok(built) => tables.extend(built.into_iter().map(|t| (*guest_buf, t))),
+            Err(decline) => {
+                counters
+                    .guest_write_scatter_declined
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::observe::Emit::decline("compute_buffer_scatter_plan", &decline).fail_once(0);
+                return None;
+            }
+        }
+    }
+    Some(tables)
+}
+
+unsafe fn stage_cached_scatter_plan(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    tables: &[(vk::Buffer, RunTable)],
+    slot_len: u64,
+    regions: u64,
+) -> Result<CachedScatterPlan, DrawError> {
+    let words: Vec<&[u32]> = tables.iter().map(|(_, t)| &t.words[..]).collect();
+    let (runs_slot, places) = super::stage_persistent_run_tables(ctx, pools, counters, &words)?;
+    let dispatches = tables
+        .iter()
+        .zip(&places)
+        .map(|((guest_buf, t), place)| CachedScatterDispatch {
+            guest_buf: *guest_buf,
+            guest_offset: t.bind_offset,
+            guest_range: t.bind_range,
+            slot_offset: 0,
+            slot_range: slot_len,
+            runs_offset: place.bind_offset,
+            runs_range: place.bind_range,
+            run_count: t.run_count,
+            unit_bytes: t.unit_bytes,
+        })
+        .collect();
+    Ok(CachedScatterPlan {
+        runs_slot,
+        dispatches,
+        regions,
+    })
+}
+
+unsafe fn emit_cached_dispatches(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    pipeline: ScatterPipeline,
+    runs_buf: vk::Buffer,
+    slot_buf: vk::Buffer,
+    dispatches: &[CachedScatterDispatch],
+    is_gather: bool,
+    out: &mut Vec<PlannedComputeDispatch>,
+) -> Result<(), DrawError> {
+    for d in dispatches {
+        let set = pools.alloc_scatter_descriptor_set(&ctx.device, pipeline.dsl, counters)?;
+        let (src, dst) = if is_gather {
+            (
+                (d.guest_buf, d.guest_offset, d.guest_range),
+                (slot_buf, d.slot_offset, d.slot_range),
+            )
+        } else {
+            (
+                (slot_buf, d.slot_offset, d.slot_range),
+                (d.guest_buf, d.guest_offset, d.guest_range),
+            )
+        };
+        ScatterPipeline::write_set(
+            &ctx.device,
+            set,
+            src,
+            dst,
+            (runs_buf, d.runs_offset, d.runs_range),
+        );
+        out.push(PlannedComputeDispatch {
+            set,
+            run_count: d.run_count,
+            unit_bytes: d.unit_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Plan scatter dispatches (or copy fallback) for one resident compute buffer's
+/// sorted disjoint `ranges`, reusing or populating its cached persistent
+/// scatter `RunTable` plan whenever possible.
+#[allow(clippy::too_many_arguments)]
+unsafe fn plan_resident_scatter_ranges(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    scatter_pipe: Option<ScatterPipeline>,
+    resident_id: u64,
+    ranges: &[(u64, u64)],
+    scatter_dispatches: &mut Vec<PlannedComputeDispatch>,
+    planned_scatter_tables: &mut Vec<(vk::Buffer, vk::Buffer, u64, RunTable)>,
+    scatter_copies: &mut Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)>,
+) -> Result<(), DrawError> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let Some((slot_buf, span, pages)) = pools
+        .compute_buffer_cache
+        .get(&resident_id)
+        .map(|e| (e.slot.buffer, e.span, std::sync::Arc::clone(&e.pages)))
+    else {
+        return Ok(());
+    };
+    let can_use_pipe = scatter_pipe.is_some() && span <= ctx.max_storage_buffer_range;
+
+    // Fast path 1: full-window scatter hitting cached `full_scatter_plan`.
+    if can_use_pipe && ranges == [(0, span)] {
+        if let Some((runs_buf, dispatches)) = pools
+            .compute_buffer_cache
+            .get(&resident_id)
+            .and_then(|e| e.full_scatter_plan.as_ref())
+            .map(|p| (p.runs_slot.buffer, p.dispatches.clone()))
+        {
+            let sp = scatter_pipe.expect("checked above");
+            emit_cached_dispatches(
+                ctx,
+                pools,
+                counters,
+                sp,
+                runs_buf,
+                slot_buf,
+                &dispatches,
+                false,
+                scatter_dispatches,
+            )?;
+            counters
+                .compute_scatter_plan_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+
+    // Fast path 2: repeated single sub-range scatter hitting cached `partial_scatter_plan`.
+    if can_use_pipe && ranges.len() == 1 {
+        let target_range = ranges[0];
+        if let Some((runs_buf, dispatches)) = pools
+            .compute_buffer_cache
+            .get(&resident_id)
+            .and_then(|e| e.partial_scatter_plan.as_ref())
+            .filter(|(r, _)| *r == target_range)
+            .map(|(_, p)| (p.runs_slot.buffer, p.dispatches.clone()))
+        {
+            let sp = scatter_pipe.expect("checked above");
+            emit_cached_dispatches(
+                ctx,
+                pools,
+                counters,
+                sp,
+                runs_buf,
+                slot_buf,
+                &dispatches,
+                false,
+                scatter_dispatches,
+            )?;
+            counters
+                .compute_scatter_plan_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+
+    // Slow path: build clipped copies from `pages`, cache persistent plan when
+    // full-window or single sub-range, or fall back to transient tables/copies.
+    // Propagate any guest-RAM bind/size error instead of silently dropping
+    // dirty ranges and letting the caller clear `dirty_ranges`.
+    let gather_sources = build_gather_sources(ctx, pools, &pages, span)?;
+    let mut clipped: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    for &(lo, hi) in ranges {
+        for (guest_buf, copies) in clip_gather_to_scatter_copies(&gather_sources, lo, hi) {
+            for copy in copies {
+                super::group_by_buffer(&mut clipped, guest_buf, copy);
+            }
+        }
+    }
+    if clipped.is_empty() {
+        return Ok(());
+    }
+    if can_use_pipe {
+        if let Some(tables) = build_scatter_tables_for_copies(ctx, counters, &clipped, span) {
+            let regions: u64 = clipped.iter().map(|(_, c)| c.len() as u64).sum();
+            if ranges == [(0, span)] || ranges.len() == 1 {
+                let plan = stage_cached_scatter_plan(ctx, pools, counters, &tables, span, regions)?;
+                let runs_buf = plan.runs_slot.buffer;
+                let dispatches = plan.dispatches.clone();
+                let sp = scatter_pipe.expect("checked above");
+                emit_cached_dispatches(
+                    ctx,
+                    pools,
+                    counters,
+                    sp,
+                    runs_buf,
+                    slot_buf,
+                    &dispatches,
+                    false,
+                    scatter_dispatches,
+                )?;
+                let replaced_plan = if let Some(entry) =
+                    pools.compute_buffer_cache.get_mut(&resident_id)
+                {
+                    if ranges == [(0, span)] {
+                        entry.full_scatter_plan.replace(plan)
+                    } else {
+                        entry
+                            .partial_scatter_plan
+                            .replace((ranges[0], plan))
+                            .map(|(_, old)| old)
+                    }
+                } else {
+                    Some(plan)
+                };
+                if let Some(old) = replaced_plan {
+                    pools.defer_dispose_cached_scatter_plan(old);
+                }
+            } else {
+                for (guest_buf, stable) in tables {
+                    planned_scatter_tables.push((slot_buf, guest_buf, span, stable));
+                }
+            }
+            return Ok(());
+        }
+    }
+    for (guest_buf, copies) in clipped {
+        scatter_copies.push((slot_buf, guest_buf, copies));
+    }
+    Ok(())
+}
+
+/// Scatter every resident compute buffer with pending deferred `dirty_ranges`
+/// back to guest RAM in a single command buffer and retire the queue so all
+/// GPU compute writes are visible to guest CPU and subsequent host reads.
+pub(super) unsafe fn flush_dirty_compute_buffers_inner(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+) -> Result<(), DrawError> {
+    let dirty_list: Vec<(u64, Vec<(u64, u64)>)> = pools
+        .compute_buffer_cache
+        .iter()
+        .filter(|(_, e)| !e.dirty_ranges.is_empty())
+        .map(|(&id, e)| (id, e.dirty_ranges.clone()))
+        .collect();
+    if dirty_list.is_empty() {
+        if pools.compute_segment_writes_pending {
+            pools.retire_all(ctx, counters)?;
+            pools.compute_segment_writes_pending = false;
+        }
+        super::clear_compute_dirty_debt();
+        return Ok(());
+    }
+
+    pools.ensure_init(ctx, counters)?;
+    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+    let scatter_pipe = if ctx.caps.host_pointer.is_available() && super::compute_scatter_enabled() {
+        unsafe { pools.scatter_pipeline(ctx) }
+    } else {
+        None
+    };
+
+    let mut scatter_dispatches: Vec<PlannedComputeDispatch> = Vec::new();
+    let mut planned_scatter_tables: Vec<(vk::Buffer, vk::Buffer, u64, RunTable)> = Vec::new();
+    let mut scatter_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+
+    for (rid, ranges) in &dirty_list {
+        plan_resident_scatter_ranges(
+            ctx,
+            pools,
+            counters,
+            scatter_pipe,
+            *rid,
+            ranges,
+            &mut scatter_dispatches,
+            &mut planned_scatter_tables,
+            &mut scatter_copies,
+        )?;
+    }
+
+    if !planned_scatter_tables.is_empty() {
+        let pipeline = scatter_pipe.expect("scatter pipeline required when tables were planned");
+        let words: Vec<&[u32]> = planned_scatter_tables
+            .iter()
+            .map(|(_, _, _, t)| &t.words[..])
+            .collect();
+        let (runs_slot, places) = super::stage_run_tables(ctx, pools, counters, &words)?;
+        for ((slot_buf, guest_buf, slot_len, table), place) in
+            planned_scatter_tables.iter().zip(&places)
+        {
+            let set = pools.alloc_scatter_descriptor_set(&ctx.device, pipeline.dsl, counters)?;
+            ScatterPipeline::write_set(
+                &ctx.device,
+                set,
+                (*slot_buf, 0, *slot_len),
+                (*guest_buf, table.bind_offset, table.bind_range),
+                (runs_slot.buffer, place.bind_offset, place.bind_range),
+            );
+            scatter_dispatches.push(PlannedComputeDispatch {
+                set,
+                run_count: table.run_count,
+                unit_bytes: table.unit_bytes,
+            });
+        }
+    }
+
+    if !scatter_dispatches.is_empty() {
+        counters.guest_write_dispatches.fetch_add(
+            scatter_dispatches.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    if !scatter_copies.is_empty() {
+        let regions: u64 = scatter_copies
+            .iter()
+            .map(|(_, _, copies)| copies.len() as u64)
+            .sum();
+        counters
+            .guest_write_regions
+            .fetch_add(regions, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    unsafe {
+        pools.begin_slot_recording(
+            ctx,
+            cb,
+            super::gpu_span::Kind::Compute,
+            VkOp::ComputeExecResetCb,
+            VkOp::ComputeExecBeginCb,
+        )?
+    };
+
+    let has_scatter_dispatches = !scatter_dispatches.is_empty();
+    let has_scatter_copies = !scatter_copies.is_empty();
+    if has_scatter_dispatches || has_scatter_copies {
+        let mut src_stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let mut src_access = vk::AccessFlags::SHADER_WRITE;
+        let mut dst_stage = vk::PipelineStageFlags::empty();
+        let mut dst_access = vk::AccessFlags::empty();
+        if has_scatter_dispatches {
+            src_stage |= vk::PipelineStageFlags::HOST;
+            src_access |= vk::AccessFlags::HOST_WRITE;
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_scatter_copies {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+            dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        }
+        let pre_scatter = [vk::MemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)];
+        ctx.device.cmd_pipeline_barrier(
+            cb,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &pre_scatter,
+            &[],
+            &[],
+        );
+        if has_scatter_dispatches {
+            if let Some(sp) = scatter_pipe {
+                let mut bound_unit = None;
+                for dispatch in &scatter_dispatches {
+                    if bound_unit != Some(dispatch.unit_bytes) {
+                        sp.bind_for_unit(&ctx.device, cb, dispatch.unit_bytes);
+                        bound_unit = Some(dispatch.unit_bytes);
+                    }
+                    sp.dispatch(&ctx.device, cb, dispatch.set, dispatch.run_count);
+                }
+            }
+        }
+        for (src_buf, dst_buf, copies) in &scatter_copies {
+            ctx.device
+                .cmd_copy_buffer(cb, *src_buf, *dst_buf, copies);
+        }
+        let mut rel_stage = vk::PipelineStageFlags::empty();
+        let mut rel_access = vk::AccessFlags::empty();
+        if has_scatter_dispatches {
+            rel_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            rel_access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_scatter_copies {
+            rel_stage |= vk::PipelineStageFlags::TRANSFER;
+            rel_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        let release = [vk::MemoryBarrier::default()
+            .src_access_mask(rel_access)
+            .dst_access_mask(
+                vk::AccessFlags::HOST_READ
+                    | vk::AccessFlags::MEMORY_READ
+                    | vk::AccessFlags::MEMORY_WRITE,
+            )];
+        ctx.device.cmd_pipeline_barrier(
+            cb,
+            rel_stage,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &release,
+            &[],
+            &[],
+        );
+    }
+
+    unsafe { pools.gpu_span_seal_current(ctx, cb) };
+    ctx.device
+        .end_command_buffer(cb)
+        .map_err(|e| DrawError::VkCall(VkCall::new(VkOp::ComputeExecEndCb, e)))?;
+
+    let queue = ctx.queue();
+    let cbs = [cb];
+    let si = vk::SubmitInfo::default().command_buffers(&cbs);
+    match ctx.device.queue_submit(queue, &[si], fence) {
+        Ok(()) => {}
+        Err(e) if e == vk::Result::ERROR_DEVICE_LOST => {
+            return Err(DrawError::DeviceLost(DeviceLostDecline::Driver {
+                op: DeviceLostOp::ComputeSubmit,
+                result: e,
+            }));
+        }
+        Err(e) => return Err(DrawError::VkCall(VkCall::new(VkOp::ComputeExecSubmit, e))),
+    }
+    let sealed = pools.seal_entry(Vec::new(), Vec::new());
+    pools.finish_entry_async(&ctx.device, sealed);
+    pools.retire_all(ctx, counters)?;
+
+    for (rid, _) in dirty_list {
+        if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+            entry.dirty_ranges.clear();
+        }
+    }
+    pools.compute_segment_writes_pending = false;
+    if !pools.has_dirty_compute_buffers() {
+        super::clear_compute_dirty_debt();
+    }
+    Ok(())
+}
 
 struct PreparedStorageImage {
     binding: u32,
@@ -86,9 +817,23 @@ pub(crate) fn validate_compute(req: &ComputeRequest) -> Result<(), DrawError> {
                 ComputeValidationDecline::DuplicateStorageBufferBinding { binding: b.binding },
             ));
         }
-        if b.bytes.is_empty() {
+        if b.content.is_empty() || b.range == 0 {
             return Err(DrawError::ComputeValidation(
                 ComputeValidationDecline::EmptyStorageBuffer { binding: b.binding },
+            ));
+        }
+        let content_len = b.content.len() as u64;
+        if b.offset
+            .checked_add(b.range)
+            .is_none_or(|end| end > content_len)
+        {
+            return Err(DrawError::ComputeValidation(
+                ComputeValidationDecline::StorageBufferRangeOutOfBounds {
+                    binding: b.binding,
+                    offset: b.offset,
+                    range: b.range,
+                    content_len,
+                },
             ));
         }
     }
@@ -243,31 +988,9 @@ fn used_binding_absent_from_layout(spirv: &[u32], layout: &[BindingSig]) -> Opti
         })
 }
 
-pub(crate) unsafe fn execute_compute_inner(
-    owner: &mut ContextOwner,
-    caches: &mut ObjectCaches,
-    pools: &mut ResourcePools,
-    counters: &EngineCounters,
-    req: &ComputeRequest,
-) -> Result<ComputeOutput, DrawError> {
-    validate_compute(req)?;
-    let force_loss = owner.force_device_lost;
-    if force_loss {
-        owner.force_device_lost = false;
-    }
-    let ctx = owner.ensure(counters)?;
-    if !ctx.compute_capable {
-        return Err(DrawError::Unsupported(
-            super::reason::DrawReason::NoCombinedGraphicsComputeQueue,
-        ));
-    }
-    pools.ensure_init(ctx, counters)?;
-
-    // Claim the next ring slot — BEFORE any pool acquire, so a recycled slot
-    // can never alias a still-in-flight CB. Blocks (retire) only when every
-    // slot is still in flight; the wait lands in retire_wait_us.
-    let (cb, fence) = pools.begin_entry(ctx, counters)?;
-
+/// Build the sorted Vulkan descriptor-set layout key for `req` and reject any
+/// module that statically uses a `UniformConstant` binding absent from it.
+pub(crate) fn compute_layout_key_from_request(req: &ComputeRequest) -> Result<LayoutKey, DrawError> {
     let mut layout_bindings = Vec::new();
     for b in &req.storage_buffers {
         layout_bindings.push(BindingSig {
@@ -305,46 +1028,1234 @@ pub(crate) unsafe fn execute_compute_inner(
         ));
     }
 
-    let layout_key = LayoutKey {
+    Ok(LayoutKey {
         bindings: layout_bindings,
-    };
+    })
+}
 
-    let (spirv_digest, module) = caches.get_or_create_shader(ctx, &req.spirv, counters, pools)?;
-    let (dsl, pipeline_layout) = caches.get_or_create_layout(ctx, &layout_key, counters, pools)?;
-    let cpipe_key = ComputePipelineKey {
-        spirv: spirv_digest,
-        entry: req.entry.clone(),
-        layout: layout_key.clone(),
-    };
-    // One cache, consulted once; `get_or_create_compute_pipeline` counts the hit.
-    let pipeline = caches.get_or_create_compute_pipeline(
-        ctx,
-        &cpipe_key,
-        super::caches::ShaderModuleSource {
-            module,
-            spirv: &req.spirv,
-        },
-        pipeline_layout,
-        counters,
-        pools,
-    )?;
+/// Derive the exact dispatch-time [`LayoutKey`] from a translated compute
+/// SPIR-V module alone, when that layout is 100% determined before dispatch.
+///
+/// Matches `runtime::compute_exec::execute_dispatch_linux` +
+/// [`compute_layout_key_from_request`]:
+/// - Storage images are excluded (returns `None`) because dispatch may rewrite
+///   their SPIR-V `OpTypeImage` format (e.g. `Rgba8` → `Unknown` for `BGRA8`)
+///   depending on the guest surface format bound at dispatch time.
+/// - Storage buffers (`0..MAX_COMPUTE_BUFFER_SLOTS`) are included exactly when
+///   `spirv_bind::buffer_access` reports `ReadOnly` or `Writable`; pointer
+///   escapes or ambiguous bindings decline (`None`).
+/// - Sampled images are included when every declared sampled image binding is
+///   statically used (so dispatch binds either the guest texture or a neutral
+///   1×1 texture unconditionally); a declared-but-unused sampled image depends
+///   on whether the guest binds a texture and returns `None`.
+/// - Samplers from `spirv_bind::sampler_bindings` are always included (dispatch
+///   fills defaults for any unbound sampler).
+pub(crate) fn derive_prewarm_compute_layout(spirv: &[u32]) -> Option<LayoutKey> {
+    use crate::runtime::compute_exec::MAX_COMPUTE_BUFFER_SLOTS;
+    use crate::runtime::spirv_bind::{self, BufferAccess};
 
-    // Storage buffers: host-visible staging used as SSBOs (same as draw path).
-    let mut storage_slots = Vec::new();
-    for resource in &req.storage_buffers {
-        let slot = pools.acquire_staging(
-            ctx,
-            resource.bytes.len() as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            counters,
-        )?;
-        pools.write_staging(ctx, &slot, &resource.bytes)?;
-        storage_slots.push((
-            resource.binding,
-            slot,
-            resource.bytes.len(),
-            resource.writable,
+    if spirv.len() < 5 {
+        return None;
+    }
+    if !spirv_bind::storage_image_bindings(spirv).is_empty() {
+        return None;
+    }
+
+    let mut bindings = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for idx in 0..MAX_COMPUTE_BUFFER_SLOTS {
+        match spirv_bind::buffer_access(spirv, idx) {
+            Some(BufferAccess::ReadOnly | BufferAccess::Writable) => {
+                if !seen.insert(idx) {
+                    return None;
+                }
+                bindings.push(BindingSig {
+                    binding: idx,
+                    ty: vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32,
+                    stages: vk::ShaderStageFlags::COMPUTE.as_raw(),
+                });
+            }
+            Some(BufferAccess::PointerEscape | BufferAccess::AmbiguousBinding) => {
+                return None;
+            }
+            None => {}
+        }
+    }
+
+    for binding in spirv_bind::sampled_image_bindings(spirv) {
+        if !spirv_bind::descriptor_static_use(spirv, binding).is_violation() {
+            return None;
+        }
+        if !seen.insert(binding) {
+            return None;
+        }
+        bindings.push(BindingSig {
+            binding,
+            ty: vk::DescriptorType::SAMPLED_IMAGE.as_raw() as u32,
+            stages: vk::ShaderStageFlags::COMPUTE.as_raw(),
+        });
+    }
+
+    for binding in spirv_bind::sampler_bindings(spirv) {
+        if !seen.insert(binding) {
+            return None;
+        }
+        bindings.push(BindingSig {
+            binding,
+            ty: vk::DescriptorType::SAMPLER.as_raw() as u32,
+            stages: vk::ShaderStageFlags::COMPUTE.as_raw(),
+        });
+    }
+
+    bindings.sort_by_key(|b| b.binding);
+    if used_binding_absent_from_layout(spirv, &bindings).is_some() {
+        return None;
+    }
+    Some(LayoutKey { bindings })
+}
+
+/// Pipeline handles compiled off the engine lock by [`super::execute_compute_request`]
+/// on a cache miss, handed straight into [`execute_compute_inner`] so counters
+/// record one miss and zero duplicate hits.
+pub(crate) struct PreparedComputePipeline {
+    pub dsl: vk::DescriptorSetLayout,
+    pub pipeline_layout: vk::PipelineLayout,
+    pub pipeline: vk::Pipeline,
+}
+
+pub(crate) unsafe fn execute_compute_inner(
+    owner: &mut ContextOwner,
+    caches: &mut ObjectCaches,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    req: &ComputeRequest,
+    precompiled: Option<PreparedComputePipeline>,
+) -> Result<ComputeOutput, DrawError> {
+    validate_compute(req)?;
+    let force_loss = owner.force_device_lost;
+    if force_loss {
+        owner.force_device_lost = false;
+    }
+    let ctx = owner.ensure(counters)?;
+    if !ctx.compute_capable {
+        return Err(DrawError::Unsupported(
+            super::reason::DrawReason::NoCombinedGraphicsComputeQueue,
         ));
+    }
+    pools.ensure_init(ctx, counters)?;
+
+    let buffer_groups = group_storage_buffers(&req.storage_buffers, ctx.guest_bind_offset_align);
+
+    // Safety invariant: before claiming a ring slot, flush all deferred dirty
+    // resident compute buffers whenever:
+    //   1. host-pointer import is unavailable (any GuestRuns falls back to Rail 3
+    //      CPU reads), OR
+    //   2. any GuestRuns group falls back to Rail 3 (unaligned / no pages), OR
+    //   3. any group targets a currently-dirty resident entry WITHOUT satisfying
+    //      the exact Rail-2 `hit_slot` predicate (so a miss/re-gather or Rail
+    //      1/3/4 fallback can never overwrite or drop unscattered `dirty_ranges`).
+    let needs_pre_flush = if !pools.has_dirty_compute_buffers() {
+        false
+    } else if !ctx.caps.host_pointer.is_available() {
+        true
+    } else {
+        buffer_groups.iter().any(|group| {
+            let resource = &req.storage_buffers[group.resource_index];
+            let all_bindings_aligned = group
+                .bindings
+                .iter()
+                .all(|b| b.offset.is_multiple_of(ctx.guest_bind_offset_align));
+            if let BufferContent::GuestRuns(src) = &resource.content {
+                if !all_bindings_aligned || src.pages.as_deref().is_none_or(|p| p.is_empty()) {
+                    return true;
+                }
+            }
+            let Some(res) = group.residency.as_ref() else {
+                return false;
+            };
+            let Some(entry) = pools.compute_buffer_cache.get(&res.resident_id) else {
+                return false;
+            };
+            if entry.dirty_ranges.is_empty() {
+                return false;
+            }
+            let will_hit_resident_slot = res.vouched
+                && res.patch_runs.is_none()
+                && all_bindings_aligned
+                && entry.span == group.total_len
+                && entry.generation == res.generation
+                && matches!(&resource.content, BufferContent::GuestRuns(src) if src.pages.as_ref().is_some_and(|pg| {
+                    let is_single_run = pg.len() == 1
+                        && pg[0].window_offset == 0
+                        && pg[0].guest.requested() == src.total_len;
+                    !is_single_run && std::sync::Arc::ptr_eq(&entry.pages, pg)
+                }));
+            !will_hit_resident_slot
+        })
+    };
+    if needs_pre_flush {
+        flush_dirty_compute_buffers_inner(ctx, pools, counters)?;
+    }
+
+    // Claim the next ring slot — BEFORE any pool acquire, so a recycled slot
+    // can never alias a still-in-flight CB. Blocks (retire) only when every
+    // slot is still in flight; the wait lands in retire_wait_us.
+    let (cb, fence) = pools.begin_entry(ctx, counters)?;
+
+    let (dsl, pipeline_layout, pipeline) = if let Some(prepared) = precompiled {
+        (prepared.dsl, prepared.pipeline_layout, prepared.pipeline)
+    } else {
+        let layout_key = compute_layout_key_from_request(req)?;
+        let (spirv_digest, module) =
+            caches.get_or_create_shader(ctx, &req.spirv, counters, pools)?;
+        let (dsl, pipeline_layout) =
+            caches.get_or_create_layout(ctx, &layout_key, counters, pools)?;
+        let cpipe_key = ComputePipelineKey {
+            spirv: spirv_digest,
+            entry: req.entry.clone(),
+            layout: layout_key,
+        };
+        // One cache, consulted once; `get_or_create_compute_pipeline` counts the hit.
+        let pipeline = caches.get_or_create_compute_pipeline(
+            ctx,
+            &cpipe_key,
+            super::caches::ShaderModuleSource {
+                module,
+                spirv: &req.spirv,
+            },
+            pipeline_layout,
+            counters,
+            pools,
+        )?;
+        (dsl, pipeline_layout, pipeline)
+    };
+
+    // Storage buffers: deduplicated by backing allocation and routed down the
+    // fastest sound rail:
+    //   1. Single contiguous aligned guest-RAM run -> direct zero-copy SSBO bind
+    //   2. Scattered guest-RAM runs (import active) -> GPU gather into
+    //      DEVICE_LOCAL working buffer -> compute -> GPU scatter back to guest
+    //      RAM (via ScatterPipeline, falling back to vkCmdCopyBuffer)
+    //   3. GuestRuns without host-pointer import -> direct CPU copy into a
+    //      HOST_CACHED slot and direct scatter back into guest runs (no Vec)
+    //   4. BufferContent::Bytes (tests / fallback) -> staged slot + Vec readback
+    let mut descriptor_buffers: Vec<DescriptorBufferBind> =
+        Vec::with_capacity(req.storage_buffers.len());
+    let mut post_buffer_actions: Vec<PostDispatchBufferAction> = Vec::new();
+    let mut gather_dispatches: Vec<PlannedComputeDispatch> = Vec::new();
+    let mut scatter_dispatches: Vec<PlannedComputeDispatch> = Vec::new();
+    let mut planned_gather_tables: Vec<(vk::Buffer, vk::Buffer, u64, RunTable)> = Vec::new();
+    let mut planned_scatter_tables: Vec<(vk::Buffer, vk::Buffer, u64, RunTable)> = Vec::new();
+    let mut gather_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    let mut scatter_copies: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+    let mut resident_populated: Vec<(u64, u64)> = Vec::new();
+    let mut writable_resident_groups: Vec<WritableResidentGroup> = Vec::new();
+    let mut has_host_staged_buffers = false;
+    let mut has_guest_direct_buffers = false;
+    let mut has_guest_direct_writable = false;
+    let mut has_host_writable_buffers = false;
+    let mut has_any_writable_buffer = false;
+    let mut has_resident_compute_hit = false;
+    let mut total_gather_bytes: u64 = 0;
+
+    let scatter_pipe = if ctx.caps.host_pointer.is_available() && super::compute_scatter_enabled() {
+        unsafe { pools.scatter_pipeline(ctx) }
+    } else {
+        None
+    };
+
+    for group in &buffer_groups {
+        let resource = &req.storage_buffers[group.resource_index];
+        has_any_writable_buffer |= group.any_writable;
+        for b in &group.bindings {
+            if b.range > ctx.max_storage_buffer_range {
+                return Err(DrawError::Unsupported(
+                    super::reason::DrawReason::StorageBufferRangeExceedsLimit {
+                        binding: b.binding,
+                        range: b.range,
+                        max_range: ctx.max_storage_buffer_range,
+                    },
+                ));
+            }
+        }
+        let all_bindings_aligned = group
+            .bindings
+            .iter()
+            .all(|b| b.offset.is_multiple_of(ctx.guest_bind_offset_align));
+
+        // Rail 1 & Rail 2: imported guest RAM (direct zero-copy or GPU gather/scatter).
+        let mut handled = false;
+        if let BufferContent::GuestRuns(src) = &resource.content {
+            if ctx.caps.host_pointer.is_available() && all_bindings_aligned {
+                if let Some(pages) = src.pages.as_deref() {
+                    // Rail 1: single contiguous guest-RAM run with aligned bind offsets.
+                    if let [only] = pages.as_slice() {
+                        if only.window_offset == 0 && only.guest.requested() == src.total_len {
+                            if let Ok(bound) = unsafe { pools.bind_guest_ram(ctx, &only.guest) } {
+                                let base_offset = bound.offset + bound.head;
+                                let all_aligned = group.bindings.iter().all(|b| {
+                                    (base_offset + b.offset)
+                                        .is_multiple_of(ctx.guest_bind_offset_align)
+                                        && b.range <= ctx.max_storage_buffer_range
+                                });
+                                if all_aligned {
+                                    for b in &group.bindings {
+                                        descriptor_buffers.push(DescriptorBufferBind {
+                                            binding: b.binding,
+                                            buffer: bound.buffer,
+                                            offset: base_offset + b.offset,
+                                            range: b.range,
+                                        });
+                                    }
+                                    pools.note_guest_read_recorded();
+                                    counters.note_buffer_guest_import(group.total_len);
+                                    has_guest_direct_buffers = true;
+                                    has_guest_direct_writable |= group.any_writable;
+                                    if group.any_writable {
+                                        let bindings = group
+                                            .bindings
+                                            .iter()
+                                            .filter(|b| b.writable)
+                                            .map(|b| b.binding)
+                                            .collect();
+                                        post_buffer_actions
+                                            .push(PostDispatchBufferAction::LandedOnGpu { bindings });
+                                    }
+                                    handled = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Rail 2: scattered guest-RAM runs -> resident or transient
+                    // DEVICE_LOCAL compute buffer -> vectorized GPU gather/scatter.
+                    if !handled && !pages.is_empty() {
+                        if let Some(res) = group.residency.as_ref() {
+                            let pages_arc = std::sync::Arc::clone(
+                                src.pages.as_ref().expect("checked Some above"),
+                            );
+                            let now_ms = pools.idle_clock_ms();
+                            let hit_slot = pools
+                                .compute_buffer_cache
+                                .get_mut(&res.resident_id)
+                                .and_then(|e| {
+                                    if res.vouched
+                                        && res.patch_runs.is_none()
+                                        && e.span == group.total_len
+                                        && e.generation == res.generation
+                                        && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                    {
+                                        e.last_touch_ms = now_ms;
+                                        Some(e.slot.buffer)
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                            if let Some(slot_buf) = hit_slot {
+                                // Resident cache HIT: skip pre-dispatch guest gather completely!
+                                for b in &group.bindings {
+                                    descriptor_buffers.push(DescriptorBufferBind {
+                                        binding: b.binding,
+                                        buffer: slot_buf,
+                                        offset: b.offset,
+                                        range: b.range,
+                                    });
+                                }
+                                has_resident_compute_hit = true;
+                                counters
+                                    .compute_buffer_cache_hits
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                counters.compute_buffer_cache_hit_bytes.fetch_add(
+                                    group.total_len,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                if group.any_writable {
+                                    writable_resident_groups.push(WritableResidentGroup {
+                                        resident_id: res.resident_id,
+                                        write_ranges: group.write_ranges.clone(),
+                                    });
+                                    let bindings = group
+                                        .bindings
+                                        .iter()
+                                        .filter(|b| b.writable)
+                                        .map(|b| b.binding)
+                                        .collect();
+                                    post_buffer_actions
+                                        .push(PostDispatchBufferAction::LandedOnGpu { bindings });
+                                }
+                                handled = true;
+                            } else {
+                                // Incremental partial patch path: when the witness
+                                // provided an exact bounded dirty-page delta AND
+                                // our resident slot already holds `base_generation`,
+                                // copy only the dirty runs directly into `slot_buf`
+                                // instead of re-gathering the full buffer.
+                                let patch_slot = res.patch_runs.as_deref().and_then(|patch_pages| {
+                                    if patch_pages.is_empty() || res.base_generation == 0 {
+                                        return None;
+                                    }
+                                    pools
+                                        .compute_buffer_cache
+                                        .get(&res.resident_id)
+                                        .filter(|e| {
+                                            e.span == group.total_len
+                                                && e.generation == res.base_generation
+                                                && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                        })
+                                        .map(|e| (e.slot.buffer, patch_pages))
+                                });
+
+                                if let Some((slot_buf, patch_pages)) = patch_slot {
+                                    let patch_bounds_ok = patch_pages.iter().all(|r| {
+                                        r.window_offset
+                                            .checked_add(r.guest.requested())
+                                            .is_some_and(|end| end <= group.total_len)
+                                    });
+                                    let patch_bytes: u64 =
+                                        patch_pages.iter().map(|r| r.guest.requested()).sum();
+                                    let patch_sources_opt = patch_bounds_ok
+                                        .then(|| {
+                                            build_gather_sources(
+                                                ctx,
+                                                pools,
+                                                patch_pages,
+                                                patch_bytes,
+                                            )
+                                            .ok()
+                                        })
+                                        .flatten();
+                                    if let Some(patch_sources) = patch_sources_opt {
+                                        let patch_regions: u64 = patch_sources
+                                            .iter()
+                                            .map(|(_, copies)| copies.len() as u64)
+                                            .sum();
+                                        // Use `vkCmdCopyBuffer` directly for small patches
+                                        // (zero staging upload / descriptor set overhead,
+                                        // supports arbitrary byte alignment); use vectorized
+                                        // `ScatterPipeline` when many runs moved.
+                                        let use_pipe = patch_regions > 32
+                                            && scatter_pipe.is_some()
+                                            && group.total_len <= ctx.max_storage_buffer_range;
+                                        let built_tables = if use_pipe {
+                                            build_gather_tables_for_sources(
+                                                ctx,
+                                                counters,
+                                                &patch_sources,
+                                                group.total_len,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(gtables) = built_tables {
+                                            for (guest_buf, gtable) in gtables {
+                                                planned_gather_tables.push((
+                                                    guest_buf,
+                                                    slot_buf,
+                                                    group.total_len,
+                                                    gtable,
+                                                ));
+                                            }
+                                        } else {
+                                            for (guest_buf, copies) in patch_sources {
+                                                gather_copies.push((guest_buf, slot_buf, copies));
+                                            }
+                                        }
+                                        if let Some(e) =
+                                            pools.compute_buffer_cache.get_mut(&res.resident_id)
+                                        {
+                                            e.last_touch_ms = now_ms;
+                                        }
+                                        resident_populated
+                                            .push((res.resident_id, res.generation));
+                                        for b in &group.bindings {
+                                            descriptor_buffers.push(DescriptorBufferBind {
+                                                binding: b.binding,
+                                                buffer: slot_buf,
+                                                offset: b.offset,
+                                                range: b.range,
+                                            });
+                                        }
+                                        // Ensure pre-compute barrier synchronizes prior
+                                        // compute writes to the *unpatched* bytes of
+                                        // `slot_buf` in addition to the patch writes.
+                                        has_resident_compute_hit = true;
+                                        pools.note_guest_read_recorded();
+                                        counters
+                                            .note_buffer_guest_gather(patch_bytes, patch_regions);
+                                        counters
+                                            .compute_buffer_cache_patches
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        counters
+                                            .compute_buffer_cache_patch_bytes
+                                            .fetch_add(
+                                                patch_bytes,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        if group.any_writable {
+                                            writable_resident_groups.push(WritableResidentGroup {
+                                                resident_id: res.resident_id,
+                                                write_ranges: group.write_ranges.clone(),
+                                            });
+                                            let bindings = group
+                                                .bindings
+                                                .iter()
+                                                .filter(|b| b.writable)
+                                                .map(|b| b.binding)
+                                                .collect();
+                                            post_buffer_actions.push(
+                                                PostDispatchBufferAction::LandedOnGpu { bindings },
+                                            );
+                                        }
+                                        handled = true;
+                                    }
+                                }
+                            }
+
+                            if !handled {
+                                // Resident cache MISS: reuse existing slot & cached gather_plan if
+                                // geometry/pages match, else allocate owned slot and build+cache
+                                // vectorized `uvec4` gather plan.
+                                counters
+                                    .compute_buffer_cache_misses
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                                let reuse_cached_gather = pools
+                                    .compute_buffer_cache
+                                    .get(&res.resident_id)
+                                    .filter(|e| {
+                                        e.span == group.total_len
+                                            && e.slot.size >= group.total_len
+                                            && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                    })
+                                    .and_then(|e| {
+                                        e.gather_plan.as_ref().map(|p| {
+                                            (
+                                                e.slot.buffer,
+                                                p.runs_slot.buffer,
+                                                p.dispatches.clone(),
+                                                p.regions,
+                                            )
+                                        })
+                                    });
+
+                                if let (Some(sp), Some((slot_buf, runs_buf, dispatches, regions))) =
+                                    (scatter_pipe, reuse_cached_gather)
+                                {
+                                    emit_cached_dispatches(
+                                        ctx,
+                                        pools,
+                                        counters,
+                                        sp,
+                                        runs_buf,
+                                        slot_buf,
+                                        &dispatches,
+                                        true,
+                                        &mut gather_dispatches,
+                                    )?;
+                                    counters.compute_scatter_plan_hits.fetch_add(
+                                        1,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    if let Some(e) =
+                                        pools.compute_buffer_cache.get_mut(&res.resident_id)
+                                    {
+                                        e.last_touch_ms = now_ms;
+                                    }
+                                    resident_populated.push((res.resident_id, res.generation));
+                                    for b in &group.bindings {
+                                        descriptor_buffers.push(DescriptorBufferBind {
+                                            binding: b.binding,
+                                            buffer: slot_buf,
+                                            offset: b.offset,
+                                            range: b.range,
+                                        });
+                                    }
+                                    pools.note_guest_read_recorded();
+                                    counters.note_buffer_guest_gather(group.total_len, regions);
+                                    if group.any_writable {
+                                        writable_resident_groups.push(WritableResidentGroup {
+                                            resident_id: res.resident_id,
+                                            write_ranges: group.write_ranges.clone(),
+                                        });
+                                        let bindings = group
+                                            .bindings
+                                            .iter()
+                                            .filter(|b| b.writable)
+                                            .map(|b| b.binding)
+                                            .collect();
+                                        post_buffer_actions.push(
+                                            PostDispatchBufferAction::LandedOnGpu { bindings },
+                                        );
+                                    }
+                                    handled = true;
+                                } else if let Ok(gather_sources) =
+                                    build_gather_sources(ctx, pools, pages, group.total_len)
+                                {
+                                    let reuse_slot = pools
+                                        .compute_buffer_cache
+                                        .get(&res.resident_id)
+                                        .is_some_and(|e| {
+                                            e.span == group.total_len
+                                                && e.slot.size >= group.total_len
+                                                && std::sync::Arc::ptr_eq(&e.pages, &pages_arc)
+                                        });
+                                    let slot_buf = if reuse_slot {
+                                        let e = pools
+                                            .compute_buffer_cache
+                                            .get_mut(&res.resident_id)
+                                            .expect("checked above");
+                                        e.last_touch_ms = now_ms;
+                                        e.slot.buffer
+                                    } else {
+                                        if let Some(old) =
+                                            pools.compute_buffer_cache.remove(&res.resident_id)
+                                        {
+                                            pools.compute_buffer_cache_bytes = pools
+                                                .compute_buffer_cache_bytes
+                                                .saturating_sub(old.span);
+                                            pools.defer_dispose_resident_compute_buffer(old);
+                                        }
+                                        let slot = pools.acquire_guest_gather_owned(
+                                            ctx,
+                                            group.total_len,
+                                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                                            counters,
+                                        )?;
+                                        let sb = slot.buffer;
+                                        pools.compute_buffer_cache_bytes = pools
+                                            .compute_buffer_cache_bytes
+                                            .saturating_add(group.total_len);
+                                        pools.compute_buffer_cache.insert(
+                                            res.resident_id,
+                                            ResidentComputeBuffer {
+                                                slot,
+                                                span: group.total_len,
+                                                // Updated to `res.generation` only after
+                                                // `queue_submit` succeeds.
+                                                generation: 0,
+                                                pages: std::sync::Arc::clone(&pages_arc),
+                                                gather_plan: None,
+                                                full_scatter_plan: None,
+                                                partial_scatter_plan: None,
+                                                dirty_ranges: Vec::new(),
+                                                last_touch_ms: now_ms,
+                                            },
+                                        );
+                                        sb
+                                    };
+
+                                    let gather_regions: u64 = gather_sources
+                                        .iter()
+                                        .map(|(_, copies)| copies.len() as u64)
+                                        .sum();
+                                    let can_use_scatter_pipe = scatter_pipe.is_some()
+                                        && group.total_len <= ctx.max_storage_buffer_range;
+                                    let built_gather_tables = if can_use_scatter_pipe {
+                                        build_gather_tables_for_sources(
+                                            ctx,
+                                            counters,
+                                            &gather_sources,
+                                            group.total_len,
+                                        )
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some(gtables) = built_gather_tables {
+                                        let sp = scatter_pipe.expect("checked above");
+                                        let gplan = stage_cached_scatter_plan(
+                                            ctx,
+                                            pools,
+                                            counters,
+                                            &gtables,
+                                            group.total_len,
+                                            gather_regions,
+                                        )?;
+                                        let runs_buf = gplan.runs_slot.buffer;
+                                        let dispatches = gplan.dispatches.clone();
+                                        emit_cached_dispatches(
+                                            ctx,
+                                            pools,
+                                            counters,
+                                            sp,
+                                            runs_buf,
+                                            slot_buf,
+                                            &dispatches,
+                                            true,
+                                            &mut gather_dispatches,
+                                        )?;
+                                        // If writable on the full window, invert `gtables` once
+                                        // right now into `full_scatter_plan` so post-dispatch /
+                                        // end-of-segment scatter avoids re-sorting all runs!
+                                        let full_splan = if group.any_writable
+                                            && group.write_ranges.as_slice()
+                                                == [(0, group.total_len)]
+                                            && pools
+                                                .compute_buffer_cache
+                                                .get(&res.resident_id)
+                                                .is_some_and(|e| e.full_scatter_plan.is_none())
+                                        {
+                                            let inv_tables: Vec<(vk::Buffer, RunTable)> = gtables
+                                                .iter()
+                                                .flat_map(|(gb, gt)| {
+                                                    invert_gather_tables_to_scatter(
+                                                        std::slice::from_ref(gt),
+                                                    )
+                                                    .into_iter()
+                                                    .map(move |st| (*gb, st))
+                                                })
+                                                .collect();
+                                            Some(stage_cached_scatter_plan(
+                                                ctx,
+                                                pools,
+                                                counters,
+                                                &inv_tables,
+                                                group.total_len,
+                                                gather_regions,
+                                            )?)
+                                        } else {
+                                            None
+                                        };
+                                        let mut old_g = None;
+                                        let mut old_s = None;
+                                        if let Some(e) =
+                                            pools.compute_buffer_cache.get_mut(&res.resident_id)
+                                        {
+                                            old_g = e.gather_plan.replace(gplan);
+                                            if let Some(sp_plan) = full_splan {
+                                                old_s = e.full_scatter_plan.replace(sp_plan);
+                                            }
+                                        }
+                                        if let Some(old) = old_g {
+                                            pools.defer_dispose_cached_scatter_plan(old);
+                                        }
+                                        if let Some(old) = old_s {
+                                            pools.defer_dispose_cached_scatter_plan(old);
+                                        }
+                                    } else {
+                                        for (guest_buf, copies) in gather_sources {
+                                            gather_copies.push((guest_buf, slot_buf, copies));
+                                        }
+                                    }
+
+                                    resident_populated.push((res.resident_id, res.generation));
+                                    for b in &group.bindings {
+                                        descriptor_buffers.push(DescriptorBufferBind {
+                                            binding: b.binding,
+                                            buffer: slot_buf,
+                                            offset: b.offset,
+                                            range: b.range,
+                                        });
+                                    }
+                                    pools.note_guest_read_recorded();
+                                    counters.note_buffer_guest_gather(
+                                        group.total_len,
+                                        gather_regions,
+                                    );
+                                    if group.any_writable {
+                                        writable_resident_groups.push(WritableResidentGroup {
+                                            resident_id: res.resident_id,
+                                            write_ranges: group.write_ranges.clone(),
+                                        });
+                                        let bindings = group
+                                            .bindings
+                                            .iter()
+                                            .filter(|b| b.writable)
+                                            .map(|b| b.binding)
+                                            .collect();
+                                        post_buffer_actions.push(
+                                            PostDispatchBufferAction::LandedOnGpu { bindings },
+                                        );
+                                    }
+                                    handled = true;
+                                }
+                            }
+                        } else if let Ok(gather_sources) =
+                            build_gather_sources(ctx, pools, pages, group.total_len)
+                        {
+                            // Non-resident transient Rail 2 (upgraded to vectorized `uvec4`).
+                            let slot = pools.acquire_guest_gather(
+                                ctx,
+                                group.total_len,
+                                vk::BufferUsageFlags::STORAGE_BUFFER,
+                                counters,
+                            )?;
+                            total_gather_bytes = total_gather_bytes.saturating_add(group.total_len);
+
+                            let gather_regions: u64 = gather_sources
+                                .iter()
+                                .map(|(_, copies)| copies.len() as u64)
+                                .sum();
+                            let can_use_scatter_pipe = scatter_pipe.is_some()
+                                && group.total_len <= ctx.max_storage_buffer_range;
+                            let group_gather_tables = if can_use_scatter_pipe {
+                                build_gather_tables_for_sources(
+                                    ctx,
+                                    counters,
+                                    &gather_sources,
+                                    group.total_len,
+                                )
+                            } else {
+                                None
+                            };
+
+                            if group.any_writable {
+                                let mut scatter_planned = false;
+                                if group.write_ranges.as_slice() == [(0, group.total_len)] {
+                                    if let Some(gtables) = group_gather_tables.as_ref() {
+                                        for (guest_buf, gtable) in gtables {
+                                            let inv = invert_gather_tables_to_scatter(
+                                                std::slice::from_ref(gtable),
+                                            );
+                                            for stable in inv {
+                                                planned_scatter_tables.push((
+                                                    slot.buffer,
+                                                    *guest_buf,
+                                                    group.total_len,
+                                                    stable,
+                                                ));
+                                            }
+                                        }
+                                        scatter_planned = true;
+                                    }
+                                }
+                                if !scatter_planned {
+                                    let mut clipped: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> =
+                                        Vec::new();
+                                    for &(lo, hi) in &group.write_ranges {
+                                        for (guest_buf, copies) in
+                                            clip_gather_to_scatter_copies(&gather_sources, lo, hi)
+                                        {
+                                            for copy in copies {
+                                                super::group_by_buffer(
+                                                    &mut clipped,
+                                                    guest_buf,
+                                                    copy,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let mut used_pipe = false;
+                                    if can_use_scatter_pipe && !clipped.is_empty() {
+                                        if let Some(tables) = build_scatter_tables_for_copies(
+                                            ctx,
+                                            counters,
+                                            &clipped,
+                                            group.total_len,
+                                        ) {
+                                            for (guest_buf, stable) in tables {
+                                                planned_scatter_tables.push((
+                                                    slot.buffer,
+                                                    guest_buf,
+                                                    group.total_len,
+                                                    stable,
+                                                ));
+                                            }
+                                            used_pipe = true;
+                                        }
+                                    }
+                                    if !used_pipe {
+                                        for (guest_buf, copies) in clipped {
+                                            scatter_copies.push((slot.buffer, guest_buf, copies));
+                                        }
+                                    }
+                                }
+                                let bindings = group
+                                    .bindings
+                                    .iter()
+                                    .filter(|b| b.writable)
+                                    .map(|b| b.binding)
+                                    .collect();
+                                post_buffer_actions
+                                    .push(PostDispatchBufferAction::LandedOnGpu { bindings });
+                            }
+
+                            if let Some(gtables) = group_gather_tables {
+                                for (guest_buf, gtable) in gtables {
+                                    planned_gather_tables.push((
+                                        guest_buf,
+                                        slot.buffer,
+                                        group.total_len,
+                                        gtable,
+                                    ));
+                                }
+                            } else {
+                                for (guest_buf, copies) in gather_sources {
+                                    gather_copies.push((guest_buf, slot.buffer, copies));
+                                }
+                            }
+
+                            for b in &group.bindings {
+                                descriptor_buffers.push(DescriptorBufferBind {
+                                    binding: b.binding,
+                                    buffer: slot.buffer,
+                                    offset: b.offset,
+                                    range: b.range,
+                                });
+                            }
+                            pools.note_guest_read_recorded();
+                            counters.note_buffer_guest_gather(group.total_len, gather_regions);
+                            handled = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If a writable group with residency fell back to Rail 1/3/4 instead of
+        // updating its resident DEVICE_LOCAL slot, drop any stale resident entry.
+        if !handled && group.any_writable {
+            if let Some(res) = group.residency.as_ref() {
+                if let Some(old) = pools.compute_buffer_cache.remove(&res.resident_id) {
+                    pools.compute_buffer_cache_bytes = pools
+                        .compute_buffer_cache_bytes
+                        .saturating_sub(old.span);
+                    pools.defer_dispose_resident_compute_buffer(old);
+                }
+            }
+        }
+
+        // Rail 3: GuestRuns without host-pointer import (or unaligned sub-slice)
+        // -> direct CPU copy into HOST_CACHED slot + direct scatter back into
+        // guest runs (no Vec<u8>). Every `GuestRuns` resource terminates here
+        // so it always lands in guest RAM (`buffers_landed_in_guest`) and never
+        // falls into Rail 4's `ReadBackBytes`.
+        if !handled {
+            if let BufferContent::GuestRuns(src) = &resource.content {
+                // Any prior deferred GPU writeback into guest RAM must land
+                // before the CPU reads `src.runs` directly. O(1) no-op when
+                // no guest write debt is outstanding.
+                pools.quiesce_guest_writes(ctx, counters)?;
+                if all_bindings_aligned {
+                    let slot = if group.any_writable {
+                        let s = pools.acquire_readback_extra(ctx, group.total_len, counters)?;
+                        pools.write_staging_from_runs(ctx, &s, &src.runs, group.total_len)?;
+                        super::pools::flush_slot_for_write(
+                            ctx,
+                            &s,
+                            VkOp::ComputeExecFlushStorageUpload,
+                        )?;
+                        s
+                    } else {
+                        let s = pools.acquire_staging(
+                            ctx,
+                            group.total_len,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                            counters,
+                        )?;
+                        pools.write_staging_from_runs(ctx, &s, &src.runs, group.total_len)?;
+                        s
+                    };
+                    for b in &group.bindings {
+                        descriptor_buffers.push(DescriptorBufferBind {
+                            binding: b.binding,
+                            buffer: slot.buffer,
+                            offset: b.offset,
+                            range: b.range,
+                        });
+                    }
+                    has_host_staged_buffers = true;
+                    has_host_writable_buffers |= group.any_writable;
+                    if group.any_writable {
+                        let bindings = group
+                            .bindings
+                            .iter()
+                            .filter(|b| b.writable)
+                            .map(|b| b.binding)
+                            .collect();
+                        post_buffer_actions.push(PostDispatchBufferAction::ScatterSlotToRuns {
+                            slot,
+                            runs: std::sync::Arc::clone(&src.runs),
+                            total_len: group.total_len,
+                            slices: group
+                                .write_ranges
+                                .iter()
+                                .map(|&(lo, hi)| (lo, lo, hi))
+                                .collect(),
+                            bindings,
+                        });
+                    }
+                } else {
+                    // Unaligned offset into a `GuestRuns` backing: stage the
+                    // exact sub-slice `[b.offset .. b.offset + b.range)` at
+                    // slot offset 0, bind offset 0, and scatter back to
+                    // `[b.offset .. b.offset + b.range)` in `src.runs`.
+                    for b in &group.bindings {
+                        let slot = if b.writable {
+                            let s = pools.acquire_readback_extra(ctx, b.range, counters)?;
+                            pools.write_staging_from_runs_range(
+                                ctx,
+                                &s,
+                                &src.runs,
+                                group.total_len,
+                                b.offset,
+                                b.range,
+                            )?;
+                            super::pools::flush_slot_for_write(
+                                ctx,
+                                &s,
+                                VkOp::ComputeExecFlushStorageUpload,
+                            )?;
+                            s
+                        } else {
+                            let s = pools.acquire_staging(
+                                ctx,
+                                b.range,
+                                vk::BufferUsageFlags::STORAGE_BUFFER,
+                                counters,
+                            )?;
+                            pools.write_staging_from_runs_range(
+                                ctx,
+                                &s,
+                                &src.runs,
+                                group.total_len,
+                                b.offset,
+                                b.range,
+                            )?;
+                            s
+                        };
+                        descriptor_buffers.push(DescriptorBufferBind {
+                            binding: b.binding,
+                            buffer: slot.buffer,
+                            offset: 0,
+                            range: b.range,
+                        });
+                        has_host_staged_buffers = true;
+                        has_host_writable_buffers |= b.writable;
+                        if b.writable {
+                            post_buffer_actions.push(PostDispatchBufferAction::ScatterSlotToRuns {
+                                slot,
+                                runs: std::sync::Arc::clone(&src.runs),
+                                total_len: group.total_len,
+                                slices: vec![(0, b.offset, b.offset + b.range)],
+                                bindings: vec![b.binding],
+                            });
+                        }
+                    }
+                }
+                handled = true;
+            }
+        }
+
+        // Rail 4: BufferContent::Bytes (tests / CPU-staged fallback).
+        if !handled {
+            let cpu = resource.content.cpu_bytes();
+            if all_bindings_aligned {
+                let slot =
+                    if group.any_writable && group.total_len >= COMPUTE_CACHED_BYTES_THRESHOLD {
+                        let s = pools.acquire_readback_extra(ctx, group.total_len, counters)?;
+                        pools.write_staging(ctx, &s, &cpu)?;
+                        super::pools::flush_slot_for_write(
+                            ctx,
+                            &s,
+                            VkOp::ComputeExecFlushStorageUpload,
+                        )?;
+                        s
+                    } else {
+                        let s = pools.acquire_staging(
+                            ctx,
+                            group.total_len,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                            counters,
+                        )?;
+                        pools.write_staging(ctx, &s, &cpu)?;
+                        s
+                    };
+                for b in &group.bindings {
+                    descriptor_buffers.push(DescriptorBufferBind {
+                        binding: b.binding,
+                        buffer: slot.buffer,
+                        offset: b.offset,
+                        range: b.range,
+                    });
+                }
+                has_host_staged_buffers = true;
+                has_host_writable_buffers |= group.any_writable;
+                if group.any_writable {
+                    let slices = group
+                        .bindings
+                        .iter()
+                        .filter(|b| b.writable)
+                        .map(|b| (b.binding, b.offset, b.range))
+                        .collect();
+                    post_buffer_actions
+                        .push(PostDispatchBufferAction::ReadBackBytes { slot, slices });
+                }
+            } else {
+                // Unaligned offset fallback (synthetic requests): stage the
+                // exact sub-slice at slot offset 0.
+                for b in &group.bindings {
+                    let slice = &cpu[b.offset as usize..(b.offset + b.range) as usize];
+                    let slot = if b.writable && b.range >= COMPUTE_CACHED_BYTES_THRESHOLD {
+                        let s = pools.acquire_readback_extra(ctx, b.range, counters)?;
+                        pools.write_staging(ctx, &s, slice)?;
+                        super::pools::flush_slot_for_write(
+                            ctx,
+                            &s,
+                            VkOp::ComputeExecFlushStorageUpload,
+                        )?;
+                        s
+                    } else {
+                        let s = pools.acquire_staging(
+                            ctx,
+                            b.range,
+                            vk::BufferUsageFlags::STORAGE_BUFFER,
+                            counters,
+                        )?;
+                        pools.write_staging(ctx, &s, slice)?;
+                        s
+                    };
+                    descriptor_buffers.push(DescriptorBufferBind {
+                        binding: b.binding,
+                        buffer: slot.buffer,
+                        offset: 0,
+                        range: b.range,
+                    });
+                    has_host_staged_buffers = true;
+                    has_host_writable_buffers |= b.writable;
+                    if b.writable {
+                        post_buffer_actions.push(PostDispatchBufferAction::ReadBackBytes {
+                            slot,
+                            slices: vec![(b.binding, 0, b.range)],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Decide whether writable resident buffers defer scatter to a later
+    // dispatch or end of compute segment, or flush immediately in this CB
+    // (alongside any earlier deferred dirty buffers from this segment).
+    let defer_resident_scatter =
+        req.defer_scatter && !has_host_writable_buffers && req.storage_images.is_empty();
+    let mut resident_flushed_ids: Vec<u64> = Vec::new();
+    if defer_resident_scatter {
+        if !writable_resident_groups.is_empty() {
+            let deferred_bytes: u64 = writable_resident_groups
+                .iter()
+                .flat_map(|w| w.write_ranges.iter())
+                .map(|&(lo, hi)| hi.saturating_sub(lo))
+                .sum();
+            counters.compute_buffer_scatter_deferred.fetch_add(
+                writable_resident_groups.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            counters
+                .compute_buffer_scatter_deferred_bytes
+                .fetch_add(deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        // Merge previously-deferred dirty ranges with this dispatch's writable
+        // resident ranges so the final dispatch of a segment scatters all dirty
+        // resident buffers in the same CB with one fence wait.
+        let mut to_scatter: Vec<(u64, Vec<(u64, u64)>)> = pools
+            .compute_buffer_cache
+            .iter()
+            .filter(|(_, e)| !e.dirty_ranges.is_empty())
+            .map(|(&id, e)| (id, e.dirty_ranges.clone()))
+            .collect();
+        for w in &writable_resident_groups {
+            if let Some((_, ranges)) = to_scatter.iter_mut().find(|(id, _)| *id == w.resident_id) {
+                for &(lo, hi) in &w.write_ranges {
+                    merge_dirty_range(ranges, lo, hi);
+                }
+            } else {
+                let mut ranges = Vec::new();
+                for &(lo, hi) in &w.write_ranges {
+                    merge_dirty_range(&mut ranges, lo, hi);
+                }
+                if !ranges.is_empty() {
+                    to_scatter.push((w.resident_id, ranges));
+                }
+            }
+        }
+        for (rid, ranges) in &to_scatter {
+            plan_resident_scatter_ranges(
+                ctx,
+                pools,
+                counters,
+                scatter_pipe,
+                *rid,
+                ranges,
+                &mut scatter_dispatches,
+                &mut planned_scatter_tables,
+                &mut scatter_copies,
+            )?;
+            resident_flushed_ids.push(*rid);
+        }
+    }
+
+    // Stage all transient gather + scatter run tables into one staging slot.
+    if !planned_gather_tables.is_empty() || !planned_scatter_tables.is_empty() {
+        let pipeline = scatter_pipe.expect("scatter pipeline required when tables were planned");
+        let mut all_words: Vec<&[u32]> =
+            Vec::with_capacity(planned_gather_tables.len() + planned_scatter_tables.len());
+        for (_, _, _, t) in &planned_gather_tables {
+            all_words.push(&t.words[..]);
+        }
+        for (_, _, _, t) in &planned_scatter_tables {
+            all_words.push(&t.words[..]);
+        }
+        let (runs_slot, places) = super::stage_run_tables(ctx, pools, counters, &all_words)?;
+        let gather_n = planned_gather_tables.len();
+        for ((guest_buf, slot_buf, slot_len, table), place) in
+            planned_gather_tables.iter().zip(&places[..gather_n])
+        {
+            let set = pools.alloc_scatter_descriptor_set(&ctx.device, pipeline.dsl, counters)?;
+            ScatterPipeline::write_set(
+                &ctx.device,
+                set,
+                (*guest_buf, table.bind_offset, table.bind_range),
+                (*slot_buf, 0, *slot_len),
+                (runs_slot.buffer, place.bind_offset, place.bind_range),
+            );
+            gather_dispatches.push(PlannedComputeDispatch {
+                set,
+                run_count: table.run_count,
+                unit_bytes: table.unit_bytes,
+            });
+        }
+        for ((slot_buf, guest_buf, slot_len, table), place) in
+            planned_scatter_tables.iter().zip(&places[gather_n..])
+        {
+            let set = pools.alloc_scatter_descriptor_set(&ctx.device, pipeline.dsl, counters)?;
+            ScatterPipeline::write_set(
+                &ctx.device,
+                set,
+                (*slot_buf, 0, *slot_len),
+                (*guest_buf, table.bind_offset, table.bind_range),
+                (runs_slot.buffer, place.bind_offset, place.bind_range),
+            );
+            scatter_dispatches.push(PlannedComputeDispatch {
+                set,
+                run_count: table.run_count,
+                unit_bytes: table.unit_bytes,
+            });
+        }
+    }
+    if !gather_dispatches.is_empty() {
+        counters.buffer_gather_dispatches.fetch_add(
+            gather_dispatches.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    if !scatter_dispatches.is_empty() {
+        counters.guest_write_dispatches.fetch_add(
+            scatter_dispatches.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    if !scatter_copies.is_empty() {
+        let regions: u64 = scatter_copies
+            .iter()
+            .map(|(_, _, copies)| copies.len() as u64)
+            .sum();
+        counters
+            .guest_write_regions
+            .fetch_add(regions, std::sync::atomic::Ordering::Relaxed);
     }
 
     // Sampled images: device-local + staging seed upload — or a device-local
@@ -504,13 +2415,13 @@ pub(crate) unsafe fn execute_compute_inner(
     let dset = if dsl != vk::DescriptorSetLayout::null() {
         let (dset, pool) = pools.alloc_descriptor_set(&ctx.device, dsl, counters)?;
         dset_pool = Some(pool);
-        let buffer_infos: Vec<_> = storage_slots
+        let buffer_infos: Vec<_> = descriptor_buffers
             .iter()
-            .map(|(_, s, _, _)| {
+            .map(|bind| {
                 vk::DescriptorBufferInfo::default()
-                    .buffer(s.buffer)
-                    .offset(0)
-                    .range(vk::WHOLE_SIZE)
+                    .buffer(bind.buffer)
+                    .offset(bind.offset)
+                    .range(bind.range)
             })
             .collect();
         let sampled_infos: Vec<_> = sampled_slots
@@ -534,11 +2445,11 @@ pub(crate) unsafe fn execute_compute_inner(
             })
             .collect();
         let mut writes = Vec::new();
-        for (i, (binding, _, _, _)) in storage_slots.iter().enumerate() {
+        for (i, bind) in descriptor_buffers.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(dset)
-                    .dst_binding(*binding)
+                    .dst_binding(bind.binding)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(std::slice::from_ref(&buffer_infos[i])),
             );
@@ -763,32 +2674,91 @@ pub(crate) unsafe fn execute_compute_inner(
         );
     }
 
-    // Host-written SSBOs visible to compute.
-    if !storage_slots.is_empty() {
-        let buf_barriers: Vec<_> = storage_slots
-            .iter()
-            .map(|(_, s, _, writable)| {
-                vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(if *writable {
-                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
-                    } else {
-                        vk::AccessFlags::SHADER_READ
-                    })
-                    .buffer(s.buffer)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-            })
-            .collect();
+    // Pre-dispatch GPU gathers (imported guest RAM → DEVICE_LOCAL slots).
+    let has_gather_dispatches = !gather_dispatches.is_empty();
+    let has_gather_copies = !gather_copies.is_empty();
+    if has_gather_dispatches || has_gather_copies {
+        let mut dst_stage = vk::PipelineStageFlags::empty();
+        let mut dst_access = vk::AccessFlags::empty();
+        if has_gather_dispatches {
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_gather_copies {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+            dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        }
+        let pre_gather = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(dst_access)];
         ctx.device.cmd_pipeline_barrier(
             cb,
-            vk::PipelineStageFlags::HOST,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+            dst_stage,
             vk::DependencyFlags::empty(),
+            &pre_gather,
             &[],
-            &buf_barriers,
             &[],
         );
+        if has_gather_dispatches {
+            if let Some(sp) = scatter_pipe {
+                let mut bound_unit = None;
+                for dispatch in &gather_dispatches {
+                    if bound_unit != Some(dispatch.unit_bytes) {
+                        sp.bind_for_unit(&ctx.device, cb, dispatch.unit_bytes);
+                        bound_unit = Some(dispatch.unit_bytes);
+                    }
+                    sp.dispatch(&ctx.device, cb, dispatch.set, dispatch.run_count);
+                }
+            }
+        }
+        for (src_buf, dst_buf, copies) in &gather_copies {
+            ctx.device
+                .cmd_copy_buffer(cb, *src_buf, *dst_buf, copies);
+        }
+    }
+
+    // Make host-staged SSBOs, direct guest-RAM SSBOs, resident DEVICE_LOCAL
+    // SSBOs (possibly written by an earlier submission on the same queue), and
+    // gathered DEVICE_LOCAL SSBOs visible to the main compute dispatch.
+    if !descriptor_buffers.is_empty() {
+        let mut src_stage = vk::PipelineStageFlags::empty();
+        let mut src_access = vk::AccessFlags::empty();
+        if has_host_staged_buffers || has_guest_direct_buffers {
+            src_stage |= vk::PipelineStageFlags::HOST;
+            src_access |= vk::AccessFlags::HOST_WRITE;
+        }
+        if has_guest_direct_buffers {
+            src_stage |= vk::PipelineStageFlags::ALL_COMMANDS;
+            src_access |= vk::AccessFlags::MEMORY_WRITE;
+        }
+        if has_gather_dispatches || has_resident_compute_hit {
+            src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            src_access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_gather_copies {
+            src_stage |= vk::PipelineStageFlags::TRANSFER;
+            src_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        if !src_stage.is_empty() {
+            let dst_access = if has_any_writable_buffer {
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+            } else {
+                vk::AccessFlags::SHADER_READ
+            };
+            let barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
     }
 
     ctx.device
@@ -806,29 +2776,89 @@ pub(crate) unsafe fn execute_compute_inner(
     ctx.device
         .cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]);
 
-    // SSBO → host
-    if storage_slots.iter().any(|(_, _, _, writable)| *writable) {
-        let buf_barriers: Vec<_> = storage_slots
-            .iter()
-            .filter(|(_, _, _, writable)| *writable)
-            .map(|(_, s, _, _)| {
-                vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)
-                    .buffer(s.buffer)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-            })
-            .collect();
+    // Post-dispatch GPU scatters (DEVICE_LOCAL slots → imported guest RAM).
+    let has_scatter_dispatches = !scatter_dispatches.is_empty();
+    let has_scatter_copies = !scatter_copies.is_empty();
+    if has_scatter_dispatches || has_scatter_copies {
+        let mut src_stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let mut src_access = vk::AccessFlags::SHADER_WRITE;
+        let mut dst_stage = vk::PipelineStageFlags::empty();
+        let mut dst_access = vk::AccessFlags::empty();
+        if has_scatter_dispatches {
+            src_stage |= vk::PipelineStageFlags::HOST;
+            src_access |= vk::AccessFlags::HOST_WRITE;
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_scatter_copies {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+            dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        }
+        let pre_scatter = [vk::MemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)];
         ctx.device.cmd_pipeline_barrier(
             cb,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::HOST,
+            src_stage,
+            dst_stage,
             vk::DependencyFlags::empty(),
+            &pre_scatter,
             &[],
-            &buf_barriers,
             &[],
         );
+        if has_scatter_dispatches {
+            if let Some(sp) = scatter_pipe {
+                let mut bound_unit = None;
+                for dispatch in &scatter_dispatches {
+                    if bound_unit != Some(dispatch.unit_bytes) {
+                        sp.bind_for_unit(&ctx.device, cb, dispatch.unit_bytes);
+                        bound_unit = Some(dispatch.unit_bytes);
+                    }
+                    sp.dispatch(&ctx.device, cb, dispatch.set, dispatch.run_count);
+                }
+            }
+        }
+        for (src_buf, dst_buf, copies) in &scatter_copies {
+            ctx.device
+                .cmd_copy_buffer(cb, *src_buf, *dst_buf, copies);
+        }
+    }
+
+    // Release every writable SSBO / GPU scatter destination to the host CPU
+    // (guest vCPU + host readback) and to any subsequent GPU command.
+    if has_any_writable_buffer || has_scatter_dispatches || has_scatter_copies {
+        let mut src_stage = vk::PipelineStageFlags::empty();
+        let mut src_access = vk::AccessFlags::empty();
+        if has_host_writable_buffers
+            || has_guest_direct_writable
+            || has_scatter_dispatches
+            || !writable_resident_groups.is_empty()
+        {
+            src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            src_access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if has_scatter_copies {
+            src_stage |= vk::PipelineStageFlags::TRANSFER;
+            src_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        if !src_stage.is_empty() {
+            let barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(
+                    vk::AccessFlags::HOST_READ
+                        | vk::AccessFlags::MEMORY_READ
+                        | vk::AccessFlags::MEMORY_WRITE,
+                )];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
     }
 
     // Storage images → readback buffers
@@ -898,7 +2928,9 @@ pub(crate) unsafe fn execute_compute_inner(
         if let (Some(ds), Some(pool)) = (dset, dset_pool) {
             pools.free_descriptor_sets(&ctx.device, &[(ds, pool)]);
         }
+        pools.flush_cur_entry_disposals(&ctx.device);
         pools.recycle_staging();
+        pools.recycle_gather();
         pools.recycle_readback();
         pools.recycle_storage_images();
         return Err(DrawError::DeviceLost(DeviceLostDecline::ForcedCompute));
@@ -918,16 +2950,31 @@ pub(crate) unsafe fn execute_compute_inner(
         Err(e) => return Err(DrawError::VkCall(VkCall::new(VkOp::ComputeExecSubmit, e))),
     }
 
-    // A dispatch whose every output stays on the GPU (deferred storage-image
-    // writebacks, no writable SSBO readbacks, no direct guest-window DMA) has
-    // nothing to hand the CPU — skip the post-submit fence wait and return
-    // while the GPU still runs. Ordering stays intact everywhere: every user
-    // of the shared fence/CB waits it before reuse, the deferred flush
-    // (read_resident_storage) waits it before copying, and the owed
-    // descriptor-set/pool cleanup is stashed until a later wait proves the CB
-    // retired (drain_pending_compute_cleanup).
-    let all_writeback_deferred =
-        storage_slots.iter().all(|(_, _, _, writable)| !writable) && simg_slots.is_empty();
+    // Commit populated resident buffer generations only after queue_submit
+    // succeeded so a failed/aborted recording never marks an unpopulated slot
+    // as current.
+    for (rid, gen) in resident_populated {
+        if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+            entry.generation = gen;
+        }
+    }
+
+    // When `defer_resident_scatter` is active (more dispatches follow inside
+    // the same `SEGMENT_TYPE_COMPUTE` encoder with no CPU readbacks), keep the
+    // submission asynchronous and record deferred dirty ranges for end-of-segment
+    // scatter. Otherwise retire the ring synchronously so guest RAM is coherent
+    // on return.
+    let skip_retire = if defer_resident_scatter {
+        simg_slots.is_empty()
+            && !has_host_writable_buffers
+            && total_gather_bytes <= COMPUTE_LARGE_GATHER_RETIRE_BYTES
+    } else {
+        !has_any_writable_buffer
+            && resident_flushed_ids.is_empty()
+            && !pools.compute_segment_writes_pending
+            && simg_slots.is_empty()
+            && total_gather_bytes <= COMPUTE_LARGE_GATHER_RETIRE_BYTES
+    };
     // Park the owed cleanup (descriptor set + transient pool slots) on this
     // ring slot in every mode; whichever entry retires the slot drains it. A
     // failed wait below leaves the slot pending, so no path ever reuses an
@@ -936,12 +2983,44 @@ pub(crate) unsafe fn execute_compute_inner(
     let sealed = pools.seal_entry(dset.zip(dset_pool).into_iter().collect(), Vec::new());
     pools.finish_entry_async(&ctx.device, sealed);
 
-    if all_writeback_deferred {
+    if defer_resident_scatter {
+        for w in &writable_resident_groups {
+            if let Some(entry) = pools.compute_buffer_cache.get_mut(&w.resident_id) {
+                for &(lo, hi) in &w.write_ranges {
+                    merge_dirty_range(&mut entry.dirty_ranges, lo, hi);
+                }
+            }
+        }
+        if has_any_writable_buffer {
+            pools.compute_segment_writes_pending = true;
+            super::set_compute_dirty_debt();
+        }
+    }
+
+    if skip_retire {
         counters
             .compute_post_wait_skips
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
         pools.retire_all(ctx, counters)?;
+        if !defer_resident_scatter {
+            for rid in resident_flushed_ids {
+                if let Some(entry) = pools.compute_buffer_cache.get_mut(&rid) {
+                    entry.dirty_ranges.clear();
+                }
+            }
+            pools.compute_segment_writes_pending = false;
+            if !pools.has_dirty_compute_buffers() {
+                super::clear_compute_dirty_debt();
+            }
+        }
+    }
+
+    let mut resident_buffers_updated: Vec<u64> = Vec::with_capacity(writable_resident_groups.len());
+    for w in &writable_resident_groups {
+        if !resident_buffers_updated.contains(&w.resident_id) {
+            resident_buffers_updated.push(w.resident_id);
+        }
     }
 
     for prepared in &simg_slots {
@@ -950,28 +3029,54 @@ pub(crate) unsafe fn execute_compute_inner(
         }
     }
 
-    let mut buffers = Vec::with_capacity(
-        storage_slots
-            .iter()
-            .filter(|(_, _, _, writable)| *writable)
-            .count(),
-    );
-    for (binding, slot, len, writable) in &storage_slots {
-        if !writable {
-            continue;
+    let mut buffers = Vec::new();
+    let mut buffers_landed_in_guest = Vec::new();
+    for action in post_buffer_actions {
+        match action {
+            PostDispatchBufferAction::LandedOnGpu { bindings } => {
+                buffers_landed_in_guest.extend(bindings);
+            }
+            PostDispatchBufferAction::ScatterSlotToRuns {
+                slot,
+                runs,
+                total_len,
+                slices,
+                bindings,
+            } => {
+                for (slot_offset, write_start, write_end) in slices {
+                    crate::backend::vulkan::engine::pools::scatter_slot_to_runs(
+                        ctx,
+                        &slot,
+                        &runs,
+                        total_len,
+                        slot_offset,
+                        write_start,
+                        write_end,
+                        VkOp::ComputeExecMapStorageReadback,
+                        VkOp::ComputeExecInvalidateStorageReadback,
+                    )?;
+                    counters.note_readback(write_end.saturating_sub(write_start));
+                }
+                buffers_landed_in_guest.extend(bindings);
+            }
+            PostDispatchBufferAction::ReadBackBytes { slot, slices } => {
+                for (binding, offset, len) in slices {
+                    let out = crate::backend::vulkan::engine::pools::read_back_slot_range(
+                        ctx,
+                        &slot,
+                        offset,
+                        len,
+                        VkOp::ComputeExecMapStorageReadback,
+                        VkOp::ComputeExecInvalidateStorageReadback,
+                    )?;
+                    counters.note_readback(len);
+                    buffers.push(ComputeBufferOutput {
+                        binding,
+                        bytes: out,
+                    });
+                }
+            }
         }
-        let out = crate::backend::vulkan::engine::pools::read_back_slot(
-            ctx,
-            slot,
-            *len as u64,
-            VkOp::ComputeExecMapStorageReadback,
-            VkOp::ComputeExecInvalidateStorageReadback,
-        )?;
-        counters.note_readback(*len as u64);
-        buffers.push(ComputeBufferOutput {
-            binding: *binding,
-            bytes: out,
-        });
     }
     let mut images = Vec::with_capacity(simg_slots.len());
     for prepared in &simg_slots {
@@ -994,7 +3099,12 @@ pub(crate) unsafe fn execute_compute_inner(
         .dispatches
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    Ok(ComputeOutput { buffers, images })
+    Ok(ComputeOutput {
+        buffers,
+        buffers_landed_in_guest,
+        resident_buffers_updated,
+        images,
+    })
 }
 
 /// Copy a completely initialized mapped Vulkan output without first touching
@@ -1194,5 +3304,678 @@ mod tests {
             decline.slug(),
             "vk_compute_validate_duplicate_storage_image_binding"
         );
+    }
+
+    #[test]
+    fn validate_compute_rejects_storage_buffer_range_past_content() {
+        let req = ComputeRequest {
+            spirv: vec![0x0723_0203],
+            entry: "main".into(),
+            grid: [1, 1, 1],
+            storage_buffers: vec![ComputeBufferResource {
+                binding: 0,
+                content: BufferContent::from(vec![0u8; 32]),
+                offset: 16,
+                range: 32,
+                writable: true,
+                residency: None,
+            }],
+            ..Default::default()
+        };
+        let decline = match validate_compute(&req) {
+            Err(DrawError::ComputeValidation(decline)) => decline,
+            other => panic!("expected range-oob validation error, got {other:?}"),
+        };
+        assert_eq!(
+            decline.slug(),
+            "vk_compute_validate_storage_buffer_range_oob"
+        );
+    }
+
+    #[test]
+    fn group_storage_buffers_deduplicates_shared_backing_and_unions_writable_span() {
+        let backing = std::sync::Arc::new(vec![0u8; 4096]);
+        let resources = vec![
+            ComputeBufferResource {
+                binding: 0,
+                content: BufferContent::Bytes(std::sync::Arc::clone(&backing)),
+                offset: 0,
+                range: 1024,
+                writable: false,
+                residency: None,
+            },
+            ComputeBufferResource {
+                binding: 1,
+                content: BufferContent::Bytes(std::sync::Arc::clone(&backing)),
+                offset: 1024,
+                range: 1024,
+                writable: true,
+                residency: None,
+            },
+            ComputeBufferResource {
+                binding: 2,
+                content: BufferContent::Bytes(std::sync::Arc::clone(&backing)),
+                offset: 2048,
+                range: 2048,
+                writable: true,
+                residency: None,
+            },
+            ComputeBufferResource::from_bytes(3, vec![1u8; 256], false),
+        ];
+        let groups = group_storage_buffers(&resources, 256);
+        assert_eq!(groups.len(), 2, "three shared bindings collapse into one group");
+        assert_eq!(groups[0].bindings.len(), 3);
+        assert!(groups[0].any_writable);
+        assert_eq!(
+            groups[0].write_ranges,
+            vec![(1024, 4096)],
+            "read-only prefix [0..1024) excluded and adjacent writable slices merged"
+        );
+        assert!(!groups[1].any_writable);
+        assert!(groups[1].write_ranges.is_empty());
+
+        // Disjoint writable sub-slices on one shared backing MUST stay separate
+        // intervals rather than expanding into a `[min..max)` bounding box.
+        let big = std::sync::Arc::new(vec![0u8; 8192]);
+        let disjoint = vec![
+            ComputeBufferResource {
+                binding: 0,
+                content: BufferContent::Bytes(std::sync::Arc::clone(&big)),
+                offset: 0,
+                range: 512,
+                writable: true,
+                residency: None,
+            },
+            ComputeBufferResource {
+                binding: 1,
+                content: BufferContent::Bytes(std::sync::Arc::clone(&big)),
+                offset: 4096,
+                range: 512,
+                writable: true,
+                residency: None,
+            },
+        ];
+        let dg = group_storage_buffers(&disjoint, 256);
+        assert_eq!(dg.len(), 1);
+        assert_eq!(
+            dg[0].write_ranges,
+            vec![(0, 512), (4096, 4608)],
+            "gap [512..4096) must not be included in writable scatter ranges"
+        );
+    }
+
+    #[test]
+    fn clip_gather_to_scatter_copies_restricts_writeback_to_writable_interval() {
+        use ash::vk::Handle;
+        let guest_buf = vk::Buffer::from_raw(42);
+        let gather = vec![(
+            guest_buf,
+            vec![
+                vk::BufferCopy::default()
+                    .src_offset(0x10_0000)
+                    .dst_offset(0)
+                    .size(4096),
+                vk::BufferCopy::default()
+                    .src_offset(0x20_0000)
+                    .dst_offset(4096)
+                    .size(4096),
+                vk::BufferCopy::default()
+                    .src_offset(0x30_0000)
+                    .dst_offset(8192)
+                    .size(4096),
+            ],
+        )];
+        let scatter = clip_gather_to_scatter_copies(&gather, 2048, 6144);
+        assert_eq!(scatter.len(), 1);
+        let copies = &scatter[0].1;
+        assert_eq!(copies.len(), 2);
+        assert_eq!(
+            (copies[0].src_offset, copies[0].dst_offset, copies[0].size),
+            (2048, 0x10_0800, 2048)
+        );
+        assert_eq!(
+            (copies[1].src_offset, copies[1].dst_offset, copies[1].size),
+            (4096, 0x20_0000, 2048)
+        );
+    }
+
+    #[test]
+    fn copy_range_to_runs_writes_only_writable_subrange_across_scattered_runs() {
+        let src: Vec<u8> = (0u8..32).map(|i| 0xA0 + i).collect();
+        let mut run_a = vec![0x11u8; 12];
+        let mut run_b = vec![0x22u8; 12];
+        let mut run_c = vec![0x33u8; 8];
+        let runs = [
+            GuestRun {
+                host_ptr: run_a.as_mut_ptr() as usize,
+                len: run_a.len() as u64,
+            },
+            GuestRun {
+                host_ptr: run_b.as_mut_ptr() as usize,
+                len: run_b.len() as u64,
+            },
+            GuestRun {
+                host_ptr: run_c.as_mut_ptr() as usize,
+                len: run_c.len() as u64,
+            },
+        ];
+        unsafe {
+            super::super::pools::copy_range_to_runs(src.as_ptr().add(8), &runs, 32, 8, 26);
+        }
+        assert_eq!(&run_a[..8], &[0x11u8; 8], "bytes before write_start untouched");
+        assert_eq!(&run_a[8..12], &src[8..12]);
+        assert_eq!(&run_b[..], &src[12..24]);
+        assert_eq!(&run_c[..2], &src[24..26]);
+        assert_eq!(&run_c[2..], &[0x33u8; 6], "bytes at/after write_end untouched");
+
+        // Sub-slice staged at slot offset 0 (unaligned GuestRuns fallback):
+        // read [10..26) from runs into a 16-byte buffer, transform, and scatter
+        // back to [10..26) with src starting at offset 0.
+        let mut sub = [0u8; 16];
+        let copied = unsafe {
+            super::super::pools::copy_runs_range_to_ptr(sub.as_mut_ptr(), &runs, 32, 10, 26)
+        };
+        assert_eq!(copied, 16);
+        assert_eq!(&sub[..], &src[10..26]);
+        for b in &mut sub {
+            *b ^= 0xFF;
+        }
+        unsafe {
+            super::super::pools::copy_range_to_runs(sub.as_ptr(), &runs, 32, 10, 26);
+        }
+        assert_eq!(&run_a[..8], &[0x11u8; 8]);
+        assert_eq!(&run_a[8..10], &src[8..10], "bytes before sub-slice start untouched");
+        assert_eq!(&run_a[10..12], &sub[0..2]);
+        assert_eq!(&run_b[..], &sub[2..14]);
+        assert_eq!(&run_c[..2], &sub[14..16]);
+        assert_eq!(&run_c[2..], &[0x33u8; 6]);
+    }
+
+    /// Execute a generated `RunTable` with the exact semantics of
+    /// `shaders/guest_scatter.comp` (`dst[run.y + i] = src[run.x + i]`) against
+    /// a simulated RAMBlock byte array and a flat device-local slot array.
+    fn emulate_scatter_shader(
+        src_buf: &[u8],
+        src_bind_offset: u64,
+        src_bind_range: u64,
+        dst_buf: &mut [u8],
+        dst_bind_offset: u64,
+        dst_bind_range: u64,
+        table: &RunTable,
+    ) {
+        let src = &src_buf[src_bind_offset as usize..(src_bind_offset + src_bind_range) as usize];
+        let dst =
+            &mut dst_buf[dst_bind_offset as usize..(dst_bind_offset + dst_bind_range) as usize];
+        assert_eq!(table.words.len(), table.run_count as usize * 4);
+        for wg in 0..table.run_count as usize {
+            let src_word = table.words[wg * 4] as usize;
+            let dst_word = table.words[wg * 4 + 1] as usize;
+            let word_count = table.words[wg * 4 + 2] as usize;
+            let s0 = src_word * 4;
+            let d0 = dst_word * 4;
+            let n = word_count * 4;
+            dst[d0..d0 + n].copy_from_slice(&src[s0..s0 + n]);
+        }
+    }
+
+    #[test]
+    fn simulated_gpu_gather_compute_clipped_scatter_preserves_ro_and_updates_rw() {
+        use ash::vk::Handle;
+        // Simulated 1 MiB guest RAMBlock with non-monotonic scattered runs:
+        //   window [0..16 KiB)      -> guest 0x0C_0000 (16 KiB, read-only)
+        //   window [16 KiB..320 KiB)-> guest 0x01_0000 (304 KiB > 256 KiB chunk cap, writable)
+        //   window [320 KiB..336 KiB)-> guest 0x08_0000 (16 KiB, read-only)
+        let mut guest_ram = vec![0xEEu8; 1024 * 1024];
+        let total_len = (16 + 304 + 16) * 1024u64;
+        let gather_sources = vec![(
+            vk::Buffer::from_raw(7),
+            vec![
+                vk::BufferCopy::default()
+                    .src_offset(0x0C_0000)
+                    .dst_offset(0)
+                    .size(16 * 1024),
+                vk::BufferCopy::default()
+                    .src_offset(0x01_0000)
+                    .dst_offset(16 * 1024)
+                    .size(304 * 1024),
+                vk::BufferCopy::default()
+                    .src_offset(0x08_0000)
+                    .dst_offset(320 * 1024)
+                    .size(16 * 1024),
+            ],
+        )];
+        // Seed every window u32 word in guest RAM with its window word index.
+        for c in &gather_sources[0].1 {
+            for off in (0..c.size).step_by(4) {
+                let word = ((c.dst_offset + off) / 4) as u32;
+                let g = (c.src_offset + off) as usize;
+                guest_ram[g..g + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+
+        // 1. Gather guest RAM -> flat DEVICE_LOCAL slot (chunked at 256 KiB).
+        let gather_runs: Vec<ScatterRun> = gather_sources[0]
+            .1
+            .iter()
+            .map(|c| ScatterRun {
+                src: c.src_offset,
+                dst: c.dst_offset,
+                len: c.size,
+            })
+            .collect();
+        let gather_tables = build_gather_run_tables_bounded(
+            &gather_runs,
+            256,
+            1 << 30,
+            total_len,
+            65535,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        )
+        .expect("gather tables");
+        let total_gather_wgs: u32 = gather_tables.iter().map(|t| t.run_count).sum();
+        assert_eq!(
+            total_gather_wgs, 4,
+            "304 KiB run splits into 256 KiB + 48 KiB workgroups alongside two 16 KiB runs"
+        );
+        let mut device_slot = vec![0u8; total_len as usize];
+        for t in &gather_tables {
+            emulate_scatter_shader(
+                &guest_ram,
+                t.bind_offset,
+                t.bind_range,
+                &mut device_slot,
+                0,
+                total_len,
+                t,
+            );
+        }
+        for i in 0..(total_len as usize / 4) {
+            let got = u32::from_le_bytes(device_slot[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(got, i as u32, "gathered word {i}");
+        }
+
+        // 2. Compute kernel modifies ONLY the writable subrange [16 KiB..320 KiB)
+        //    (and even clobbers the read-only regions in device_slot to prove
+        //    clipped scatter never writes them back to guest RAM).
+        for i in 0..(total_len as usize / 4) {
+            let new_val = if (4096..81920).contains(&i) {
+                (i as u32).wrapping_add(0x1000_0000)
+            } else {
+                0xDEAD_BEEF
+            };
+            device_slot[i * 4..i * 4 + 4].copy_from_slice(&new_val.to_le_bytes());
+        }
+
+        // 3. Clipped scatter writes ONLY [16 KiB..320 KiB) back to guest RAM.
+        let clipped = clip_gather_to_scatter_copies(&gather_sources, 16 * 1024, 320 * 1024);
+        assert_eq!(clipped.len(), 1);
+        let scatter_runs: Vec<ScatterRun> = clipped[0]
+            .1
+            .iter()
+            .map(|c| ScatterRun {
+                src: c.src_offset,
+                dst: c.dst_offset,
+                len: c.size,
+            })
+            .collect();
+        let scatter_tables = build_run_tables_bounded(
+            &scatter_runs,
+            256,
+            1 << 30,
+            total_len,
+            65535,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        )
+        .expect("scatter tables");
+        for t in &scatter_tables {
+            emulate_scatter_shader(
+                &device_slot,
+                0,
+                total_len,
+                &mut guest_ram,
+                t.bind_offset,
+                t.bind_range,
+                t,
+            );
+        }
+
+        // Verify writable guest region updated, read-only guest regions intact,
+        // and surrounding RAMBlock guard bytes (0xEE) completely untouched.
+        for off in (0..16 * 1024usize).step_by(4) {
+            let ro1 = u32::from_le_bytes(guest_ram[0x0C_0000 + off..0x0C_0000 + off + 4].try_into().unwrap());
+            assert_eq!(ro1, (off / 4) as u32, "RO prefix untouched");
+            let ro2 = u32::from_le_bytes(guest_ram[0x08_0000 + off..0x08_0000 + off + 4].try_into().unwrap());
+            assert_eq!(ro2, ((320 * 1024 + off) / 4) as u32, "RO suffix untouched");
+        }
+        for off in (0..304 * 1024usize).step_by(4) {
+            let rw = u32::from_le_bytes(guest_ram[0x01_0000 + off..0x01_0000 + off + 4].try_into().unwrap());
+            let expected = (((16 * 1024 + off) / 4) as u32).wrapping_add(0x1000_0000);
+            assert_eq!(rw, expected, "RW region scattered back at +{off}");
+        }
+        assert!(guest_ram[..0x01_0000].iter().all(|&b| b == 0xEE), "guard below RW untouched");
+        assert!(guest_ram[0x01_0000 + 304 * 1024..0x08_0000].iter().all(|&b| b == 0xEE), "guard between RW and RO2 untouched");
+        assert!(guest_ram[0x0C_0000 + 16 * 1024..].iter().all(|&b| b == 0xEE), "guard above RO1 untouched");
+    }
+
+    fn build_ssbo_compute_spirv(bindings: &[u32], include_storage_image: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203u32, 0x0001_0400, 0, 128, 0];
+        let push = |out: &mut Vec<u32>, op: u32, ops: &[u32]| {
+            out.push((((1 + ops.len()) as u32) << 16) | op);
+            out.extend_from_slice(ops);
+        };
+        // OpCapability Shader (17, 1)
+        push(&mut w, 17, &[1]);
+        // OpMemoryModel Logical GLSL450 (14, 0, 1)
+        push(&mut w, 14, &[0, 1]);
+        // OpTypeVoid %1 (19)
+        push(&mut w, 19, &[1]);
+        // OpTypeFunction %2 %1 (33)
+        push(&mut w, 33, &[2, 1]);
+        // OpTypeInt %3 32 0 (21)
+        push(&mut w, 21, &[3, 32, 0]);
+        // OpTypeRuntimeArray %4 %3 (29)
+        push(&mut w, 29, &[4, 3]);
+        // OpTypeStruct %5 %4 (30)
+        push(&mut w, 30, &[5, 4]);
+        // OpTypePointer %6 StorageBuffer(12) %5 (32)
+        push(&mut w, 32, &[6, 12, 5]);
+        // OpTypePointer %7 StorageBuffer(12) %3 (32)
+        push(&mut w, 32, &[7, 12, 3]);
+        // OpConstant %3 %8 = 0 (43)
+        push(&mut w, 43, &[3, 8, 0]);
+
+        for (i, &b) in bindings.iter().enumerate() {
+            let var_id = 20 + i as u32;
+            // OpDecorate %var DescriptorSet(34) 0
+            push(&mut w, 71, &[var_id, 34, 0]);
+            // OpDecorate %var Binding(33) b
+            push(&mut w, 71, &[var_id, 33, b]);
+            // OpVariable %6 %var StorageBuffer(12) (59)
+            push(&mut w, 59, &[6, var_id, 12]);
+        }
+        if include_storage_image {
+            // OpTypeFloat %10 32 (22)
+            push(&mut w, 22, &[10, 32]);
+            // OpTypeImage %11 %10 Dim2D(1) depth=0 arrayed=0 ms=0 sampled=2(storage) format=Rgba8(4) (25)
+            push(&mut w, 25, &[11, 10, 1, 0, 0, 0, 2, 4]);
+            // OpTypePointer %12 UniformConstant(0) %11 (32)
+            push(&mut w, 32, &[12, 0, 11]);
+            push(&mut w, 71, &[40, 34, 0]);
+            push(&mut w, 71, &[40, 33, 32]);
+            push(&mut w, 59, &[12, 40, 0]);
+        }
+        // OpFunction %1 %50 None(0) %2 (54)
+        push(&mut w, 54, &[1, 50, 0, 2]);
+        // OpLabel %51 (248)
+        push(&mut w, 248, &[51]);
+        // Touch each storage buffer via OpAccessChain + OpLoad so buffer_access sees it.
+        for i in 0..bindings.len() {
+            let var_id = 20 + i as u32;
+            let ptr_id = 60 + i as u32 * 2;
+            let val_id = ptr_id + 1;
+            // OpAccessChain %7 %ptr %var %8 %8 (65)
+            push(&mut w, 65, &[7, ptr_id, var_id, 8, 8]);
+            // OpLoad %3 %val %ptr (61)
+            push(&mut w, 61, &[3, val_id, ptr_id]);
+        }
+        // OpReturn (253), OpFunctionEnd (56)
+        push(&mut w, 253, &[]);
+        push(&mut w, 56, &[]);
+        w
+    }
+
+    #[test]
+    fn prewarm_compute_layout_matches_dispatch_key_for_five_ssbo_kernel() {
+        let spirv = build_ssbo_compute_spirv(&[0, 1, 2, 4, 5], false);
+        let prewarm_layout =
+            derive_prewarm_compute_layout(&spirv).expect("buffer-only kernel is prewarm-eligible");
+        assert_eq!(prewarm_layout.bindings.len(), 5);
+        assert_eq!(
+            prewarm_layout
+                .bindings
+                .iter()
+                .map(|b| b.binding)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 4, 5]
+        );
+
+        let req = ComputeRequest {
+            spirv: spirv.clone(),
+            entry: "main".into(),
+            grid: [20, 1, 1],
+            storage_buffers: [0, 1, 2, 4, 5]
+                .into_iter()
+                .map(|binding| ComputeBufferResource::from_bytes(binding, vec![0u8; 16], binding != 0 && binding != 5))
+                .collect(),
+            sampled_images: vec![],
+            samplers: vec![],
+            storage_images: vec![],
+            defer_scatter: false,
+        };
+        let dispatch_layout =
+            compute_layout_key_from_request(&req).expect("dispatch layout builds cleanly");
+        assert_eq!(
+            prewarm_layout, dispatch_layout,
+            "pre-warm LayoutKey must exactly match dispatch LayoutKey"
+        );
+
+        let prewarm_key = ComputePipelineKey {
+            spirv: super::super::digest::Digest128::of_u32_words(&spirv),
+            entry: "main".into(),
+            layout: prewarm_layout,
+        };
+        let dispatch_key = ComputePipelineKey {
+            spirv: super::super::digest::Digest128::of_u32_words(&req.spirv),
+            entry: req.entry,
+            layout: dispatch_layout,
+        };
+        assert_eq!(
+            prewarm_key, dispatch_key,
+            "pre-warm ComputePipelineKey must hit on first dispatch"
+        );
+    }
+
+    #[test]
+    fn prewarm_compute_layout_declines_storage_image_and_unused_sampled_image() {
+        let with_storage_img = build_ssbo_compute_spirv(&[0, 1], true);
+        assert!(
+            derive_prewarm_compute_layout(&with_storage_img).is_none(),
+            "storage-image kernels may specialize image format at dispatch time"
+        );
+
+        // Module with one statically used sampled image (32) and one declared-but-unused sampled image (33).
+        let with_unused_sampled =
+            crate::runtime::spirv_bind::test_module_with_two_sampled_images(32, 33);
+        assert!(
+            derive_prewarm_compute_layout(&with_unused_sampled).is_none(),
+            "declared-but-unused sampled image depends on guest bind presence"
+        );
+
+        // Sampler-only module: every declared sampler is bound unconditionally at dispatch.
+        let samplers_only = crate::runtime::spirv_bind::test_module_with_samplers(&[160, 162]);
+        let layout = derive_prewarm_compute_layout(&samplers_only).expect("samplers are prewarmable");
+        assert_eq!(
+            layout.bindings.iter().map(|b| b.binding).collect::<Vec<_>>(),
+            vec![160, 162]
+        );
+    }
+
+    #[test]
+    fn merge_dirty_range_coalesces_overlapping_and_adjacent_intervals() {
+        let mut ranges = Vec::new();
+        merge_dirty_range(&mut ranges, 200, 300);
+        merge_dirty_range(&mut ranges, 0, 100);
+        assert_eq!(ranges, vec![(0, 100), (200, 300)]);
+        // Adjacent touch merges cleanly.
+        merge_dirty_range(&mut ranges, 100, 200);
+        assert_eq!(ranges, vec![(0, 300)]);
+        // Empty interval is ignored.
+        merge_dirty_range(&mut ranges, 50, 50);
+        assert_eq!(ranges, vec![(0, 300)]);
+        // Overlapping extension expands upper bound.
+        merge_dirty_range(&mut ranges, 250, 500);
+        assert_eq!(ranges, vec![(0, 500)]);
+    }
+
+    #[test]
+    fn simulated_vec4_gather_compute_clipped_scatter_roundtrip() {
+        // Simulate 4 scattered 16 KiB guest pages (64 KiB total) gathered via
+        // `build_gather_run_tables_auto_bounded` (128-bit uvec4), mutated in a
+        // middle sub-range [16 KiB .. 48 KiB), and scattered back via
+        // `build_run_tables_auto_bounded`.
+        let page = 16384u64;
+        let guest_offsets = [10 * page, 3 * page, 25 * page, 7 * page];
+        let mut guest_ram = vec![0u8; (30 * page) as usize];
+        for (idx, &off) in guest_offsets.iter().enumerate() {
+            for b in 0..page as usize {
+                guest_ram[off as usize + b] = ((idx * 37 + b) & 0xff) as u8;
+            }
+        }
+        let gather_runs: Vec<ScatterRun> = guest_offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &off)| ScatterRun {
+                src: off,
+                dst: (i as u64) * page,
+                len: page,
+            })
+            .collect();
+        let gtables = build_gather_run_tables_auto_bounded(
+            &gather_runs,
+            16,
+            u32::MAX as u64,
+            4 * page,
+            u32::MAX,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        )
+        .expect("vec4 gather plan");
+        assert_eq!(gtables.len(), 1);
+        assert_eq!(gtables[0].unit_bytes, super::super::guest_scatter::SCATTER_VEC4);
+
+        // Execute simulated uvec4 gather kernel into `slot`.
+        let mut slot = vec![0u8; (4 * page) as usize];
+        for t in &gtables {
+            let unit = t.unit_bytes as usize;
+            for w in t.words.chunks_exact(4) {
+                let src_base = t.bind_offset as usize + (w[0] as usize) * unit;
+                let dst_base = (w[1] as usize) * unit;
+                let bytes = (w[2] as usize) * unit;
+                slot[dst_base..dst_base + bytes]
+                    .copy_from_slice(&guest_ram[src_base..src_base + bytes]);
+            }
+        }
+        // Mutate pages 1 and 2 in `slot` (simulating GPU compute writes).
+        for byte in &mut slot[page as usize..(3 * page) as usize] {
+            *byte ^= 0xa5;
+        }
+        let expected_slot = slot.clone();
+
+        // Clipped scatter of [page .. 3*page).
+        let gather_copies: Vec<vk::BufferCopy> = gather_runs
+            .iter()
+            .map(|r| {
+                vk::BufferCopy::default()
+                    .src_offset(r.src)
+                    .dst_offset(r.dst)
+                    .size(r.len)
+            })
+            .collect();
+        let clipped = clip_gather_to_scatter_copies(
+            &[(vk::Buffer::null(), gather_copies)],
+            page,
+            3 * page,
+        );
+        let sruns: Vec<ScatterRun> = clipped[0]
+            .1
+            .iter()
+            .map(|c| ScatterRun {
+                src: c.src_offset,
+                dst: c.dst_offset,
+                len: c.size,
+            })
+            .collect();
+        let stables = build_run_tables_auto_bounded(
+            &sruns,
+            16,
+            u32::MAX as u64,
+            4 * page,
+            u32::MAX,
+            COMPUTE_SCATTER_CHUNK_BYTES,
+        )
+        .expect("vec4 scatter plan");
+        assert_eq!(stables[0].unit_bytes, super::super::guest_scatter::SCATTER_VEC4);
+        for t in &stables {
+            let unit = t.unit_bytes as usize;
+            for w in t.words.chunks_exact(4) {
+                let src_base = (w[0] as usize) * unit;
+                let dst_base = t.bind_offset as usize + (w[1] as usize) * unit;
+                let bytes = (w[2] as usize) * unit;
+                guest_ram[dst_base..dst_base + bytes]
+                    .copy_from_slice(&slot[src_base..src_base + bytes]);
+            }
+        }
+
+        // Verify pages 1 & 2 landed mutated bytes while pages 0 & 3 are untouched.
+        for (idx, &off) in guest_offsets.iter().enumerate() {
+            let got = &guest_ram[off as usize..(off + page) as usize];
+            let want = &expected_slot[idx * page as usize..(idx + 1) * page as usize];
+            assert_eq!(got, want, "page {idx} mismatch after vec4 roundtrip");
+        }
+    }
+
+    #[test]
+    fn group_storage_buffers_deduplicates_shared_partial_patch_residency() {
+        use crate::runtime::guest_ram::{GuestRamImport, GuestRamRegion, GuestRef};
+        use crate::runtime::guest_ram_map::GuestWindowRun;
+        use std::sync::Arc;
+
+        let page = 16384u64;
+        let import = Arc::new(
+            GuestRamImport::new(
+                GuestRamRegion {
+                    gpa_base: 0,
+                    host_va: 0x7f00_0000_0000,
+                    len: 8 * page,
+                },
+                1,
+            )
+            .expect("import"),
+        );
+        let patch_run = GuestWindowRun {
+            window_offset: page,
+            guest: GuestRef::new(
+                Arc::clone(&import),
+                import.slice(3 * page, page).expect("slice"),
+            )
+            .expect("guest"),
+        };
+        let patch_arc = Arc::new(vec![patch_run]);
+        let src = super::super::types::GuestRunSource {
+            runs: Arc::new(Vec::new()),
+            total_len: 4 * page,
+            row_length_texels: 0,
+            pages: None,
+        };
+        let res = ComputeBufferResidency {
+            resident_id: 7,
+            generation: 12,
+            base_generation: 11,
+            vouched: false,
+            patch_runs: Some(Arc::clone(&patch_arc)),
+        };
+        let resources = vec![
+            ComputeBufferResource::from_guest_runs(0, src.clone(), 0, page, false)
+                .with_residency(res.clone()),
+            ComputeBufferResource::from_guest_runs(1, src, 2 * page, page, true)
+                .with_residency(res),
+        ];
+        let groups = group_storage_buffers(&resources, 16);
+        assert_eq!(
+            groups.len(),
+            1,
+            "two sub-slices sharing the same Arc patch_runs must coalesce into one group"
+        );
+        assert_eq!(groups[0].bindings.len(), 2);
+        assert_eq!(groups[0].write_ranges, vec![(2 * page, 3 * page)]);
     }
 }

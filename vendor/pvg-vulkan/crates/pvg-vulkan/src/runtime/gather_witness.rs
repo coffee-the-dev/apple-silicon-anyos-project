@@ -219,6 +219,8 @@ pub enum GatherRail {
     Type11,
     /// Type-5 serialized IOSurface plane view (the video path).
     Type5,
+    /// Opcode-9 buffer-backed texture (`newTextureWithDescriptor:offset:bytesPerRow:`).
+    BufferTexture,
 }
 
 impl GatherRail {
@@ -228,6 +230,7 @@ impl GatherRail {
             Self::Linear => ("gw_rail_linear", "gw_rail_linear_kb"),
             Self::Type11 => ("gw_rail_t11", "gw_rail_t11_kb"),
             Self::Type5 => ("gw_rail_t5", "gw_rail_t5_kb"),
+            Self::BufferTexture => ("gw_rail_buftex", "gw_rail_buftex_kb"),
         }
     }
 }

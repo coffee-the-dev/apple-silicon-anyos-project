@@ -2364,6 +2364,11 @@ pub(super) fn resolve_sampled_source<M: HostMemory + HostOps>(
     // and its buffer-texture / view classification below would otherwise each
     // repeat — the guest object list is immutable for the draw.
     if let Some(bt) = buffer_texture_descriptor(state, host, task_id, texture_ref, entry) {
+        if let Some((w, h, src)) =
+            try_buffer_texture_sample_zero_copy(state, host, task_id, texture_ref, &bt)
+        {
+            return Some((w, h, 0, src));
+        }
         let (w, h, rgba) = load_buffer_texture_rgba(state, host, task_id, texture_ref, &bt)?;
         let sample_mtl = if bt.desc.pixel_format != 0 {
             bt.desc.pixel_format
@@ -3817,13 +3822,13 @@ pub(super) enum WindowRefusal {
 /// gathers on the CPU, which its own volume does not justify changing.
 fn guest_page_window<M: HostOps>(
     host: &mut M,
-    gpas: Vec<u64>,
+    gpas: &[u64],
     page: u64,
     head_offset: u64,
     span: u64,
 ) -> Option<std::sync::Arc<Vec<crate::runtime::guest_ram_map::GuestWindowRun>>> {
     use crate::runtime::guest_ram_map::MapRefusal;
-    match crate::runtime::guest_ram_map::references_for_runs(host, &gpas, page, head_offset, span) {
+    match crate::runtime::guest_ram_map::references_for_runs(host, gpas, page, head_offset, span) {
         Ok(runs) => {
             // Banded on the way through as well as on the refusals below,
             // because the count is what decides whether a window binds straight
@@ -4126,7 +4131,7 @@ fn try_buffer_zero_copy_resolved<M: HostMemory + HostOps>(
         }
     };
     let page = state.page_size();
-    let pages = guest_page_window(host, gpas, page, (gva + offset) % page, span);
+    let pages = guest_page_window(host, &gpas, page, (gva + offset) % page, span);
     crate::runtime::drain::note_store_route(if pages.is_some() {
         "zc_buffer_imported"
     } else {
@@ -4135,6 +4140,7 @@ fn try_buffer_zero_copy_resolved<M: HostMemory + HostOps>(
     Some(crate::runtime::bound_buffers::BoundBuffer {
         gva: gva + offset,
         span,
+        gpas: std::sync::Arc::new(gpas),
         runs: std::sync::Arc::new(runs),
         pages,
     })
@@ -4192,6 +4198,92 @@ fn bound_buffer_content(
         row_length_texels: 0,
         pages: bound.pages.clone(),
     })
+}
+
+/// Cached zero-copy buffer resolution paired with its exact guest physical page
+/// list, avoiding redundant page-table walks for compute host-write tracking
+/// and buffer-backed sampled-texture witnesses.
+pub(crate) struct ResolvedBoundBuffer {
+    pub source: crate::backend::vulkan::engine::GuestRunSource,
+    pub gpas: std::sync::Arc<Vec<u64>>,
+}
+
+/// Resolve `[base_gva + offset .. base_gva + offset + span)` into zero-copy
+/// guest-RAM runs + bounded host-pointer import references (when the host can
+/// import guest RAM) alongside the exact page-aligned GPAs, reusing and
+/// populating `state.bound_buffers`.
+///
+/// Shared by the compute buffer rail and the zero-copy buffer-backed texture
+/// rail so both reuse the exact same cached address resolutions, retirement
+/// hooks (`MapMemory2`/`UnmapMemory`/`ReplacePhysical`/`DeleteResource`/
+/// `DeleteTask`), and `VK_EXT_external_memory_host` run tables as the draw
+/// rail — without the draw rail's 16 KiB floor.
+pub(crate) fn resolve_bound_buffer_runs<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    buffer_ref: u32,
+    base_gva: u64,
+    offset: u64,
+    span: u64,
+    cap: Option<u64>,
+) -> Option<ResolvedBoundBuffer> {
+    let gva = base_gva.checked_add(offset)?;
+    if span == 0 {
+        return None;
+    }
+    if let Some(bound) = state.bound_buffers.get(task_id, buffer_ref, offset, cap) {
+        if bound.gva == gva && bound.span == span {
+            crate::runtime::drain::note_store_route("zc_buffer_held");
+            return Some(ResolvedBoundBuffer {
+                source: crate::backend::vulkan::engine::GuestRunSource {
+                    runs: std::sync::Arc::clone(&bound.runs),
+                    total_len: bound.span,
+                    row_length_texels: 0,
+                    pages: bound.pages.clone(),
+                },
+                gpas: std::sync::Arc::clone(&bound.gpas),
+            });
+        }
+    }
+    let (gpas, runs) = match task_gva_guest_run_window(state, host, task_id, gva, span) {
+        Ok(window) => window,
+        Err(refusal) => {
+            crate::runtime::drain::note_store_route(match refusal {
+                WindowRefusal::NoAlias => "zc_buffer_no_alias",
+                WindowRefusal::SpanUnmapped => "zc_buffer_span_unmapped",
+                WindowRefusal::Untileable => "zc_buffer_untileable",
+            });
+            return None;
+        }
+    };
+    let page = state.page_size();
+    let pages = guest_page_window(host, &gpas, page, gva % page, span);
+    crate::runtime::drain::note_store_route(if pages.is_some() {
+        "zc_buffer_imported"
+    } else {
+        "zc_buffer_gathered"
+    });
+    let bound = crate::runtime::bound_buffers::BoundBuffer {
+        gva,
+        span,
+        gpas: std::sync::Arc::new(gpas),
+        runs: std::sync::Arc::new(runs),
+        pages,
+    };
+    let resolved = ResolvedBoundBuffer {
+        source: crate::backend::vulkan::engine::GuestRunSource {
+            runs: std::sync::Arc::clone(&bound.runs),
+            total_len: bound.span,
+            row_length_texels: 0,
+            pages: bound.pages.clone(),
+        },
+        gpas: std::sync::Arc::clone(&bound.gpas),
+    };
+    state
+        .bound_buffers
+        .insert(task_id, buffer_ref, offset, cap, bound);
+    Some(resolved)
 }
 
 /// Load one draw-time buffer bind: the zero-copy rail when allowed and
@@ -4986,8 +5078,156 @@ fn try_linear_sample_zero_copy<M: HostMemory + HostOps>(
                 runs: std::sync::Arc::new(runs),
                 total_len: span,
                 row_length_texels,
-                pages: guest_page_window(host, gpas, page as u64, gva % page as u64, span),
+                pages: guest_page_window(host, &gpas, page as u64, gva % page as u64, span),
             },
+            native,
+            LinearSampleIdentity::from(seen.identity),
+            seen.vouch,
+            native_components,
+        ),
+    ))
+}
+
+/// Zero-copy sampled rail for opcode-9 buffer-backed textures
+/// (`newTextureWithDescriptor:offset:bytesPerRow:`).
+///
+/// Mirrors [`try_linear_sample_zero_copy`]: validates native Vulkan pixel
+/// layout + linear-filter support and strided span bounds, resolves the backing
+/// buffer's guest-RAM runs through `state.bound_buffers` (avoiding per-bind PTE
+/// walks while honoring all `MapMemory2`/`UnmapMemory`/`ReplacePhysical`/
+/// `DeleteObject`/`DeleteTask` retirements), and witnesses guest + host writes
+/// through [`crate::runtime::gather_witness`].
+///
+/// On repeat binds of an unchanged large buffer-backed texture (such as full-
+/// screen compositor backdrops), this eliminates the per-bind CPU PTE walk,
+/// full-buffer read, row conversion, and engine-side SipHash + memcmp in favor
+/// of an O(1) `find_gathered_sampled` identity hit.
+fn try_buffer_texture_sample_zero_copy<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    bt: &BufferTextureDescriptor,
+) -> Option<(u32, u32, SampledSourceRequest)> {
+    try_buffer_texture_sample_zero_copy_with_filter(
+        state,
+        host,
+        task_id,
+        texture_ref,
+        bt,
+        crate::backend::vulkan::engine::supports_sampled_layout_linear_filter,
+    )
+}
+
+pub(super) fn try_buffer_texture_sample_zero_copy_with_filter<
+    M: HostMemory + HostOps,
+    F: FnOnce(TexelLayout) -> bool,
+>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    bt: &BufferTextureDescriptor,
+    supports_linear_filter: F,
+) -> Option<(u32, u32, SampledSourceRequest)> {
+    let (w, h) = (bt.desc.width, bt.desc.height);
+    if w == 0 || h == 0 {
+        crate::runtime::drain::note_store_route("zc_buftex_no_extent");
+        return None;
+    }
+    let declared_format = if bt.desc.pixel_format != 0 {
+        bt.desc.pixel_format
+    } else {
+        MTL_FORMAT_BGRA8_UNORM
+    };
+    let (native, native_components) = match translate::pixel::sampled_pixels(declared_format) {
+        Err(reason) => {
+            crate::runtime::drain::note_store_route("zc_buftex_format_no_layout");
+            crate::runtime::drain::note_store_route(zc_lin_no_layout_route(reason));
+            return None;
+        }
+        Ok((layout, _decline, components)) => {
+            if layout != TexelLayout::Rg16Uint && !supports_linear_filter(layout) {
+                crate::runtime::drain::note_store_route("zc_buftex_layout_unfilterable");
+                return None;
+            }
+            (
+                SampledByteFormat::from_mtl(layout, declared_format),
+                components,
+            )
+        }
+    };
+    let bpp = native.layout.bytes_per_texel() as u64;
+    let tight = (w as u64).checked_mul(bpp)?;
+    let bpr = if bt.bytes_per_row == 0 {
+        tight
+    } else {
+        bt.bytes_per_row
+    };
+    let Some((span, row_length_texels)) = strided_window_extent(w, h, bpp, bpr) else {
+        crate::runtime::drain::note_store_route("zc_buftex_unstrideable");
+        return None;
+    };
+    if native.layout.has_cpu_loader_arm() && span < ZERO_COPY_SAMPLED_MIN_BYTES {
+        crate::runtime::drain::note_store_route("zc_buftex_below_floor");
+        return None;
+    }
+    let backing = resolve_buffer_backing(state, host, task_id, bt.buffer_ref)?;
+    if bt.offset >= backing.size
+        || bt
+            .offset
+            .checked_add(span)
+            .is_none_or(|end| end > backing.size)
+    {
+        crate::runtime::drain::note_store_route("zc_buftex_past_allocation");
+        return None;
+    }
+    let gva = backing.gva.checked_add(bt.offset)?;
+    let cap = (bt.offset.saturating_add(span) < backing.size).then_some(span);
+    let mut resolved = resolve_bound_buffer_runs(
+        state,
+        host,
+        task_id,
+        bt.buffer_ref,
+        backing.gva,
+        bt.offset,
+        span,
+        cap,
+    )?;
+    resolved.source.row_length_texels = row_length_texels;
+    let page = state.page_size() as usize;
+    let seen = crate::runtime::gather_witness::note_gather(
+        state,
+        host,
+        crate::runtime::gather_witness::GatherRail::BufferTexture,
+        crate::runtime::gather_witness::GatherKey::TaskGva { task_id, gva },
+        crate::runtime::gather_witness::GatherWindow {
+            gpas: &resolved.gpas,
+            runs: &resolved.source.runs,
+            span,
+            page_size: page,
+        },
+    );
+    if crate::observe::draw_log_enabled() && span >= 16 * 1024 * 1024 {
+        crate::observe::line(format!(
+            "buftex_guest_source task={task_id} ref={texture_ref} buf={} gva={gva:#x} \
+             off={:#x} bpr={bpr} geom={w}x{h} fmt={declared_format:#x} layout={:?} \
+             view={:?} span={span} pages={} key={} generation={} vouch={:?}",
+            bt.buffer_ref,
+            bt.offset,
+            native.layout,
+            native.view,
+            resolved.gpas.len(),
+            seen.identity.key,
+            seen.identity.generation,
+            seen.vouch,
+        ));
+    }
+    Some((
+        w,
+        h,
+        SampledSourceRequest::GuestRuns(
+            resolved.source,
             native,
             LinearSampleIdentity::from(seen.identity),
             seen.vouch,
@@ -5070,7 +5310,7 @@ pub(super) fn try_type11_sample_zero_copy<M: HostMemory + HostOps>(
             runs: std::sync::Arc::new(runs),
             total_len: span,
             row_length_texels,
-            pages: guest_page_window(host, gpas, page as u64, base_off % page as u64, span),
+            pages: guest_page_window(host, &gpas, page as u64, base_off % page as u64, span),
         },
         native,
         LinearSampleIdentity::from(seen.identity),
@@ -5159,7 +5399,7 @@ fn try_type5_sample_zero_copy<M: HostMemory + HostOps>(
             runs: std::sync::Arc::new(runs),
             total_len: span,
             row_length_texels,
-            pages: guest_page_window(host, gpas, page as u64, base_off % page as u64, span),
+            pages: guest_page_window(host, &gpas, page as u64, base_off % page as u64, span),
         },
         native,
         LinearSampleIdentity::from(seen.identity),

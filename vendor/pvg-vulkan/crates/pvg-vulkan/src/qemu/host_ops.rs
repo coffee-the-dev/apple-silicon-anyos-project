@@ -117,6 +117,12 @@ pub struct PVGVgpuHostOps {
             max: usize,
         ) -> i64,
     >,
+    /// Synchronously fold the hypervisor dirty bitmap into every tracked set
+    /// and re-arm write protection before publishing updated generations.
+    ///
+    /// Safe off the BQL (drain thread). Returns 1 when completed, 0 when
+    /// unsupported on the active accelerator (caller must fail closed).
+    pub harvest_guest_writes: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>,
 }
 
 // SAFETY: QEMU keeps the table valid for the device lifetime; callbacks only
@@ -152,6 +158,7 @@ impl PVGVgpuHostOps {
             untrack_guest_writes: None,
             guest_write_gen: None,
             guest_written_pages: None,
+            harvest_guest_writes: None,
             is_ram_gpa: None,
             guest_ram_regions: None,
             notify_actions: None,
@@ -642,29 +649,46 @@ impl HostOps for QemuHost<'_> {
     }
 
     fn guest_written_pages(&self, token: u64, since_gen: u64) -> Option<Vec<u64>> {
-        if token == 0 || since_gen == 0 {
+        self.guest_written_pages_bounded(token, since_gen, 16 * 1024)
+    }
+
+    fn guest_written_pages_bounded(
+        &self,
+        token: u64,
+        since_gen: u64,
+        max_pages: usize,
+    ) -> Option<Vec<u64>> {
+        if token == 0 || since_gen == 0 || max_pages == 0 {
             return None;
         }
         let f = self.ops.guest_written_pages?;
-        // The shim refuses rather than truncating, so the buffer has to be able
-        // to hold a whole surface's page list. A display-sized BGRA8 surface is
-        // ~2 000 x86 pages; the cap is a few times that so a larger one still
-        // gets an exact answer, and a set beyond it declines into "assume the
-        // whole surface was written" rather than into a short list.
+        // The shim refuses rather than truncating, so passing `cap` lets
+        // `pvg_vulkan_dirty_written_since` early-exit the instant more than
+        // `cap` pages moved while bounding the scratch allocation.
         const MAX_PAGES: usize = 16 * 1024;
-        let mut out = vec![0u64; MAX_PAGES];
-        // SAFETY: QEMU owns ctx; `out` is writable for MAX_PAGES u64s for the
-        // duration of the call, and the shim writes at most `max` of them.
-        let n = unsafe { f(self.ops.ctx, token, since_gen, out.as_mut_ptr(), MAX_PAGES) };
+        let cap = max_pages.min(MAX_PAGES);
+        let mut out = vec![0u64; cap];
+        // SAFETY: QEMU owns ctx; `out` is writable for `cap` u64s for the
+        // duration of the call, and the shim writes at most `cap` of them.
+        let n = unsafe { f(self.ops.ctx, token, since_gen, out.as_mut_ptr(), cap) };
         if n < 0 {
             return None;
         }
         let n = usize::try_from(n).ok()?;
-        if n > MAX_PAGES {
+        if n > cap {
             return None;
         }
         out.truncate(n);
         Some(out)
+    }
+
+    fn harvest_guest_writes(&mut self) -> bool {
+        let Some(f) = self.ops.harvest_guest_writes else {
+            return false;
+        };
+        // SAFETY: QEMU owns ctx for the device lifetime; the callback uses
+        // its own harvest_lock and does not acquire the BQL.
+        unsafe { f(self.ops.ctx) != 0 }
     }
 }
 
@@ -1056,5 +1080,26 @@ mod tests {
         let prompt = parking_lot::Mutex::new(VecDeque::new());
         let mut host = QemuHost::new(&ops, &mut actions, &prompt);
         assert_eq!(host.map_pages(&[0xc000], 0x4000), None);
+    }
+
+    #[test]
+    fn harvest_guest_writes_fails_closed_when_absent_or_zero_and_succeeds_on_nonzero() {
+        unsafe extern "C" fn unsupported_harvest(_ctx: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn ok_harvest(_ctx: *mut c_void) -> i32 {
+            1
+        }
+
+        let mut ops = PVGVgpuHostOps::null();
+        let mut actions = VecDeque::new();
+        let prompt = parking_lot::Mutex::new(VecDeque::new());
+        assert!(!QemuHost::new(&ops, &mut actions, &prompt).harvest_guest_writes());
+
+        ops.harvest_guest_writes = Some(unsupported_harvest);
+        assert!(!QemuHost::new(&ops, &mut actions, &prompt).harvest_guest_writes());
+
+        ops.harvest_guest_writes = Some(ok_harvest);
+        assert!(QemuHost::new(&ops, &mut actions, &prompt).harvest_guest_writes());
     }
 }

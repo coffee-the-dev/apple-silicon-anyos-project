@@ -1960,6 +1960,18 @@ pub struct DeviceState {
     /// See [`crate::runtime::bound_buffers`].
     #[cfg(feature = "backend-vulkan")]
     pub bound_buffers: crate::runtime::bound_buffers::BoundBuffers,
+    /// Residency witness for large scattered compute buffers (skips redundant
+    /// pre-dispatch GPU gathers when guest CPU and external host writes are quiet).
+    #[cfg(feature = "backend-vulkan")]
+    pub compute_buffer_witness: crate::runtime::compute_buffer_witness::ComputeBufferWitness,
+    /// Resident compute buffer IDs retired by task/object/range lifecycle events
+    /// and awaiting eviction from the Vulkan engine cache.
+    #[cfg(feature = "backend-vulkan")]
+    pub retired_compute_buffers: Vec<u64>,
+    /// Monotonic counter identifying each `SEGMENT_TYPE_COMPUTE` command encoder
+    /// walked by `exec::mod`, used for intra-segment residency reuse and deferred
+    /// scatter boundaries.
+    pub compute_segment_seq: u64,
     /// When the guest last declared a write to each **buffer** object.
     ///
     /// The half of the validity quad `resource_validity::apply` has nowhere to
@@ -2251,6 +2263,12 @@ impl DeviceState {
             gather_witness: crate::runtime::gather_witness::GatherWitness::default(),
             #[cfg(feature = "backend-vulkan")]
             bound_buffers: crate::runtime::bound_buffers::BoundBuffers::default(),
+            #[cfg(feature = "backend-vulkan")]
+            compute_buffer_witness:
+                crate::runtime::compute_buffer_witness::ComputeBufferWitness::default(),
+            #[cfg(feature = "backend-vulkan")]
+            retired_compute_buffers: Vec::new(),
+            compute_segment_seq: 0,
             buffer_write_gen: crate::runtime::buffer_write_gen::BufferWriteGens::default(),
             sampled_content_gen: 0,
             host_writes: crate::runtime::host_writes::HostWrites::default(),
@@ -2317,6 +2335,12 @@ impl DeviceState {
         tokens.extend(self.gather_witness.take_tokens());
         #[cfg(feature = "backend-vulkan")]
         tokens.extend(self.gva_store_witness.take_tokens());
+        #[cfg(feature = "backend-vulkan")]
+        {
+            let (ids, cb_tokens) = self.compute_buffer_witness.take_all();
+            self.retired_compute_buffers.extend(ids);
+            tokens.extend(cb_tokens);
+        }
         // Back onto the retired list rather than out through the return value:
         // the caller's contract is "invalidate backend aliases, then release
         // views", and a token release is neither. `flush_retired_views` drains
@@ -2477,6 +2501,12 @@ impl DeviceState {
     /// draw rate, so the whole task goes rather than the machinery that would
     /// map an object id back to the references resolved through it.
     ///
+    /// Allocate a fresh non-zero identifier for a `SEGMENT_TYPE_COMPUTE` walk.
+    pub fn next_compute_segment_id(&mut self) -> u64 {
+        self.compute_segment_seq = self.compute_segment_seq.wrapping_add(1).max(1);
+        self.compute_segment_seq
+    }
+
     /// Ungated so the packet handlers stay free of `cfg`; on a build with no
     /// Vulkan engine nothing can hold a resolution and this is a no-op.
     /// Returns how many resolutions were dropped, so the caller can name the
@@ -2490,6 +2520,9 @@ impl DeviceState {
         self.buffer_write_gen.retire_task(task_id);
         #[cfg(feature = "backend-vulkan")]
         {
+            let (ids, tokens) = self.compute_buffer_witness.retire_task(task_id);
+            self.retired_compute_buffers.extend(ids);
+            self.retired_guest_write_tokens.extend(tokens);
             self.bound_buffers.retire_task(task_id)
         }
         #[cfg(not(feature = "backend-vulkan"))]
@@ -2510,6 +2543,9 @@ impl DeviceState {
     pub fn retire_bound_buffers_for_ref(&mut self, task_id: u32, ref_: u32) -> usize {
         #[cfg(feature = "backend-vulkan")]
         {
+            let (ids, tokens) = self.compute_buffer_witness.retire_ref(task_id, ref_);
+            self.retired_compute_buffers.extend(ids);
+            self.retired_guest_write_tokens.extend(tokens);
             self.bound_buffers.retire_ref(task_id, ref_)
         }
         #[cfg(not(feature = "backend-vulkan"))]
@@ -2523,6 +2559,9 @@ impl DeviceState {
     pub fn retire_bound_buffers_in_range(&mut self, task_id: u32, gva: u64, len: u64) -> usize {
         #[cfg(feature = "backend-vulkan")]
         {
+            let (ids, tokens) = self.compute_buffer_witness.retire_range(task_id, gva, len);
+            self.retired_compute_buffers.extend(ids);
+            self.retired_guest_write_tokens.extend(tokens);
             self.bound_buffers.retire_range(task_id, gva, len)
         }
         #[cfg(not(feature = "backend-vulkan"))]
@@ -3148,6 +3187,13 @@ impl DeviceState {
         self.host_writes.note_pages(pages);
     }
 
+    /// The same, for a writer that already holds cached page-aligned GPA slices
+    /// (e.g. writable compute buffers resolved through `bound_buffers`) and
+    /// wants to record them in one epoch advance without copying.
+    pub fn note_host_wrote_page_slices(&mut self, slices: &[&[u64]]) {
+        self.host_writes.note_page_slices(slices);
+    }
+
     /// Every guest page a mapping covers, or `None` when the set cannot be
     /// named exactly.
     ///
@@ -3740,6 +3786,7 @@ mod fail_vocabulary_tests {
         for announce in [
             &mut DeviceState::note_host_wrote_guest_ram as &mut dyn FnMut(&mut DeviceState),
             &mut |s: &mut DeviceState| s.note_host_wrote_pages(vec![0x1000]),
+            &mut |s: &mut DeviceState| s.note_host_wrote_page_slices(&[&[0x2000]]),
             &mut |s: &mut DeviceState| s.note_host_wrote_mapping(7),
         ] {
             announce(&mut state);

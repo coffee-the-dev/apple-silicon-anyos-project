@@ -163,6 +163,9 @@ pub enum VkOp {
     ComputeExecEndCb,
     /// `vkQueueSubmit` of the dispatch.
     ComputeExecSubmit,
+    /// `vkFlushMappedMemoryRanges` of a non-coherent storage buffer after CPU
+    /// seed upload on the fallback path.
+    ComputeExecFlushStorageUpload,
     /// `vkMapMemory` of the storage-buffer readback after the dispatch.
     ComputeExecMapStorageReadback,
     /// `vkInvalidateMappedMemoryRanges` of the storage-buffer readback.
@@ -418,6 +421,7 @@ impl Decline for VkCall {
             VkOp::ComputeExecBeginCb => "vk_compute_exec_begin_cb",
             VkOp::ComputeExecEndCb => "vk_compute_exec_end_cb",
             VkOp::ComputeExecSubmit => "vk_compute_exec_submit",
+            VkOp::ComputeExecFlushStorageUpload => "vk_compute_exec_flush_storage_upload",
             VkOp::ComputeExecMapStorageReadback => "vk_compute_exec_map_storage_readback",
             VkOp::ComputeExecInvalidateStorageReadback => {
                 "vk_compute_exec_invalidate_storage_readback"
@@ -591,6 +595,7 @@ mod tests {
         VkOp::ComputeExecBeginCb,
         VkOp::ComputeExecEndCb,
         VkOp::ComputeExecSubmit,
+        VkOp::ComputeExecFlushStorageUpload,
         VkOp::ComputeExecMapStorageReadback,
         VkOp::ComputeExecInvalidateStorageReadback,
         VkOp::ComputeExecMapImageReadback,

@@ -590,3 +590,149 @@ fn present_action_owns_worker_boundary_until_scanout_copy() {
     assert_eq!(slot.gfx_ingress.lock().len(), 0);
     assert!(device_destroy(id));
 }
+
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn lock_free_mmio_writes_do_not_spuriously_rearm_compute_dirty_harvest() {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Ctx {
+        calls: AtomicUsize,
+    }
+    unsafe extern "C" fn track_cb(
+        _ctx: *mut c_void,
+        _gpas: *const u64,
+        _count: usize,
+        _page_size: usize,
+    ) -> u64 {
+        77
+    }
+    unsafe extern "C" fn gen_cb(ctx: *mut c_void, _token: u64) -> u64 {
+        let c = unsafe { &*(ctx as *const Ctx) };
+        c.calls.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+
+    let ctx = Box::new(Ctx {
+        calls: AtomicUsize::new(0),
+    });
+    let mut ops = PVGVgpuHostOps::null();
+    ops.ctx = (&*ctx as *const Ctx) as *mut c_void;
+    ops.track_guest_writes = Some(track_cb);
+    ops.guest_write_gen = Some(gen_cb);
+
+    let id = device_create(Some(ops), PAGE_SHIFT_ARM64E).expect("create");
+    let slot = device_slot(id).expect("slot");
+
+    // Enroll one 64 KiB resident compute buffer through QemuHost.
+    let ps = 1u64 << PAGE_SHIFT_ARM64E;
+    let gpas = Arc::new(vec![ps, 2 * ps, 3 * ps, 4 * ps]);
+    let import = Arc::new(
+        crate::runtime::guest_ram::GuestRamImport::new(
+            crate::runtime::guest_ram::GuestRamRegion {
+                gpa_base: 0,
+                host_va: 0x7f00_0000_0000,
+                len: 8 * ps,
+            },
+            1,
+        )
+        .expect("import"),
+    );
+    let pages: Vec<_> = gpas
+        .iter()
+        .enumerate()
+        .map(|(i, &gpa)| crate::runtime::guest_ram_map::GuestWindowRun {
+            window_offset: (i as u64) * ps,
+            guest: crate::runtime::guest_ram::GuestRef::new(
+                Arc::clone(&import),
+                import.slice(gpa, ps).expect("slice"),
+            )
+            .expect("ref"),
+        })
+        .collect();
+    let src = crate::backend::vulkan::engine::GuestRunSource {
+        runs: Arc::new(Vec::new()),
+        total_len: 4 * ps,
+        row_length_texels: 0,
+        pages: Some(Arc::new(pages)),
+    };
+    {
+        let mut inner = slot.inner.lock();
+        let DeviceInner { device, actions } = &mut *inner;
+        let mut host = QemuHost::new(&ops, actions, &slot.prompt_actions);
+        let hw = crate::runtime::host_writes::HostWrites::default();
+        assert!(device
+            .state
+            .compute_buffer_witness
+            .observe_window(
+                &mut host,
+                &hw,
+                crate::runtime::compute_buffer_witness::ObserveParams {
+                    task_id: 1,
+                    buffer_ref: 7,
+                    base_gva: 0x1000_0000,
+                    start_offset: 0,
+                    end: 4 * ps,
+                    offset_align: 16,
+                    page_shift: PAGE_SHIFT_ARM64E,
+                    gpas: &gpas,
+                    source: &src,
+                    segment_id: 1,
+                    harvest_ok: true,
+                    allow_enroll: true,
+                    pinned: &[],
+                },
+            )
+            .is_some());
+    }
+    let base = ctx.calls.load(Ordering::Relaxed);
+    assert_eq!(base, 1);
+
+    // Compute segments now harvest synchronously off-BQL on segment entry;
+    // lock-free MMIO writes and queued ingress must not spuriously read
+    // guest_write_gen or force BQL dirty-bitmap harvests on every IRQ ack.
+    let _held = slot.inner.lock();
+    assert!(device_gfx_write(
+        id,
+        crate::model::GFX_REG_INTR_STATUS_GPU,
+        1,
+        crate::model::MMIO_U32
+    ));
+    assert!(device_gfx_write(
+        id,
+        crate::model::GFX_REG_INTR_STATUS_DISP,
+        1,
+        crate::model::MMIO_U32
+    ));
+    assert!(device_gfx_write(
+        id,
+        crate::model::GFX_REG_CHILD_DOORBELL,
+        4,
+        crate::model::MMIO_U32
+    ));
+    assert!(device_gfx_write(
+        id,
+        crate::model::GFX_REG_CHILD_REPLAY_DOORBELL,
+        4,
+        crate::model::MMIO_U32
+    ));
+    assert!(device_gfx_write(
+        id,
+        crate::model::GFX_REG_FIFO_WRITTEN,
+        16,
+        crate::model::MMIO_U32
+    ));
+    assert_eq!(ctx.calls.load(Ordering::Relaxed), base);
+    drop(_held);
+
+    assert!(device_iosfc_write(
+        id,
+        crate::model::IOSFC_REG_CONSUMER,
+        0,
+        crate::model::MMIO_U32
+    ));
+    assert_eq!(ctx.calls.load(Ordering::Relaxed), base);
+
+    assert!(device_destroy(id));
+}

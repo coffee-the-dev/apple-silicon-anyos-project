@@ -462,6 +462,24 @@ pub struct ComputeSegment {
     pub session: Option<ComputeSession>,
     /// Latched sequencing failure; once set it refuses later dispatches.
     pub block: Option<SequencingBlock>,
+    /// Monotonic identifier of this `SEGMENT_TYPE_COMPUTE` command encoder
+    /// (`0` for standalone unit-test dispatches outside a segment walk).
+    pub segment_id: u64,
+    /// Number of dispatch records still remaining in this segment after the
+    /// currently executing dispatch; `> 0` permits intra-segment deferred
+    /// scatter for writable resident compute buffers.
+    pub remaining_dispatches: usize,
+    /// `HostWrites::epoch()` snapshot taken immediately before the first
+    /// deferred-scatter write in this segment (`None` when no deferred writes
+    /// are currently pending in the Vulkan engine).
+    pub dirty_epoch_base: Option<u64>,
+    /// True once the synchronous guest-write dirty harvest decision has run for
+    /// this `SEGMENT_TYPE_COMPUTE` command encoder, so multi-dispatch segments
+    /// pay at most one harvest instead of one per dispatch.
+    pub harvested_for_segment: bool,
+    /// Result of this segment's synchronous `HostOps::harvest_guest_writes()`
+    /// call; `false` forces cross-segment resident checks to fail closed.
+    pub harvest_ok: bool,
 }
 
 pub fn ensure_session(

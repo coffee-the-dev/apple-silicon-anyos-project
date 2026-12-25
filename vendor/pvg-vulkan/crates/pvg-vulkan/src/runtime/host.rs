@@ -607,6 +607,39 @@ pub trait HostOps {
     fn guest_written_pages(&self, _token: u64, _since_gen: u64) -> Option<Vec<u64>> {
         None
     }
+
+    /// Bounded variant of [`Self::guest_written_pages`]: returns `Some(pages)`
+    /// iff at most `max_pages` pages in `token`'s set were observed written
+    /// since `since_gen` (sorted, deduplicated, page-aligned GPAs). Returns
+    /// `None` whenever the answer is unknowable OR more than `max_pages` pages
+    /// moved, allowing the caller to fail closed to full invalidation without
+    /// enumerating huge dirty lists.
+    fn guest_written_pages_bounded(
+        &self,
+        token: u64,
+        since_gen: u64,
+        max_pages: usize,
+    ) -> Option<Vec<u64>> {
+        if max_pages == 0 {
+            return None;
+        }
+        self.guest_written_pages(token, since_gen)
+            .filter(|pages| pages.len() <= max_pages)
+    }
+
+    /// Synchronously fold the hypervisor dirty bitmap into every tracked
+    /// guest-write set and re-arm write protection before returning.
+    ///
+    /// Returns `true` iff a synchronous harvest actually ran and completed
+    /// write-protection re-arming (so subsequent [`Self::guest_write_gen`] and
+    /// [`Self::guest_written_pages_bounded`] calls reflect every guest CPU
+    /// store ordered before this call). Returns `false` when synchronous
+    /// harvesting is unavailable (no dirty bitmap, missing callback, or an
+    /// accelerator mode requiring the BQL), in which case callers must fail
+    /// closed rather than vouching across segment boundaries.
+    fn harvest_guest_writes(&mut self) -> bool {
+        false
+    }
 }
 
 /// Arm64e guest page size, from the contract shift rather than a literal.
@@ -737,6 +770,16 @@ pub struct FakeHost {
     /// hundred existing tests are asserting about; a rail that latches a
     /// baseline should turn it on and prove it recovers.
     pub guest_write_startup_window: bool,
+    /// Model a host where synchronous off-BQL dirty-bitmap harvesting is
+    /// unavailable (e.g. KVM dirty-ring mode or an older shim):
+    /// [`HostOps::harvest_guest_writes`] returns `false` while
+    /// `track_guest_writes` may still return tokens.
+    pub guest_write_sync_harvest_unsupported: bool,
+    /// Count of successful [`HostOps::harvest_guest_writes`] calls on this host.
+    pub guest_write_harvest_calls: usize,
+    /// Guest CPU page writes queued by [`FakeHost::guest_wrote_page_unharvested`]
+    /// that have not yet been folded into `guest_write_sets` by a harvest.
+    pending_unharvested_guest_writes: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -928,6 +971,14 @@ impl FakeHost {
                 set.page_gen[i] = set.gen_;
             }
         }
+    }
+
+    /// Record a guest CPU store to the page holding `gpa` that has NOT yet
+    /// been harvested into `guest_write_gen` (e.g., an active-ring submission
+    /// with no MMIO doorbell). The store becomes visible in `guest_write_gen` /
+    /// `guest_written_pages` only once [`HostOps::harvest_guest_writes`] runs.
+    pub fn guest_wrote_page_unharvested(&mut self, gpa: u64) {
+        self.pending_unharvested_guest_writes.push(gpa);
     }
 
     /// Live [`HostOps::track_guest_writes`] registrations, so a test can prove
@@ -1389,6 +1440,9 @@ impl HostOps for FakeHost {
             return None;
         }
         let set = self.guest_write_sets.get(&token)?;
+        if set.gen_ == 0 || since_gen > set.gen_ {
+            return None;
+        }
         Some(
             set.pages
                 .iter()
@@ -1397,6 +1451,41 @@ impl HostOps for FakeHost {
                 .map(|(p, _)| *p)
                 .collect(),
         )
+    }
+
+    fn harvest_guest_writes(&mut self) -> bool {
+        if self.guest_writes_unobservable || self.guest_write_sync_harvest_unsupported {
+            return false;
+        }
+        self.guest_write_harvest_calls = self.guest_write_harvest_calls.saturating_add(1);
+        let pending = std::mem::take(&mut self.pending_unharvested_guest_writes);
+        for set in self.guest_write_sets.values_mut() {
+            if set.page_size == 0 {
+                continue;
+            }
+            let mask = !(set.page_size as u64 - 1);
+            let mut hit_indices: Vec<usize> = Vec::new();
+            for &gpa in &pending {
+                let base = gpa & mask;
+                if let Ok(i) = set.pages.binary_search(&base) {
+                    hit_indices.push(i);
+                }
+            }
+            if set.gen_ == 0 {
+                set.gen_ = 1;
+            } else if !hit_indices.is_empty() {
+                set.gen_ = set.gen_.wrapping_add(1);
+                if set.gen_ == 0 {
+                    set.gen_ = 1;
+                }
+            }
+            if set.gen_ != 0 {
+                for i in hit_indices {
+                    set.page_gen[i] = set.gen_;
+                }
+            }
+        }
+        true
     }
 
     /// Contiguous host view; `page_size` is the guest page size from the device.
@@ -1840,6 +1929,10 @@ mod tests {
         assert_eq!(h.guest_written_pages(t, g1), Some(vec![4 * p]));
         assert_eq!(h.guest_written_pages(t + 99, g1), None);
         assert_eq!(h.guest_written_pages(t, 0), None);
+        // Bounded query succeeds within cap and fails closed when dirty count exceeds cap.
+        assert_eq!(h.guest_written_pages_bounded(t, g0, 2), Some(vec![4 * p, 7 * p]));
+        assert_eq!(h.guest_written_pages_bounded(t, g0, 1), None);
+        assert_eq!(h.guest_written_pages_bounded(t, g0, 0), None);
     }
 
     /// Releasing a token frees the set and makes the generation unreadable —
@@ -1888,7 +1981,38 @@ mod tests {
         let mut b = Bare;
         assert_eq!(b.track_guest_writes(&[0], GUEST_PAGE_SIZE_ARM64E), None);
         assert_eq!(b.guest_write_gen(1), None);
+        assert!(!b.harvest_guest_writes());
         b.untrack_guest_writes(1);
+    }
+
+    #[test]
+    fn fake_host_unharvested_writes_stay_hidden_until_harvest_guest_writes_runs() {
+        let mut h = FakeHost::new();
+        let p = GUEST_PAGE_SIZE_ARM64E as u64;
+        let t = h
+            .track_guest_writes(&[4 * p, 7 * p], GUEST_PAGE_SIZE_ARM64E)
+            .unwrap();
+        let g0 = h.guest_write_gen(t).unwrap();
+
+        h.guest_wrote_page_unharvested(7 * p + 12);
+        assert_eq!(
+            h.guest_write_gen(t),
+            Some(g0),
+            "unharvested write must stay hidden before harvest_guest_writes()"
+        );
+        assert!(h.harvest_guest_writes());
+        assert_eq!(h.guest_write_harvest_calls, 1);
+        let g1 = h.guest_write_gen(t).unwrap();
+        assert_ne!(g1, g0);
+        assert_eq!(h.guest_written_pages(t, g0), Some(vec![7 * p]));
+        assert_eq!(
+            h.guest_written_pages(t, g1 + 1),
+            None,
+            "future since_gen must fail closed"
+        );
+
+        h.guest_write_sync_harvest_unsupported = true;
+        assert!(!h.harvest_guest_writes());
     }
 
     /// Unified-memory contract: a map_pages view aliases guest RAM — writes
