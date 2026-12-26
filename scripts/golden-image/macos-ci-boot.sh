@@ -9,14 +9,18 @@ LOG_FILE="/var/log/macos-ci-runner.log"
 MOUNT_POINT="/tmp/ciseed"
 RUNNER_DIR="/Users/runner/actions-runner"
 RUNNER_USER="runner"
+SUDO_BIN="/usr/bin/sudo"
 MAINTENANCE_MARKER="/etc/macos-ci-maintenance"
-
-touch "$LOG_FILE" 2>/dev/null || true
-chmod 0644 "$LOG_FILE" 2>/dev/null || true
+SERIAL_DEV=""
+SHUTDOWN_ARMED=1
+EXIT_RC=0
+DID_MOUNT_LOCAL=0
+SEED_DIR=""
+GUEST_ENV_KEYS=()
+GUEST_ENV_ARGS=()
 
 # Detect serial console device exposed by vmapple PL011 UART (via /dev/console with serial=3)
 # or Virtualization.framework virtio-console (/dev/cu.virtio).
-SERIAL_DEV=""
 detect_serial_dev() {
     local cand
     for cand in /dev/cu.virtio /dev/cu.debug-console /dev/tty.serial* /dev/cu.serial* /dev/console; do
@@ -29,8 +33,6 @@ detect_serial_dev() {
     done
     SERIAL_DEV=""
 }
-
-detect_serial_dev
 
 emit_line() {
     local line="$1"
@@ -56,16 +58,6 @@ stream_output() {
     done
 }
 
-# Allow host-side maintenance boots when explicitly armed.
-if [[ -f "$MAINTENANCE_MARKER" ]]; then
-    log "Maintenance marker $MAINTENANCE_MARKER present; skipping ephemeral CI runner."
-    exit 0
-fi
-
-SHUTDOWN_ARMED=1
-EXIT_RC=0
-DID_MOUNT_LOCAL=0
-
 # shellcheck disable=SC2329 # invoked indirectly via EXIT trap
 cleanup() {
     local rc=$?
@@ -82,9 +74,6 @@ cleanup() {
         /sbin/shutdown -h now || /sbin/halt -q
     fi
 }
-trap cleanup EXIT
-
-log "Boot agent started (serial_dev=${SERIAL_DEV:-none}, host=$(hostname), macOS=$(sw_vers -productVersion 2>/dev/null || echo unknown)/$(sw_vers -buildVersion 2>/dev/null || echo unknown))"
 
 find_and_mount_ciseed() {
     local attempt dev fstype volname
@@ -271,62 +260,283 @@ sync_guest_clock() {
     return 1
 }
 
-SEED_DIR=""
-if ! find_and_mount_ciseed; then
-    log "ERROR: CISEED volume not found after 45s; dumping diskutil list:"
-    /usr/sbin/diskutil list 2>&1 | stream_output
-    EXIT_RC=2
-    exit 2
-fi
+is_valid_guest_env_key() {
+    local key="$1"
+    [[ -n "$key" ]] || return 1
+    case "$key" in
+        [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]*) ;;
+        *) return 1 ;;
+    esac
+    case "$key" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 1 ;;
+    esac
+    return 0
+}
 
-# shellcheck disable=SC2012 # human-readable diagnostic listing of FAT volume root
-log "CISEED contents: $(ls -la "$SEED_DIR" 2>&1 | tr '\n' ' ')"
+is_reserved_guest_env_key() {
+    case "$1" in
+        HOME|USER|LOGNAME|PATH|SHELL|TMPDIR|ACTIONS_RUNNER_INPUT_JITCONFIG|RUNNER_JITCONFIG|LD_*|DYLD_*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
 
-if [[ -f "$SEED_DIR/selftest.sh" ]]; then
-    wait_for_network 30 || true
-    log "Found selftest.sh on CISEED; executing..."
-    cp "$SEED_DIR/selftest.sh" /tmp/selftest.sh
-    chmod 0755 /tmp/selftest.sh
-    /bin/bash /tmp/selftest.sh 2>&1 | stream_output
-    rc=${PIPESTATUS[0]}
-    rm -f /tmp/selftest.sh
-    log "SELFTEST_EXIT_CODE=$rc"
-    EXIT_RC=$rc
-    exit "$rc"
-elif [[ -f "$SEED_DIR/jitconfig" ]]; then
-    if ! wait_for_network 60; then
-        log "ERROR: Network unavailable for GitHub Actions runner."
-        EXIT_RC=3
-        exit 3
+guest_env_has_key() {
+    local needle="$1"
+    local k
+    if (( ${#GUEST_ENV_KEYS[@]} == 0 )); then
+        return 1
     fi
-    sync_guest_clock || true
-    JITCONFIG=$(tr -d '\r\n' < "$SEED_DIR/jitconfig")
-    if [[ -z "$JITCONFIG" ]]; then
-        log "ERROR: CISEED/jitconfig is empty."
-        EXIT_RC=4
-        exit 4
+    for k in "${GUEST_ENV_KEYS[@]}"; do
+        if [[ "$k" == "$needle" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+load_and_apply_guest_env() {
+    local guest_env_file="$1"
+    local runner_dir="$2"
+    local runner_user="$3"
+
+    GUEST_ENV_KEYS=()
+    GUEST_ENV_ARGS=()
+
+    if [[ ! -f "$guest_env_file" ]]; then
+        return 0
     fi
-    log "Found jitconfig (${#JITCONFIG} bytes); launching ephemeral GitHub Actions runner as $RUNNER_USER..."
-    if [[ ! -x "$RUNNER_DIR/run.sh" ]]; then
-        log "ERROR: GitHub Actions runner missing at $RUNNER_DIR/run.sh"
-        EXIT_RC=5
-        exit 5
+    if [[ ! -r "$guest_env_file" ]]; then
+        log "ERROR: CISEED/guest.env is not readable."
+        return 1
     fi
-    # Run one-shot ephemeral job as non-root `runner` user (never log raw jitconfig).
-    /usr/bin/sudo -u "$RUNNER_USER" -H \
-        env HOME="/Users/$RUNNER_USER" \
-            USER="$RUNNER_USER" \
-            LOGNAME="$RUNNER_USER" \
+
+    local raw_bytes nonul_bytes
+    raw_bytes=$(wc -c < "$guest_env_file" | tr -d '[:space:]')
+    nonul_bytes=$(LC_ALL=C tr -d '\0' < "$guest_env_file" | wc -c | tr -d '[:space:]')
+    if [[ "$raw_bytes" != "$nonul_bytes" ]]; then
+        log "ERROR: CISEED/guest.env contains NUL byte(s); refusing to apply."
+        return 1
+    fi
+
+    local line_no=0 line key val idx found
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line_no=$((line_no + 1))
+        line="${line//$'\r'/}"
+        [[ -n "$line" ]] || continue
+
+        if [[ "$line" != *=* ]]; then
+            GUEST_ENV_KEYS=()
+            GUEST_ENV_ARGS=()
+            log "ERROR: CISEED/guest.env line ${line_no} is missing '=' delimiter."
+            return 1
+        fi
+
+        key="${line%%=*}"
+        val="${line#*=}"
+
+        if ! is_valid_guest_env_key "$key"; then
+            GUEST_ENV_KEYS=()
+            GUEST_ENV_ARGS=()
+            log "ERROR: CISEED/guest.env line ${line_no} has invalid key name."
+            return 1
+        fi
+        if is_reserved_guest_env_key "$key"; then
+            GUEST_ENV_KEYS=()
+            GUEST_ENV_ARGS=()
+            log "ERROR: CISEED/guest.env line ${line_no} uses reserved/unsafe key '${key}'."
+            return 1
+        fi
+
+        found=0
+        for (( idx = 0; idx < ${#GUEST_ENV_KEYS[@]}; idx++ )); do
+            if [[ "${GUEST_ENV_KEYS[idx]}" == "$key" ]]; then
+                GUEST_ENV_ARGS[idx]="${key}=${val}"
+                found=1
+                break
+            fi
+        done
+        if [[ "$found" -eq 0 ]]; then
+            GUEST_ENV_KEYS+=("$key")
+            GUEST_ENV_ARGS+=("${key}=${val}")
+        fi
+    done < "$guest_env_file"
+
+    if (( ${#GUEST_ENV_KEYS[@]} == 0 )); then
+        return 0
+    fi
+
+    local env_file="${runner_dir}/.env"
+    local tmp_env=""
+    tmp_env=$(umask 077 && mktemp "${runner_dir}/.env.tmp.XXXXXX") || {
+        GUEST_ENV_KEYS=()
+        GUEST_ENV_ARGS=()
+        log "ERROR: failed creating temporary runner .env file in ${runner_dir}."
+        return 1
+    }
+
+    local existing_line existing_key kv
+    if ! {
+        if [[ -f "$env_file" ]]; then
+            while IFS= read -r existing_line || [[ -n "$existing_line" ]]; do
+                existing_line="${existing_line%$'\r'}"
+                if [[ "$existing_line" == *=* ]]; then
+                    existing_key="${existing_line%%=*}"
+                    if guest_env_has_key "$existing_key"; then
+                        continue
+                    fi
+                fi
+                printf '%s\n' "$existing_line"
+            done < "$env_file"
+        fi
+        for kv in "${GUEST_ENV_ARGS[@]}"; do
+            printf '%s\n' "$kv"
+        done
+    } > "$tmp_env"; then
+        rm -f "$tmp_env"
+        GUEST_ENV_KEYS=()
+        GUEST_ENV_ARGS=()
+        log "ERROR: failed writing merged runner .env file."
+        return 1
+    fi
+
+    if ! chmod 0600 "$tmp_env"; then
+        rm -f "$tmp_env"
+        GUEST_ENV_KEYS=()
+        GUEST_ENV_ARGS=()
+        log "ERROR: failed setting mode 0600 on runner .env file."
+        return 1
+    fi
+
+    local runner_group=""
+    runner_group=$(id -gn "$runner_user" 2>/dev/null || true)
+    if [[ -n "$runner_group" ]]; then
+        if ! chown "${runner_user}:${runner_group}" "$tmp_env"; then
+            rm -f "$tmp_env"
+            GUEST_ENV_KEYS=()
+            GUEST_ENV_ARGS=()
+            log "ERROR: failed setting ownership ${runner_user}:${runner_group} on runner .env file."
+            return 1
+        fi
+    else
+        if ! chown "$runner_user" "$tmp_env"; then
+            rm -f "$tmp_env"
+            GUEST_ENV_KEYS=()
+            GUEST_ENV_ARGS=()
+            log "ERROR: failed setting ownership ${runner_user} on runner .env file."
+            return 1
+        fi
+    fi
+
+    if ! mv -f "$tmp_env" "$env_file"; then
+        rm -f "$tmp_env"
+        GUEST_ENV_KEYS=()
+        GUEST_ENV_ARGS=()
+        log "ERROR: failed installing ${env_file}."
+        return 1
+    fi
+
+    local key_list="${GUEST_ENV_KEYS[0]}"
+    for (( idx = 1; idx < ${#GUEST_ENV_KEYS[@]}; idx++ )); do
+        key_list="${key_list}, ${GUEST_ENV_KEYS[idx]}"
+    done
+    log "Applied ${#GUEST_ENV_KEYS[@]} guest env var(s) from CISEED/guest.env: ${key_list}"
+    return 0
+}
+
+launch_ephemeral_runner() {
+    local runner_dir="$1"
+    local runner_user="$2"
+    local jitconfig="$3"
+    # shellcheck disable=SC2016 # positional args expand inside inner /bin/bash -c
+    "$SUDO_BIN" -u "$runner_user" -H \
+        env HOME="/Users/$runner_user" \
+            USER="$runner_user" \
+            LOGNAME="$runner_user" \
             LANG="${LANG:-en_US.UTF-8}" \
             PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Library/Developer/CommandLineTools/usr/bin" \
-        /bin/bash -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' _ "$RUNNER_DIR" "$JITCONFIG" \
-        2>&1 | stream_output
-    rc=${PIPESTATUS[0]}
-    log "RUNNER_EXIT_CODE=$rc"
-    EXIT_RC=$rc
-    exit "$rc"
-else
-    log "ERROR: CISEED mounted at $SEED_DIR but neither selftest.sh nor jitconfig was found."
-    EXIT_RC=6
-    exit 6
+            ${GUEST_ENV_ARGS[@]+"${GUEST_ENV_ARGS[@]}"} \
+        /bin/bash -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' _ "$runner_dir" "$jitconfig"
+}
+
+main() {
+    touch "$LOG_FILE" 2>/dev/null || true
+    chmod 0644 "$LOG_FILE" 2>/dev/null || true
+
+    detect_serial_dev
+
+    # Allow host-side maintenance boots when explicitly armed.
+    if [[ -f "$MAINTENANCE_MARKER" ]]; then
+        log "Maintenance marker $MAINTENANCE_MARKER present; skipping ephemeral CI runner."
+        exit 0
+    fi
+
+    trap cleanup EXIT
+
+    log "Boot agent started (serial_dev=${SERIAL_DEV:-none}, host=$(hostname), macOS=$(sw_vers -productVersion 2>/dev/null || echo unknown)/$(sw_vers -buildVersion 2>/dev/null || echo unknown))"
+
+    SEED_DIR=""
+    if ! find_and_mount_ciseed; then
+        log "ERROR: CISEED volume not found after 45s; dumping diskutil list:"
+        /usr/sbin/diskutil list 2>&1 | stream_output
+        EXIT_RC=2
+        exit 2
+    fi
+
+    # shellcheck disable=SC2012 # human-readable diagnostic listing of FAT volume root
+    log "CISEED contents: $(ls -la "$SEED_DIR" 2>&1 | tr '\n' ' ')"
+
+    if [[ -f "$SEED_DIR/selftest.sh" ]]; then
+        wait_for_network 30 || true
+        log "Found selftest.sh on CISEED; executing..."
+        cp "$SEED_DIR/selftest.sh" /tmp/selftest.sh
+        chmod 0755 /tmp/selftest.sh
+        /bin/bash /tmp/selftest.sh 2>&1 | stream_output
+        local rc=${PIPESTATUS[0]}
+        rm -f /tmp/selftest.sh
+        log "SELFTEST_EXIT_CODE=$rc"
+        EXIT_RC=$rc
+        exit "$rc"
+    elif [[ -f "$SEED_DIR/jitconfig" ]]; then
+        if ! wait_for_network 60; then
+            log "ERROR: Network unavailable for GitHub Actions runner."
+            EXIT_RC=3
+            exit 3
+        fi
+        sync_guest_clock || true
+        local jitconfig
+        jitconfig=$(tr -d '\r\n' < "$SEED_DIR/jitconfig")
+        if [[ -z "$jitconfig" ]]; then
+            log "ERROR: CISEED/jitconfig is empty."
+            EXIT_RC=4
+            exit 4
+        fi
+        if [[ ! -x "$RUNNER_DIR/run.sh" ]]; then
+            log "ERROR: GitHub Actions runner missing at $RUNNER_DIR/run.sh"
+            EXIT_RC=5
+            exit 5
+        fi
+        if ! load_and_apply_guest_env "$SEED_DIR/guest.env" "$RUNNER_DIR" "$RUNNER_USER"; then
+            EXIT_RC=7
+            exit 7
+        fi
+        log "Found jitconfig (${#jitconfig} bytes); launching ephemeral GitHub Actions runner as $RUNNER_USER..."
+        # Run one-shot ephemeral job as non-root `runner` user (never log raw jitconfig).
+        launch_ephemeral_runner "$RUNNER_DIR" "$RUNNER_USER" "$jitconfig" 2>&1 | stream_output
+        local rc=${PIPESTATUS[0]}
+        log "RUNNER_EXIT_CODE=$rc"
+        EXIT_RC=$rc
+        exit "$rc"
+    else
+        log "ERROR: CISEED mounted at $SEED_DIR but neither selftest.sh nor jitconfig was found."
+        EXIT_RC=6
+        exit 6
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    main "$@"
 fi

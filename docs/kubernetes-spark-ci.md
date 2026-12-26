@@ -54,7 +54,8 @@ In Kubernetes, runner pods stay strictly `restricted`-PSA (zero `hostPath`) by r
 - **NBD (`:10809/disk`)**: read-only `disk.img` backing a fast per-pod CoW overlay `/scratch/disk-overlay.qcow2` (and direct read-only `if=pflash` for iBoot).
 - **HTTP (`:8080`)**: read-only fetch of `AVPBooter.vmapple2.bin`, `config.json`, and trimmed 32 MiB `aux.img` (auto-trimmed if a raw `VZMacAuxiliaryStorage` `HUFA` payload is detected), with a per-pod CoW overlay `/scratch/aux-overlay.qcow2`.
 - **`CISEED` volume**: ephemeral 16 MiB MBR-partitioned FAT16 image (`/scratch/seed.img`) attached read-only via modern `virtio-blk-pci`, containing:
-  - `/jitconfig` from `ACTIONS_RUNNER_INPUT_JITCONFIG` (ARC native) or `RUNNER_JITCONFIG`, and/or
+  - `/jitconfig` from `ACTIONS_RUNNER_INPUT_JITCONFIG` (ARC native) or `RUNNER_JITCONFIG`,
+  - `/guest.env` from any validated `GUEST_ENV_<KEY>=<VALUE>` container environment variables (applied to `$RUNNER_DIR/.env` and the runner process environment; values are never logged), and/or
   - `/selftest.sh` from `RUNNER_SELFTEST_SCRIPT` or `RUNNER_SELFTEST_SCRIPT_B64`.
 
 Guest serial output (`pl011` UART) streams directly to container `stdout` (`-serial stdio`), and `-no-reboot` exits cleanly when macOS runs `/sbin/shutdown -h now`.
@@ -80,6 +81,7 @@ Guest serial output (`pl011` UART) streams directly to container `stdout` (`-ser
 | `RUNNER_JITCONFIG` | *(unset)* | Fallback JIT config variable |
 | `RUNNER_SELFTEST_SCRIPT` | *(unset)* | Optional test script written to `CISEED:/selftest.sh` |
 | `RUNNER_SELFTEST_SCRIPT_B64` | *(unset)* | Base64-encoded variant of `RUNNER_SELFTEST_SCRIPT` |
+| `GUEST_ENV_<KEY>` | *(unset)* | Generic host-to-guest env forwarding: strips `GUEST_ENV_`, validates `<KEY>` (`^[A-Za-z_][A-Za-z0-9_]*$`, rejecting reserved/unsafe keys and CR/LF/NUL values), writes sorted `KEY=VALUE` lines to `CISEED:/guest.env`, and unsets `GUEST_ENV_*` before launching QEMU (e.g. `GUEST_ENV_FOO=bar`) |
 
 ## Golden Image Builder Scripts
 
